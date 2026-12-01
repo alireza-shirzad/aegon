@@ -1,0 +1,193 @@
+#!/usr/bin/env bash
+# Sharded-AKD benchmark cluster on GCE (kd_bench + kd_shard_server).
+#
+# Commands:
+#   up       VPC + Cloud NAT + firewall + N shard VMs + 1 bench VM
+#   deploy   Build kd_bench/kd_shard_server locally, copy them, install Docker
+#   start    On every shard: start MySQL 8.4 (Docker, host network) and a
+#            fresh kd_shard_server (tables reset)
+#   run      Start kd_bench on the bench VM in the background (args after `run`
+#            are passed to kd_bench; --shards is filled in)
+#   tail     Follow the bench log
+#   collect  Copy results and logs to ./bench-results/akd-sharded/$RUN/
+#   status   Show VMs, quotas, and whether processes are running
+#   down     Delete VMs, firewall rules, NAT, router and VPC
+#
+# Every VM is an n2-standard-16, the machine type of the Aegon runs. Shard
+# VMs hold one AKD shard each, with MySQL on the same machine. The bench VM
+# is the coordinator and the client. VMs have no external IPs; SSH goes
+# through IAP and outbound traffic through Cloud NAT.
+#
+# Environment (defaults):
+#   PROJECT=aegon-507615  ZONE=us-central1-a  N_SHARDS=8
+#   MACHINE_TYPE=n2-standard-16  SHARD_DISK_GB=500  BENCH_DISK_GB=100
+#   MYSQL_BUFFER_POOL=36G  RUN=run-<timestamp>
+
+set -euo pipefail
+
+PROJECT="${PROJECT:-aegon-507615}"
+ZONE="${ZONE:-us-central1-a}"
+REGION="${ZONE%-*}"
+N_SHARDS="${N_SHARDS:-8}"
+MACHINE_TYPE="${MACHINE_TYPE:-n2-standard-16}"
+SHARD_DISK_GB="${SHARD_DISK_GB:-500}"
+BENCH_DISK_GB="${BENCH_DISK_GB:-100}"
+MYSQL_BUFFER_POOL="${MYSQL_BUFFER_POOL:-36G}"
+IMAGE_FAMILY="ubuntu-2604-lts-amd64"
+RUN="${RUN:-run-$(date +%Y%m%d-%H%M%S)}"
+
+PREFIX="kd"
+NETWORK="${PREFIX}-vpc"
+ROUTER="${PREFIX}-router"
+NAT="${PREFIX}-nat"
+FW_SSH="${PREFIX}-ssh"
+FW_SHARD="${PREFIX}-shard"
+SHARD_TAG="${PREFIX}-shard"
+BENCH_TAG="${PREFIX}-bench"
+SHARD_PORT=7000
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+
+gc() { gcloud --project="$PROJECT" "$@"; }
+log() { echo "[$(date +%H:%M:%S)] $*"; }
+die() { echo "error: $*" >&2; exit 1; }
+shard_name() { echo "${SHARD_TAG}-$1"; }
+bench_name() { echo "${BENCH_TAG}"; }
+all_names() { for i in $(seq 0 $((N_SHARDS - 1))); do shard_name "$i"; done; bench_name; }
+remote() { local vm="$1"; shift; gc compute ssh "$vm" --zone="$ZONE" --tunnel-through-iap --quiet --command="$*"; }
+copy_to() { local vm="$1"; shift; gc compute scp --zone="$ZONE" --tunnel-through-iap --quiet "$@" "$vm:"; }
+internal_ip() { gc compute instances describe "$1" --zone="$ZONE" --format='value(networkInterfaces[0].networkIP)'; }
+shard_addrs() {
+  local out=()
+  for i in $(seq 0 $((N_SHARDS - 1))); do out+=("$(internal_ip "$(shard_name "$i")"):${SHARD_PORT}"); done
+  (IFS=,; echo "${out[*]}")
+}
+
+[[ $((N_SHARDS & (N_SHARDS - 1))) -eq 0 && $N_SHARDS -gt 0 ]] || die "N_SHARDS must be a power of two"
+
+create_vm() {
+  local name="$1" tag="$2" disk="$3"
+  if gc compute instances describe "$name" --zone="$ZONE" >/dev/null 2>&1; then
+    log "$name exists"; return
+  fi
+  log "creating $name ($MACHINE_TYPE, ${disk}GB pd-ssd)"
+  gc compute instances create "$name" --zone="$ZONE" --machine-type="$MACHINE_TYPE" \
+    --network="$NETWORK" --no-address --tags="$tag" \
+    --image-family="$IMAGE_FAMILY" --image-project=ubuntu-os-cloud \
+    --boot-disk-size="${disk}GB" --boot-disk-type=pd-ssd >/dev/null
+}
+
+cmd_up() {
+  gc compute networks describe "$NETWORK" >/dev/null 2>&1 || {
+    log "creating VPC $NETWORK"; gc compute networks create "$NETWORK" --subnet-mode=auto >/dev/null; }
+  gc compute routers describe "$ROUTER" --region="$REGION" >/dev/null 2>&1 || {
+    log "creating router $ROUTER"; gc compute routers create "$ROUTER" --network="$NETWORK" --region="$REGION" >/dev/null; }
+  gc compute routers nats describe "$NAT" --router="$ROUTER" --region="$REGION" >/dev/null 2>&1 || {
+    log "creating Cloud NAT $NAT"
+    gc compute routers nats create "$NAT" --router="$ROUTER" --region="$REGION" \
+      --auto-allocate-nat-external-ips --nat-all-subnet-ip-ranges >/dev/null; }
+  gc compute firewall-rules describe "$FW_SSH" >/dev/null 2>&1 || {
+    log "firewall: SSH from IAP only"
+    gc compute firewall-rules create "$FW_SSH" --network="$NETWORK" --allow=tcp:22 \
+      --source-ranges=35.235.240.0/20 >/dev/null; }
+  gc compute firewall-rules describe "$FW_SHARD" >/dev/null 2>&1 || {
+    log "firewall: bench -> shards on $SHARD_PORT"
+    gc compute firewall-rules create "$FW_SHARD" --network="$NETWORK" --allow="tcp:${SHARD_PORT}" \
+      --source-tags="$BENCH_TAG" --target-tags="$SHARD_TAG" >/dev/null; }
+  for i in $(seq 0 $((N_SHARDS - 1))); do create_vm "$(shard_name "$i")" "$SHARD_TAG" "$SHARD_DISK_GB" & done
+  create_vm "$(bench_name)" "$BENCH_TAG" "$BENCH_DISK_GB" &
+  wait
+  log "waiting for SSH"
+  for vm in $(all_names); do
+    until remote "$vm" true >/dev/null 2>&1; do sleep 5; done
+  done
+  log "up: $N_SHARDS shards + bench in $ZONE"
+}
+
+cmd_deploy() {
+  log "building release binaries"
+  (cd "$REPO" && cargo build --release -p kd_bench --bins)
+  local bin="$REPO/target/release"
+  for i in $(seq 0 $((N_SHARDS - 1))); do
+    (
+      vm="$(shard_name "$i")"
+      copy_to "$vm" "$bin/kd_shard_server"
+      remote "$vm" "command -v docker >/dev/null || (sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker.io >/dev/null); sudo docker pull -q mysql:8.4 >/dev/null"
+      log "$vm deployed"
+    ) &
+  done
+  ( copy_to "$(bench_name)" "$bin/kd_bench"; log "$(bench_name) deployed" ) &
+  wait
+}
+
+cmd_start() {
+  for i in $(seq 0 $((N_SHARDS - 1))); do
+    (
+      vm="$(shard_name "$i")"
+      remote "$vm" "
+        set -e
+        pkill -f '^./kd_shard_server' || true
+        sudo docker rm -f kd-mysql >/dev/null 2>&1 || true
+        sudo rm -rf /var/lib/kd-mysql && sudo mkdir -p /var/lib/kd-mysql
+        sudo docker run -d --name kd-mysql --network host -v /var/lib/kd-mysql:/var/lib/mysql \
+          -e MYSQL_ROOT_PASSWORD=example mysql:8.4 --mysql-native-password=ON \
+          --innodb-buffer-pool-size=$MYSQL_BUFFER_POOL --innodb-flush-log-at-trx-commit=2 --sync-binlog=0 \
+          --innodb-redo-log-capacity=8G --innodb-io-capacity=4000 --innodb-io-capacity-max=8000 \
+          --innodb-flush-method=O_DIRECT --skip-log-bin --max-connections=2000 >/dev/null
+        until sudo docker exec kd-mysql mysqladmin -uroot -pexample ping 2>/dev/null | grep -q alive; do sleep 2; done
+        nohup ./kd_shard_server --listen 0.0.0.0:$SHARD_PORT --mysql-db akd --reset > shard.log 2>&1 &
+        sleep 3; grep -q listening shard.log
+      "
+      log "$vm: MySQL + kd_shard_server up"
+    ) &
+  done
+  wait
+}
+
+cmd_run() {
+  local shards; shards="$(shard_addrs)"
+  log "starting kd_bench ($RUN) against $N_SHARDS shards"
+  remote "$(bench_name)" "mkdir -p $RUN && nohup ./kd_bench --mode sharded --shards $shards --output $RUN/result.json $* > $RUN/bench.log 2>&1 & echo started"
+  echo "RUN=$RUN  (use: RUN=$RUN $0 tail | collect)"
+}
+
+cmd_tail() { remote "$(bench_name)" "tail -n 40 -f $RUN/bench.log"; }
+
+cmd_collect() {
+  local dest="$REPO/bench-results/akd-sharded/$RUN"
+  mkdir -p "$dest"
+  gc compute scp --zone="$ZONE" --tunnel-through-iap --quiet "$(bench_name):$RUN/*" "$dest/"
+  for i in $(seq 0 $((N_SHARDS - 1))); do
+    gc compute scp --zone="$ZONE" --tunnel-through-iap --quiet "$(shard_name "$i"):shard.log" "$dest/shard$i.log" || true
+    remote "$(shard_name "$i")" "sudo du -sb /var/lib/kd-mysql | cut -f1" > "$dest/shard$i.mysql_bytes" || true
+  done
+  log "collected into $dest"
+}
+
+cmd_status() {
+  gc compute instances list --filter="name~^${PREFIX}-" --format="table(name,zone.basename(),machineType.basename(),status,networkInterfaces[0].networkIP)"
+  gc compute regions describe "$REGION" --flatten=quotas --format="csv[no-heading](quotas.metric,quotas.limit,quotas.usage)" \
+    | grep -E "^(CPUS|N2_CPUS|SSD_TOTAL_GB)," || true
+}
+
+cmd_down() {
+  log "deleting VMs"
+  # shellcheck disable=SC2046
+  gc compute instances delete $(all_names) --zone="$ZONE" --quiet 2>/dev/null || true
+  gc compute firewall-rules delete "$FW_SSH" "$FW_SHARD" --quiet 2>/dev/null || true
+  gc compute routers nats delete "$NAT" --router="$ROUTER" --region="$REGION" --quiet 2>/dev/null || true
+  gc compute routers delete "$ROUTER" --region="$REGION" --quiet 2>/dev/null || true
+  gc compute networks delete "$NETWORK" --quiet 2>/dev/null || true
+  log "down"
+}
+
+case "${1:-}" in
+  up) cmd_up ;;
+  deploy) cmd_deploy ;;
+  start) cmd_start ;;
+  run) shift; cmd_run "$@" ;;
+  tail) cmd_tail ;;
+  collect) cmd_collect ;;
+  status) cmd_status ;;
+  down) cmd_down ;;
+  *) sed -n '2,25p' "$0"; exit 1 ;;
+esac
