@@ -1,0 +1,96 @@
+//! Benchmark harness for AKD, unsharded and sharded.
+//!
+//! - `kd_shard_server`: one AKD shard (an `akd::Directory` over a local MySQL)
+//!   served with `sharded_kd::remote::serve`.
+//! - `kd_bench`: the workload driver. `--mode unsharded` runs one AKD
+//!   in-process over MySQL (the original baseline); `--mode sharded` drives a
+//!   `sharded_kd::ShardedDirectory` over remote shards. Both write the JSON
+//!   schema of the original AKD benchmark, plus real verification timings.
+
+pub mod mysql;
+pub mod records;
+
+use std::time::Duration;
+
+use akd::ecvrf::{HardCodedAkdVRF, VRFKeyStorage};
+use akd::storage::manager::StorageManager;
+use sharded_kd::adapters::akd::AkdShard;
+
+pub use mysql::AsyncMySqlDatabase;
+
+/// An AKD shard over MySQL with AKD's fixed test VRF key.
+pub type MySqlAkdShard = AkdShard<AsyncMySqlDatabase, HardCodedAkdVRF>;
+
+/// MySQL connection settings.
+#[derive(clap::Args, Clone, Debug)]
+pub struct MySqlArgs {
+    #[arg(long, default_value = "127.0.0.1")]
+    pub mysql_host: String,
+    #[arg(long, default_value_t = 3306)]
+    pub mysql_port: u16,
+    #[arg(long, default_value = "akd")]
+    pub mysql_db: String,
+    #[arg(long, default_value = "root")]
+    pub mysql_user: String,
+    #[arg(long, default_value = "example")]
+    pub mysql_password: String,
+    /// AKD's multi-row insert depth.
+    #[arg(long, default_value_t = 100)]
+    pub mysql_insert_depth: usize,
+    /// Drop the AKD tables before starting.
+    #[arg(long)]
+    pub reset: bool,
+}
+
+/// Opens an AKD shard over MySQL with the original benchmark's cache settings.
+pub async fn open_mysql_shard(m: &MySqlArgs) -> MySqlAkdShard {
+    {
+        // The backend creates tables, not the database.
+        use mysql_async::prelude::Queryable;
+        let opts = mysql_async::OptsBuilder::default()
+            .ip_or_hostname(m.mysql_host.clone())
+            .tcp_port(m.mysql_port)
+            .user(Some(m.mysql_user.clone()))
+            .pass(Some(m.mysql_password.clone()));
+        let mut conn = mysql_async::Conn::new(opts)
+            .await
+            .expect("connect to MySQL");
+        conn.query_drop(format!("CREATE DATABASE IF NOT EXISTS `{}`", m.mysql_db))
+            .await
+            .expect("CREATE DATABASE");
+        conn.disconnect().await.ok();
+    }
+    let db = AsyncMySqlDatabase::new(
+        m.mysql_host.clone(),
+        m.mysql_db.clone(),
+        Some(m.mysql_user.clone()),
+        Some(m.mysql_password.clone()),
+        Some(m.mysql_port),
+        m.mysql_insert_depth,
+    )
+    .await
+    .expect("AsyncMySqlDatabase::new");
+    if m.reset {
+        eprintln!("--reset: dropping AKD tables in `{}`", m.mysql_db);
+        db.delete_data().await.expect("delete_data");
+    }
+    let storage = StorageManager::new(
+        db,
+        Some(Duration::from_secs(10 * 60)),
+        None,
+        Some(Duration::from_secs(15)),
+    );
+    AkdShard::new(storage, HardCodedAkdVRF {})
+        .await
+        .expect("open AKD directory")
+}
+
+/// Public key of AKD's fixed test VRF (what every shard uses).
+pub async fn akd_vrf_public_key() -> Vec<u8> {
+    HardCodedAkdVRF {}
+        .get_vrf_public_key()
+        .await
+        .expect("VRF key")
+        .as_bytes()
+        .to_vec()
+}

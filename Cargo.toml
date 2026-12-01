@@ -1,6 +1,6 @@
 [workspace]
 
-members = ["aegon", "aegon_crypto", "sharded_kd", "xtask"]
+members = ["aegon", "aegon_crypto", "kd_bench", "sharded_kd", "xtask"]
 resolver = "2"
 
 [workspace.dependencies]

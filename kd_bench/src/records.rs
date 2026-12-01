@@ -1,0 +1,159 @@
+//! JSON records, in the schema of the original AKD benchmark
+//! (`bench-results/akd-mysql/*.json`), so aegon's plot scripts read them.
+//!
+//! Legacy fields keep their original meaning, which is NOT what their names
+//! suggest: `client_lookup_*_ns` is the time of the server call only (no
+//! verification), and `audit_invariance_ns` is audit-proof *generation*.
+//! Real client cost is in the `verify_*` and `client_e2e_*` fields.
+//!
+//! In sharded mode, "server" time is what the coordinator observes: routing,
+//! the shard's proving, and the coordinator-shard round trip. The shard's
+//! own proving time is in `shard_server_*_ns`.
+
+#![allow(missing_docs)]
+
+use serde::{Deserialize, Serialize};
+
+pub fn pct(mut v: Vec<f64>, p: f64) -> f64 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let i = ((p / 100.0) * (v.len() as f64 - 1.0)).round() as usize;
+    v[i.min(v.len() - 1)]
+}
+
+pub fn rss_kb() -> u64 {
+    let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    s.lines()
+        .find_map(|l| l.strip_prefix("VmRSS:"))
+        .and_then(|r| r.split_whitespace().next())
+        .and_then(|kb| kb.parse().ok())
+        .unwrap_or(0)
+}
+
+// Real client cost is in the `verify_*` and `client_e2e_*` fields.
+
+#[derive(Serialize, Deserialize, Default)]
+pub struct LookupSample {
+    pub sample_idx: usize,
+    pub label_idx: u64,
+    pub server_lookup_label_ns: u64,
+    pub server_lookup_value_ns: u64,
+    pub server_lookup_history_ns: u64,
+    pub server_lookup_label_history_ns: u64,
+    pub client_lookup_label_ns: u64,
+    pub client_lookup_value_ns: u64,
+    pub client_lookup_history_ns: u64,
+    pub client_lookup_label_history_ns: u64,
+    pub history_entries: u64,
+    pub label_lookup_data_bytes: u64,
+    pub label_lookup_proof_bytes: u64,
+    pub label_lookup_total_bytes: u64,
+    pub value_lookup_data_bytes: u64,
+    pub value_lookup_proof_bytes: u64,
+    pub value_lookup_total_bytes: u64,
+    pub value_history_lookup_data_bytes: u64,
+    pub value_history_lookup_proof_bytes: u64,
+    pub value_history_lookup_total_bytes: u64,
+    pub label_history_lookup_data_bytes: u64,
+    pub label_history_lookup_proof_bytes: u64,
+    pub label_history_lookup_total_bytes: u64,
+    pub label_slot_bytes: u64,
+    pub label_response_wire_bytes: u64,
+    pub value_response_wire_bytes: u64,
+    pub history_response_wire_bytes: u64,
+    pub label_history_response_wire_bytes: u64,
+    // --- added: real client-side verification ---
+    /// Client verification time only (sharded: routing VRF + Merkle path + AKD verify).
+    pub verify_lookup_value_ns: u64,
+    pub verify_lookup_history_ns: u64,
+    /// Server call (incl. network in the sharded bench) + verification.
+    pub client_e2e_lookup_value_ns: u64,
+    pub client_e2e_lookup_history_ns: u64,
+    pub verify_ok: bool,
+    // --- added: sharding ---
+    pub shard_idx: u32,
+    /// Bytes added on top of AKD's own proof: routing VRF proof, shard
+    /// (epoch, root) leaf data, and the Merkle path. 0 when unsharded.
+    pub shard_overhead_bytes: u64,
+    /// The bare AKD proofs, for comparison with the unsharded sizes.
+    pub akd_value_proof_bytes: u64,
+    pub akd_history_proof_bytes: u64,
+    /// Sharded: the shard's own proving time (no routing, no network).
+    pub shard_server_value_ns: u64,
+    pub shard_server_history_ns: u64,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+pub struct AuditSample {
+    pub sample_idx: usize,
+    pub prev_epoch: u64,
+    pub next_epoch: u64,
+    pub server_fetch_ns: u64,
+    /// Legacy: proof *generation* time (sharded: slowest shard, as shards prove in parallel).
+    pub audit_invariance_ns: u64,
+    pub audit_proof_bytes: u64,
+    // --- added ---
+    /// Auditor verification time, single-threaded (sharded: all changed shards, sequentially).
+    pub audit_verify_ns: u64,
+    pub audit_verify_ok: bool,
+    /// Updates published in the audited epoch.
+    pub audit_epoch_updates: u64,
+    pub audit_shards_changed: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ConcSample {
+    pub concurrency: usize,
+    pub n_requests: u64,
+    pub errors: u64,
+    pub window_s: f64,
+    pub qps: f64,
+    pub latency_ms_p50: f64,
+    pub latency_ms_p90: f64,
+    pub latency_ms_p99: f64,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct PublishBatchSample {
+    pub batch_size: usize,
+    pub samples_ms: Vec<f64>,
+    pub fastest_ms: f64,
+    pub slowest_ms: f64,
+    pub median_ms: f64,
+    pub mean_ms: f64,
+    pub index_commitment_bytes: u64,
+    pub value_commitment_bytes: u64,
+    pub rand_index_commitment_bytes: u64,
+    pub rand_value_commitment_bytes: u64,
+    pub total_commit_bytes: u64,
+    // --- added (sharded; zeros when unsharded) ---
+    /// Per-sample time to route the batch (VRF per label, parallel).
+    pub samples_route_ms: Vec<f64>,
+    /// Per-sample slowest shard's server-side publish time.
+    pub samples_max_shard_ms: Vec<f64>,
+}
+
+impl PublishBatchSample {
+    pub fn new(batch_size: usize, samples_ms: Vec<f64>, total_commit_bytes: u64) -> Self {
+        let fastest = samples_ms.iter().cloned().fold(f64::INFINITY, f64::min);
+        let slowest = samples_ms.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let mean = samples_ms.iter().sum::<f64>() / (samples_ms.len().max(1) as f64);
+        Self {
+            batch_size,
+            median_ms: pct(samples_ms.clone(), 50.0),
+            samples_ms,
+            fastest_ms: fastest,
+            slowest_ms: slowest,
+            mean_ms: mean,
+            index_commitment_bytes: 0,
+            value_commitment_bytes: 0,
+            rand_index_commitment_bytes: 0,
+            rand_value_commitment_bytes: 0,
+            total_commit_bytes,
+            samples_route_ms: vec![],
+            samples_max_shard_ms: vec![],
+        }
+    }
+}
