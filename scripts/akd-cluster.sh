@@ -150,6 +150,9 @@ cmd_start() {
         # socket-only server, which a socket ping would report as alive.
         until sudo docker exec kd-mysql mysqladmin -h127.0.0.1 --protocol=tcp -uroot -pexample ping 2>/dev/null | grep -q alive; do sleep 2; done
         rm -f shard.log
+        # One connection per in-flight request from the coordinator: the
+        # default limit of 1024 open files is too low for the throughput sweep.
+        ulimit -n \$(ulimit -Hn)
         setsid nohup ./kd_shard_server --listen 0.0.0.0:$SHARD_PORT --mysql-db akd --reset > shard.log 2>&1 < /dev/null &
         for _ in \$(seq 1 60); do grep -q listening shard.log && exit 0; sleep 1; done
         cat shard.log; exit 1
@@ -165,10 +168,16 @@ cmd_run() {
   shards="$(shard_addrs)"
   args="$(printf '%q ' "$@")"
   log "starting kd_bench ($RUN) against $N_SHARDS shards"
+  # Only kd_bench itself goes to the background (a backgrounded `a && b`
+  # list would keep this SSH session open until the benchmark ends).
   remote "$(bench_name)" "
-    pgrep -x kd_bench >/dev/null && { echo 'kd_bench is already running' >&2; exit 1; }
-    mkdir -p $RUN && setsid nohup ./kd_bench --mode sharded --shards $shards --output $RUN/result.json $args \
-      > $RUN/bench.log 2>&1 < /dev/null & echo started"
+    set -e
+    if pgrep -x kd_bench >/dev/null; then echo 'kd_bench is already running' >&2; exit 1; fi
+    mkdir -p $RUN
+    ulimit -n \$(ulimit -Hn)
+    setsid nohup ./kd_bench --mode sharded --shards $shards --output $RUN/result.json $args \
+      > $RUN/bench.log 2>&1 < /dev/null &
+    echo started"
   echo "RUN=$RUN  (use: RUN=$RUN $0 tail | collect)"
 }
 
