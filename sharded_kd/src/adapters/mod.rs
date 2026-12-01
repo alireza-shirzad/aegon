@@ -3,3 +3,6 @@
 
 #[cfg(feature = "akd")]
 pub mod akd;
+
+#[cfg(feature = "aegon")]
+pub mod aegon;

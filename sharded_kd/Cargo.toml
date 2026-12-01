@@ -37,6 +37,7 @@ ark-std = { workspace = true, optional = true }
 rand_chacha = { workspace = true, optional = true }
 
 [dev-dependencies]
+aegon = { path = "../aegon" }
 tokio = { version = "1", features = ["sync", "rt", "rt-multi-thread", "macros"] }
 
 [lints]
