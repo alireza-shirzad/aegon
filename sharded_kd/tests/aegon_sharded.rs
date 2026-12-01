@@ -71,10 +71,14 @@ async fn sharded_aegon_end_to_end() {
             )
         };
         let h = dir.history(&label(5), &since(5)).await.unwrap();
-        params.verify_history(&top, board, &label(5), &h).unwrap();
+        params
+            .verify_history(&top, board, &label(5), &since(5), &h)
+            .unwrap();
         let h = dir.history(&label(0), &since(0)).await.unwrap();
         assert!(
-            params.verify_history(&top, board, &label(0), &h).is_err(),
+            params
+                .verify_history(&top, board, &label(0), &since(0), &h)
+                .is_err(),
             "changed value passed"
         );
 

@@ -192,9 +192,15 @@ impl KdScheme for ToyScheme {
         _: &(),
         cs: &[ToyCommitment],
         label: &[u8],
+        since: &u64,
         p: &ToyHistoryProof,
     ) -> Result<()> {
         let now = cs.last().unwrap();
+        if p.since != *since || (p.then.is_none() && *since != now.epoch) {
+            return Err(KdError::verify(
+                "history proof does not answer the requested query",
+            ));
+        }
         check(now, &p.now)?;
         let v_now = p
             .now

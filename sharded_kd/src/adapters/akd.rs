@@ -190,8 +190,15 @@ impl KdScheme for AkdScheme {
         vrf_pk: &Vec<u8>,
         cs: &[AkdCommitment],
         label: &[u8],
+        requested: &HistoryParams,
         p: &AkdHistoryProof,
     ) -> Result<()> {
+        if requested.to_wire() != p.params.to_wire() {
+            return Err(KdError::verify(format!(
+                "history proof is for {:?}, requested {:?}",
+                p.params, requested
+            )));
+        }
         let c = cs.last().ok_or_else(|| KdError::verify("no commitment"))?;
         akd::client::key_history_verify::<Config>(
             vrf_pk,

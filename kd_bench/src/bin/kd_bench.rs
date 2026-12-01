@@ -73,7 +73,10 @@ struct Args {
     /// Sharded mode: shard server addresses (a power of two of them).
     #[arg(long, value_delimiter = ',')]
     shards: Vec<String>,
-    #[arg(long, default_value_t = 64)]
+    /// Connections from the coordinator to each shard. Each connection
+    /// carries one request at a time, so this caps in-flight requests per
+    /// shard; the default is high enough not to throttle the throughput sweep.
+    #[arg(long, default_value_t = 1024)]
     max_conns_per_shard: usize,
 }
 
@@ -91,6 +94,32 @@ fn ns(t: Instant) -> u64 {
 
 fn bincode_len<T: serde::Serialize>(t: &T) -> u64 {
     bincode::serialize(t).map(|v| v.len() as u64).unwrap_or(0)
+}
+
+/// Runs `f` to completion on a fresh single-threaded runtime, on its own OS
+/// thread, and returns its output with the time it took.
+///
+/// AKD's audit verifier spawns tasks sized to the machine's cores. Auditors
+/// are reported single-threaded (as Aegon's are), so verification is timed
+/// here, where every spawned task shares one thread.
+async fn on_one_thread<T: Send + 'static>(
+    f: impl std::future::Future<Output = T> + Send + 'static,
+) -> (T, u64) {
+    tokio::task::spawn_blocking(move || {
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("single-threaded runtime");
+            let t = Instant::now();
+            let out = rt.block_on(f);
+            (out, ns(t))
+        })
+        .join()
+        .expect("verification thread panicked")
+    })
+    .await
+    .expect("verification task failed")
 }
 
 struct PublishTiming {
@@ -151,7 +180,7 @@ impl Target {
                 PublishTiming {
                     total_ms: ms,
                     route_ms: 0.0,
-                    max_shard_ms: ms,
+                    max_shard_ms: 0.0, // sharded-only column
                 }
             }
             Self::Sharded { dir, .. } => {
@@ -166,12 +195,6 @@ impl Target {
         }
     }
 
-    async fn epoch(&self) -> u64 {
-        match self {
-            Self::Unsharded { cur, .. } => cur.epoch,
-            Self::Sharded { dir, .. } => dir.top().await.epoch,
-        }
-    }
 
     async fn lookup_sample(&self, sample_idx: usize, label_idx: u64) -> LookupSample {
         let label = label_of(label_idx);
@@ -201,7 +224,14 @@ impl Target {
                     .expect("history");
                 hist_ns = ns(t);
                 let t = Instant::now();
-                ok_h = AkdScheme::verify_history(pp, std::slice::from_ref(cur), &label, &h).is_ok();
+                ok_h = AkdScheme::verify_history(
+                    pp,
+                    std::slice::from_ref(cur),
+                    &label,
+                    &HistoryParams::Complete,
+                    &h,
+                )
+                .is_ok();
                 hist_verify_ns = ns(t);
                 akd_hist_bytes = bincode_len(&h.proof);
                 hist_bytes = akd_hist_bytes;
@@ -233,7 +263,9 @@ impl Target {
                 s.shard_server_history_ns =
                     dir.shard(h.shard as usize).last_server_ns().unwrap_or(0);
                 let t = Instant::now();
-                ok_h = params.verify_history(&top, |_| None, &label, &h).is_ok();
+                ok_h = params
+                    .verify_history(&top, |_| None, &label, &HistoryParams::Complete, &h)
+                    .is_ok();
                 hist_verify_ns = ns(t);
                 hist_bytes = h.to_wire().len() as u64;
                 akd_hist_bytes = bincode_len(&h.inner.proof);
@@ -295,11 +327,13 @@ impl Target {
                 s.audit_invariance_ns = ns(t);
                 s.server_fetch_ns = s.audit_invariance_ns;
                 s.audit_proof_bytes = p.to_wire().len() as u64;
-                let t = Instant::now();
-                s.audit_verify_ok = AkdScheme::verify_audit(pp, &mut (), prev, cur, &p)
-                    .await
-                    .is_ok();
-                s.audit_verify_ns = ns(t);
+                let (pp, prev2, cur2) = (pp.clone(), prev.clone(), cur.clone());
+                (s.audit_verify_ok, s.audit_verify_ns) = on_one_thread(async move {
+                    AkdScheme::verify_audit(&pp, &mut (), &prev2, &cur2, &p)
+                        .await
+                        .is_ok()
+                })
+                .await;
                 (s.prev_epoch, s.next_epoch, s.audit_shards_changed) = (prev.epoch, cur.epoch, 1);
             }
             Self::Sharded { dir, params } => {
@@ -327,9 +361,9 @@ impl Target {
                 )
                 .expect("auditor");
                 let next = dir.top_at(g).await.unwrap();
-                let t = Instant::now();
-                s.audit_verify_ok = auditor.verify_next(&next, &p).await.is_ok();
-                s.audit_verify_ns = ns(t);
+                (s.audit_verify_ok, s.audit_verify_ns) =
+                    on_one_thread(async move { auditor.verify_next(&next, &p).await.is_ok() })
+                        .await;
                 (s.prev_epoch, s.next_epoch) = (g - 1, g);
             }
         }
@@ -337,32 +371,45 @@ impl Target {
     }
 }
 
+/// Closed-loop throughput: `c` tasks issue lookups back to back. After the
+/// warmup, a measurement window opens; a request is counted (in qps and in
+/// the latency percentiles) only if it starts after the window opens and
+/// finishes before it closes. Requests draining after the window are not
+/// counted, and `window_s` is the window alone.
+///
+/// (The original harness counted warmup latencies in its percentiles and
+/// drained requests in its qps; this one does not.)
 async fn throughput_sweep(h: LookupHandle, total: u64, args: &Args) -> Vec<ConcSample> {
     let history = args.throughput_lookup_kind == "history";
     let mut out = Vec::new();
     for &c in &args.throughput_concurrencies {
+        let measuring = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
-        let count = Arc::new(AtomicU64::new(0));
         let errors = Arc::new(AtomicU64::new(0));
         let lat = Arc::new(Mutex::new(Vec::<u64>::new()));
         let tasks: Vec<_> = (0..c)
             .map(|tid| {
-                let (h, stop, count, errors, lat) = (
+                let (h, measuring, stop, errors, lat) = (
                     h.clone(),
+                    measuring.clone(),
                     stop.clone(),
-                    count.clone(),
                     errors.clone(),
                     lat.clone(),
                 );
                 tokio::spawn(async move {
                     let mut rng = StdRng::seed_from_u64(tid as u64 + 0x42);
                     let mut local = Vec::new();
-                    while !stop.load(Ordering::Relaxed) {
+                    while !stop.load(Ordering::Acquire) {
                         let label = label_of(rng.random_range(0..total));
+                        let in_window = measuring.load(Ordering::Acquire);
                         let t = Instant::now();
-                        if h.run(&label, history).await {
-                            local.push(t.elapsed().as_micros() as u64);
-                            count.fetch_add(1, Ordering::Relaxed);
+                        let ok = h.run(&label, history).await;
+                        let us = t.elapsed().as_micros() as u64;
+                        if !in_window || stop.load(Ordering::Acquire) {
+                            continue; // warmup, or finished after the window closed
+                        }
+                        if ok {
+                            local.push(us);
                         } else {
                             errors.fetch_add(1, Ordering::Relaxed);
                         }
@@ -372,23 +419,19 @@ async fn throughput_sweep(h: LookupHandle, total: u64, args: &Args) -> Vec<ConcS
             })
             .collect();
         tokio::time::sleep(Duration::from_secs(args.throughput_warmup_secs)).await;
-        count.store(0, Ordering::Relaxed);
-        errors.store(0, Ordering::Relaxed);
-        lat.lock().unwrap().clear();
+        measuring.store(true, Ordering::Release);
         let t0 = Instant::now();
         tokio::time::sleep(Duration::from_secs(args.throughput_window_secs)).await;
-        stop.store(true, Ordering::Relaxed);
+        stop.store(true, Ordering::Release);
+        let window = t0.elapsed().as_secs_f64();
         for t in tasks {
             let _ = t.await;
         }
-        let window = t0.elapsed().as_secs_f64();
-        // Latencies recorded during warmup by in-flight requests are dropped
-        // with the clear above; this matches the original harness.
         let ms: Vec<f64> = std::mem::take(&mut *lat.lock().unwrap())
             .into_iter()
             .map(|u| u as f64 / 1e3)
             .collect();
-        let n = count.load(Ordering::Relaxed);
+        let n = ms.len() as u64;
         let sample = ConcSample {
             concurrency: c,
             n_requests: n,
@@ -462,8 +505,25 @@ async fn main() {
         "kd_bench: mode={:?} shards={n_shards} true_log_capacity={} fills={:?}",
         args.mode, args.true_log_capacity, args.fill_percents
     );
-    if target.epoch().await != 0 {
-        eprintln!("warning: directory is not empty (epoch {}); pass --reset to the MySQL servers for a clean run", target.epoch().await);
+    // The workload publishes labels 0, 1, 2, ... as new registrations. On a
+    // directory that already holds them they would be updates, a different
+    // workload, so refuse to start unless every shard is empty.
+    let shard_epochs: Vec<u64> = match &target {
+        Target::Unsharded { cur, .. } => vec![cur.epoch],
+        Target::Sharded { dir, .. } => dir
+            .commitments_at(0)
+            .await
+            .expect("genesis commitments")
+            .iter()
+            .map(AkdScheme::commitment_epoch)
+            .collect(),
+    };
+    if shard_epochs.iter().any(|&e| e != 0) {
+        eprintln!(
+            "error: directory is not empty (shard epochs {shard_epochs:?}). Reset it first: \
+             --reset (unsharded), or `akd-cluster.sh start` (sharded)."
+        );
+        std::process::exit(2);
     }
 
     let cap = 1u64 << args.true_log_capacity;

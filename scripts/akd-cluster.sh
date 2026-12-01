@@ -9,8 +9,10 @@
 #   run      Start kd_bench on the bench VM in the background (args after `run`
 #            are passed to kd_bench; --shards is filled in)
 #   tail     Follow the bench log
+#   progress Print the bench's latest progress line and whether it is running
+#   stop     Stop kd_bench and the shard servers (VMs keep running)
 #   collect  Copy results and logs to ./bench-results/akd-sharded/$RUN/
-#   status   Show VMs, quotas, and whether processes are running
+#   status   Show VMs and regional quota usage
 #   down     Delete VMs, firewall rules, NAT, router and VPC
 #
 # Every VM is an n2-standard-16, the machine type of the Aegon runs. Shard
@@ -64,6 +66,13 @@ shard_addrs() {
 
 [[ $((N_SHARDS & (N_SHARDS - 1))) -eq 0 && $N_SHARDS -gt 0 ]] || die "N_SHARDS must be a power of two"
 
+# Waits for the given background PIDs; fails if any of them failed.
+wait_all() {
+  local failed=0 pid
+  for pid in "$@"; do wait "$pid" || failed=$((failed + 1)); done
+  [[ $failed -eq 0 ]] || die "$failed of $# parallel steps failed (see output above)"
+}
+
 create_vm() {
   local name="$1" tag="$2" disk="$3"
   if gc compute instances describe "$name" --zone="$ZONE" >/dev/null 2>&1; then
@@ -93,9 +102,10 @@ cmd_up() {
     log "firewall: bench -> shards on $SHARD_PORT"
     gc compute firewall-rules create "$FW_SHARD" --network="$NETWORK" --allow="tcp:${SHARD_PORT}" \
       --source-tags="$BENCH_TAG" --target-tags="$SHARD_TAG" >/dev/null; }
-  for i in $(seq 0 $((N_SHARDS - 1))); do create_vm "$(shard_name "$i")" "$SHARD_TAG" "$SHARD_DISK_GB" & done
-  create_vm "$(bench_name)" "$BENCH_TAG" "$BENCH_DISK_GB" &
-  wait
+  local pids=()
+  for i in $(seq 0 $((N_SHARDS - 1))); do create_vm "$(shard_name "$i")" "$SHARD_TAG" "$SHARD_DISK_GB" & pids+=($!); done
+  create_vm "$(bench_name)" "$BENCH_TAG" "$BENCH_DISK_GB" & pids+=($!)
+  wait_all "${pids[@]}"
   log "waiting for SSH"
   for vm in $(all_names); do
     until remote "$vm" true >/dev/null 2>&1; do sleep 5; done
@@ -106,26 +116,29 @@ cmd_up() {
 cmd_deploy() {
   log "building release binaries"
   (cd "$REPO" && cargo build --release -p kd_bench --bins)
-  local bin="$REPO/target/release"
+  local bin="$REPO/target/release" pids=()
   for i in $(seq 0 $((N_SHARDS - 1))); do
     (
+      set -e
       vm="$(shard_name "$i")"
       copy_to "$vm" "$bin/kd_shard_server"
       remote "$vm" "command -v docker >/dev/null || (sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker.io >/dev/null); sudo docker pull -q mysql:8.4 >/dev/null"
       log "$vm deployed"
-    ) &
+    ) & pids+=($!)
   done
-  ( copy_to "$(bench_name)" "$bin/kd_bench"; log "$(bench_name) deployed" ) &
-  wait
+  ( set -e; copy_to "$(bench_name)" "$bin/kd_bench"; log "$(bench_name) deployed" ) & pids+=($!)
+  wait_all "${pids[@]}"
 }
 
 cmd_start() {
+  local pids=()
   for i in $(seq 0 $((N_SHARDS - 1))); do
     (
+      set -e
       vm="$(shard_name "$i")"
       remote "$vm" "
         set -e
-        pkill -f '^./kd_shard_server' || true
+        pkill -x kd_shard_server || true
         sudo docker rm -f kd-mysql >/dev/null 2>&1 || true
         sudo rm -rf /var/lib/kd-mysql && sudo mkdir -p /var/lib/kd-mysql
         sudo docker run -d --name kd-mysql --network host -v /var/lib/kd-mysql:/var/lib/mysql \
@@ -133,24 +146,48 @@ cmd_start() {
           --innodb-buffer-pool-size=$MYSQL_BUFFER_POOL --innodb-flush-log-at-trx-commit=2 --sync-binlog=0 \
           --innodb-redo-log-capacity=8G --innodb-io-capacity=4000 --innodb-io-capacity-max=8000 \
           --innodb-flush-method=O_DIRECT --skip-log-bin --max-connections=2000 >/dev/null
-        until sudo docker exec kd-mysql mysqladmin -uroot -pexample ping 2>/dev/null | grep -q alive; do sleep 2; done
-        nohup ./kd_shard_server --listen 0.0.0.0:$SHARD_PORT --mysql-db akd --reset > shard.log 2>&1 &
-        sleep 3; grep -q listening shard.log
+        # Ping over TCP: during first-time init the image runs a temporary
+        # socket-only server, which a socket ping would report as alive.
+        until sudo docker exec kd-mysql mysqladmin -h127.0.0.1 --protocol=tcp -uroot -pexample ping 2>/dev/null | grep -q alive; do sleep 2; done
+        rm -f shard.log
+        setsid nohup ./kd_shard_server --listen 0.0.0.0:$SHARD_PORT --mysql-db akd --reset > shard.log 2>&1 < /dev/null &
+        for _ in \$(seq 1 60); do grep -q listening shard.log && exit 0; sleep 1; done
+        cat shard.log; exit 1
       "
       log "$vm: MySQL + kd_shard_server up"
-    ) &
+    ) & pids+=($!)
   done
-  wait
+  wait_all "${pids[@]}"
 }
 
 cmd_run() {
-  local shards; shards="$(shard_addrs)"
+  local shards args
+  shards="$(shard_addrs)"
+  args="$(printf '%q ' "$@")"
   log "starting kd_bench ($RUN) against $N_SHARDS shards"
-  remote "$(bench_name)" "mkdir -p $RUN && nohup ./kd_bench --mode sharded --shards $shards --output $RUN/result.json $* > $RUN/bench.log 2>&1 & echo started"
+  remote "$(bench_name)" "
+    pgrep -x kd_bench >/dev/null && { echo 'kd_bench is already running' >&2; exit 1; }
+    mkdir -p $RUN && setsid nohup ./kd_bench --mode sharded --shards $shards --output $RUN/result.json $args \
+      > $RUN/bench.log 2>&1 < /dev/null & echo started"
   echo "RUN=$RUN  (use: RUN=$RUN $0 tail | collect)"
 }
 
 cmd_tail() { remote "$(bench_name)" "tail -n 40 -f $RUN/bench.log"; }
+
+cmd_progress() {
+  remote "$(bench_name)" "
+    if pgrep -x kd_bench >/dev/null; then echo running; else echo 'not running'; fi
+    grep -E '^--- level|preload [0-9]|wrote|panicked|error' $RUN/bench.log | tail -n 3"
+}
+
+cmd_stop() {
+  remote "$(bench_name)" "pkill -x kd_bench || true"
+  for i in $(seq 0 $((N_SHARDS - 1))); do remote "$(shard_name "$i")" "pkill -x kd_shard_server || true" & done
+  wait; log "stopped"
+}
+
+# Lists any of this script's VMs that still exist.
+leftover_vms() { gc compute instances list --filter="name~^${PREFIX}-" --format="value(name)"; }
 
 cmd_collect() {
   local dest="$REPO/bench-results/akd-sharded/$RUN"
@@ -171,13 +208,17 @@ cmd_status() {
 
 cmd_down() {
   log "deleting VMs"
-  # shellcheck disable=SC2046
-  gc compute instances delete $(all_names) --zone="$ZONE" --quiet 2>/dev/null || true
+  local vms; vms="$(leftover_vms)"
+  # shellcheck disable=SC2086
+  [[ -z "$vms" ]] || gc compute instances delete $vms --zone="$ZONE" --quiet
   gc compute firewall-rules delete "$FW_SSH" "$FW_SHARD" --quiet 2>/dev/null || true
   gc compute routers nats delete "$NAT" --router="$ROUTER" --region="$REGION" --quiet 2>/dev/null || true
   gc compute routers delete "$ROUTER" --region="$REGION" --quiet 2>/dev/null || true
   gc compute networks delete "$NETWORK" --quiet 2>/dev/null || true
-  log "down"
+  vms="$(leftover_vms)"
+  [[ -z "$vms" ]] || die "VMs still exist (and are billing): $vms"
+  gc compute networks describe "$NETWORK" >/dev/null 2>&1 && die "network $NETWORK still exists"
+  log "down: no VMs, network, router or NAT left"
 }
 
 case "${1:-}" in
@@ -186,8 +227,10 @@ case "${1:-}" in
   start) cmd_start ;;
   run) shift; cmd_run "$@" ;;
   tail) cmd_tail ;;
+  progress) cmd_progress ;;
+  stop) cmd_stop ;;
   collect) cmd_collect ;;
   status) cmd_status ;;
   down) cmd_down ;;
-  *) sed -n '2,25p' "$0"; exit 1 ;;
+  *) sed -n '2,27p' "$0"; exit 1 ;;
 esac

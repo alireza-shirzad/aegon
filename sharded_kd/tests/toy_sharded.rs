@@ -80,11 +80,24 @@ async fn end_to_end_for_several_shard_counts() {
             |i: u32| ToyScheme::commitment_epoch(&cs1[dir.shard_of(&label(i)) as usize]);
         let since = shard_epoch_of(20);
         let h = dir.history(&label(20), &since).await.unwrap();
-        params.verify_history(&top, b, &label(20), &h).unwrap();
+        params
+            .verify_history(&top, b, &label(20), &since, &h)
+            .unwrap();
+        // A proof for a later start epoch does not answer the query for `since`.
+        let current = ToyScheme::commitment_epoch(&h.at.last().unwrap().commitment);
+        let narrower = dir.history(&label(20), &current).await.unwrap();
+        assert!(
+            params
+                .verify_history(&top, b, &label(20), &since, &narrower)
+                .is_err(),
+            "substituted history query accepted"
+        );
         let since = shard_epoch_of(5);
         let h = dir.history(&label(5), &since).await.unwrap();
         assert!(
-            params.verify_history(&top, b, &label(5), &h).is_err(),
+            params
+                .verify_history(&top, b, &label(5), &since, &h)
+                .is_err(),
             "changed value passed history"
         );
 

@@ -61,8 +61,19 @@ async fn sharded_akd_end_to_end() {
                 .await
                 .unwrap();
             let board = |_| None;
-            params.verify_history(&top, board, &label(i), &h).unwrap();
+            params
+                .verify_history(&top, board, &label(i), &HistoryParams::Complete, &h)
+                .unwrap();
             assert_eq!(h.inner.proof.update_proofs.len(), if i < 8 { 2 } else { 1 });
+            // A server answering "latest version only" to a request for the
+            // complete history must be caught.
+            let narrower = dir
+                .history(&label(i), &HistoryParams::MostRecent(1))
+                .await
+                .unwrap();
+            assert!(params
+                .verify_history(&top, board, &label(i), &HistoryParams::Complete, &narrower)
+                .is_err());
         }
 
         // Proof for one label does not verify for another.

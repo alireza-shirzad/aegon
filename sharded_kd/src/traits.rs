@@ -57,10 +57,15 @@ pub trait KdScheme: Send + Sync + 'static {
 
     /// Checks a history proof against the commitments at
     /// [`KdScheme::history_epochs`], given in the same order.
+    ///
+    /// `requested` is the query the client asked for. The proof must answer
+    /// exactly that query: a server may not substitute a narrower one (e.g.
+    /// only the latest version when the complete history was requested).
     fn verify_history(
         pp: &Self::PublicParams,
         commitments: &[Self::Commitment],
         label: &[u8],
+        requested: &Self::HistoryParams,
         proof: &Self::HistoryProof,
     ) -> Result<()>;
 

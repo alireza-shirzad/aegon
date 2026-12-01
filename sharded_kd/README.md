@@ -1,0 +1,53 @@
+# sharded_kd
+
+Generic sharding for key directories: give it any key directory, any VRF and
+any vector commitment, and it runs `η = 2^ν` instances of the directory behind
+one commitment.
+
+```text
+shard of a label   j = top ν bits of VRF(label)              (ShardRouter)
+shard commitment   C_j = the directory's own commitment, carrying its epoch
+leaf               leaf_j = "sharded_kd.leaf.v1" ‖ j ‖ C_j
+posted per epoch   (g, SHA256("sharded_kd.top.v1" ‖ g ‖ VC(leaf_0..leaf_{η-1})))
+lookup proof       VRF proof + C_j + VC root + VC opening of leaf_j + the shard's own proof
+audit of g → g+1   all C_j at g+1 + the shard's own audit proof for each shard that changed
+```
+
+Shards that receive no updates in an epoch keep their commitment (and epoch).
+An epoch with no updates at all keeps the vector commitment and gets a new
+posted digest.
+
+**Soundness** reduces to the inner directory's: VRF uniqueness pins each label
+to one shard, position binding of the VC pins each shard's commitment, and
+each shard is verified with its own verifiers. **Privacy** leaks, per epoch,
+which shards received updates (not which labels).
+
+## Pieces
+
+| Module | What |
+| :--- | :--- |
+| `traits` | `KdScheme` (verifiers, proof types, auditor state) and `KeyDirectory` (async server side) |
+| `router` | `ShardRouter`; `EcVrfRouter` (ECVRF over edwards25519) |
+| `vc` | `VectorCommitment`; `MerkleVc` (SHA-256) |
+| `sharded` | `ShardedDirectory`, `ShardedParams` (client verifiers), `ShardedAuditor` |
+| `remote` | `serve` a shard over TCP; `RemoteShard` client |
+| `toy` | a naive directory for testing the transform |
+| `adapters::akd` (feature `akd`) | `AkdShard`: an unmodified `akd::Directory` over any storage |
+| `adapters::aegon` (feature `aegon`) | `AegonShard`: one `aegon::server::Aegon` (BN254, KZH-k) |
+
+## Example
+
+```rust
+let shards = (0..4).map(|_| ToyDirectory::new()).collect();
+let dir = ShardedDirectory::new(shards, EcVrfRouter::insecure_fixed(), MerkleVc).await?;
+let top = dir.publish(vec![(b"alice".to_vec(), b"key-1".to_vec())]).await?;
+let proof = dir.lookup(b"alice").await?;
+assert_eq!(dir.params().verify_lookup(&top, b"alice", &proof)?, b"key-1");
+```
+
+## Tests
+
+```bash
+cargo test -p sharded_kd --features akd                              # toy, remote, AKD
+cargo test -p sharded_kd --features aegon --release --test aegon_sharded
+```

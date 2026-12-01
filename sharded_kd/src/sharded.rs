@@ -540,13 +540,15 @@ impl<S: KdScheme, R: ShardRouter, V: VectorCommitment> ShardedParams<S, R, V> {
         S::verify_lookup(&self.inner, &proof.at.commitment, label, &proof.inner)
     }
 
-    /// Checks a history proof. `current` is the latest top commitment;
-    /// `board` returns past top commitments (the bulletin board).
+    /// Checks a history proof for the query `requested`. `current` is the
+    /// latest top commitment; `board` returns past top commitments (the
+    /// bulletin board).
     pub fn verify_history(
         &self,
         current: &TopCommitment,
         board: impl Fn(u64) -> Option<TopCommitment>,
         label: &[u8],
+        requested: &S::HistoryParams,
         proof: &ShardedHistoryProof<S, R, V>,
     ) -> Result<()> {
         self.check_route(label, proof.shard, &proof.route)?;
@@ -580,7 +582,7 @@ impl<S: KdScheme, R: ShardRouter, V: VectorCommitment> ShardedParams<S, R, V> {
         }
         let commitments: Vec<S::Commitment> =
             proof.at.iter().map(|a| a.commitment.clone()).collect();
-        S::verify_history(&self.inner, &commitments, label, &proof.inner)
+        S::verify_history(&self.inner, &commitments, label, requested, &proof.inner)
     }
 }
 
@@ -594,6 +596,11 @@ pub struct ShardedAuditor<S: KdScheme, R: ShardRouter, V: VectorCommitment> {
 
 impl<S: KdScheme, R: ShardRouter, V: VectorCommitment> ShardedAuditor<S, R, V> {
     /// Starts from a top commitment and the shard commitments it commits to.
+    ///
+    /// Each shard's auditor state comes from [`KdScheme::new_auditor_state`].
+    /// For stateless audits (AKD) any epoch is a valid start. For schemes
+    /// whose audit carries a chain (Aegon), start where the chain starts
+    /// (global epoch 0), or the first verification will fail.
     pub fn new(
         params: ShardedParams<S, R, V>,
         start: &TopCommitment,

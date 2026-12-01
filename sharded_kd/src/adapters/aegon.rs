@@ -170,9 +170,17 @@ impl<H: HashSuite<Fr> + Send + Sync + 'static> KdScheme for AegonScheme<H> {
         ctx: &VerifierContext<Bn254, Pcs>,
         cs: &[AegonCommitment],
         label: &[u8],
+        s0: &u64,
         p: &AegonHistoryProof,
     ) -> Result<()> {
         let now = cs.last().ok_or_else(|| KdError::verify("no commitment"))?;
+        // The proof must cover the requested start epoch; omitting the
+        // consistency proof is only allowed when that start is now.
+        if p.s0 != *s0 || (p.consistency.is_none() && *s0 != now.epoch) {
+            return Err(KdError::verify(
+                "history proof does not answer the requested query",
+            ));
+        }
         Self::verify_lookup(ctx, now, label, &p.lookup)?;
         let Some(cons) = &p.consistency else {
             return Ok(());

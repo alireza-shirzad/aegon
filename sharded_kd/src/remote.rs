@@ -56,7 +56,8 @@ async fn handle<D: KeyDirectory>(dir: &D, req: &[u8]) -> Result<Vec<u8>> {
         OP_COMMITMENT => dir.commitment().await?.to_wire(),
         OP_PUBLISH => {
             let n = r.u64()?;
-            let mut updates = Vec::with_capacity(n as usize);
+            // `n` comes from the peer; don't let it size the allocation.
+            let mut updates = Vec::with_capacity((n as usize).min(1 << 20));
             for _ in 0..n {
                 updates.push((r.bytes()?.to_vec(), r.bytes()?.to_vec()));
             }
@@ -95,10 +96,21 @@ async fn serve_conn<D: KeyDirectory>(dir: Arc<D>, mut s: TcpStream) -> std::io::
 
 /// Serves `dir` on `listener` until the process exits. Each connection is
 /// handled on its own task; requests on one connection are sequential.
+/// Accept errors (e.g. a connection reset during the handshake, or running
+/// out of file descriptors) are logged and do not stop the server.
 pub async fn serve<D: KeyDirectory>(dir: Arc<D>, listener: TcpListener) -> std::io::Result<()> {
     loop {
-        let (s, _) = listener.accept().await?;
-        s.set_nodelay(true)?;
+        let s = match listener.accept().await {
+            Ok((s, _)) => s,
+            Err(e) => {
+                eprintln!("accept failed: {e}");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        if let Err(e) = s.set_nodelay(true) {
+            eprintln!("set_nodelay failed: {e}");
+        }
         let dir = Arc::clone(&dir);
         tokio::spawn(async move {
             if let Err(e) = serve_conn(dir, s).await {
@@ -109,6 +121,11 @@ pub async fn serve<D: KeyDirectory>(dir: Arc<D>, listener: TcpListener) -> std::
 }
 
 /// A shard on another machine, reached over a pool of persistent connections.
+///
+/// A connection that fails mid-request is dropped rather than returned to the
+/// pool, so a later request reconnects. Requests have no timeout: a shard
+/// that stops responding stalls its callers, which benchmarks detect by
+/// watching progress rather than by failing a request.
 pub struct RemoteShard<S: KdScheme> {
     addr: String,
     pp: S::PublicParams,
