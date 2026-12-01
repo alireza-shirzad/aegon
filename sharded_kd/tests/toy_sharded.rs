@@ -24,7 +24,7 @@ async fn build(n: usize) -> Dir {
         .unwrap()
 }
 
-async fn board(dir: &Dir) -> Vec<TopCommitment<MerkleVc>> {
+async fn board(dir: &Dir) -> Vec<TopCommitment> {
     let top = dir.top().await;
     let mut out = Vec::new();
     for e in 0..=top.epoch {
@@ -251,4 +251,74 @@ async fn tampered_audits_rejected() {
     assert_eq!(a.epoch(), 0);
     a.verify_next(&tops[1], &p1).await.unwrap();
     a.verify_next(&tops[2], &p2).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_epochs_keep_the_root_and_change_the_digest() {
+    let dir = build(4).await;
+    let params = dir.params();
+    let genesis = dir.top().await;
+    let mut auditor = ShardedAuditor::new(
+        params.clone(),
+        &genesis,
+        dir.commitments_at(0).await.unwrap(),
+    )
+    .unwrap();
+
+    let t1 = dir
+        .publish((0..20).map(|i| (label(i), value(i, 0))).collect())
+        .await
+        .unwrap();
+    let p1 = dir.lookup(&label(3)).await.unwrap();
+    let t2 = dir.publish(vec![]).await.unwrap(); // empty epoch
+    let t3 = dir.publish(vec![]).await.unwrap(); // and another
+    assert_eq!((t2.epoch, t3.epoch), (2, 3));
+    assert!(
+        t1.digest != t2.digest && t2.digest != t3.digest,
+        "digest must bind the epoch"
+    );
+
+    // Same shard commitments, same vector commitment underneath.
+    let p3 = dir.lookup(&label(3)).await.unwrap();
+    assert_eq!(p1.at.vc_root, p3.at.vc_root);
+    assert_eq!(
+        params.verify_lookup(&t3, &label(3), &p3).unwrap(),
+        value(3, 0)
+    );
+
+    // The epoch-1 proof, unchanged, is rejected at epoch 3: it names epoch 1.
+    assert!(params.verify_lookup(&t3, &label(3), &p1).is_err());
+    // Relabelled as epoch 3 it verifies, correctly: nothing changed, so the
+    // shard state it proves is the current one.
+    let mut q = sharded_kd::ShardedLookupProof::from_wire(&p1.to_wire()).unwrap();
+    q.at.global_epoch = 3;
+    params.verify_lookup(&t3, &label(3), &q).unwrap();
+    // Relabelled as an epoch whose root differs (genesis: empty shards), it fails.
+    q.at.global_epoch = 0;
+    assert!(params.verify_lookup(&genesis, &label(3), &q).is_err());
+
+    // The auditor accepts empty epochs (no inner proofs, shards unchanged).
+    for e in 0..3 {
+        let proof = dir.audit(e).await.unwrap();
+        if e > 0 {
+            assert!(proof.inner.is_empty());
+        }
+        auditor
+            .verify_next(&dir.top_at(e + 1).await.unwrap(), &proof)
+            .await
+            .unwrap();
+    }
+    // An audit proof for epoch 2 cannot be passed off as epoch 3.
+    let mut a = ShardedAuditor::new(
+        params.clone(),
+        &genesis,
+        dir.commitments_at(0).await.unwrap(),
+    )
+    .unwrap();
+    a.verify_next(&t1, &dir.audit(0).await.unwrap())
+        .await
+        .unwrap();
+    let mut p = dir.audit(1).await.unwrap();
+    p.epoch = 2;
+    assert!(a.verify_next(&t3, &p).await.is_err());
 }

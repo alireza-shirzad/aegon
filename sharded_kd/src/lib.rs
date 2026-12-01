@@ -42,7 +42,7 @@ mod wire;
 pub use error::KdError;
 pub use router::{EcVrfRouter, ShardRouter};
 pub use sharded::{
-    PublishReport, ShardOpening, ShardedAuditProof, ShardedAuditor, ShardedDirectory,
+    top_digest, PublishReport, ShardOpening, ShardedAuditProof, ShardedAuditor, ShardedDirectory,
     ShardedHistoryProof, ShardedLookupProof, ShardedParams, TopCommitment,
 };
 pub use traits::{KdScheme, KeyDirectory, Label, Value};

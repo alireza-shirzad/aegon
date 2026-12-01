@@ -49,7 +49,7 @@ async fn remote_shards_end_to_end() {
     let dir = Arc::new(dir);
     let mut tasks = Vec::new();
     for i in 0..50u32 {
-        let (dir, params, top) = (Arc::clone(&dir), params.clone(), top.clone());
+        let (dir, params, top) = (Arc::clone(&dir), params.clone(), top);
         tasks.push(tokio::spawn(async move {
             let p = dir.lookup(&label(i)).await.unwrap();
             let v = params.verify_lookup(&top, &label(i), &p).unwrap();
