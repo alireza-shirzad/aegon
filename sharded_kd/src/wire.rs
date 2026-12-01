@@ -32,6 +32,19 @@ impl Wire for [u8; 32] {
     }
 }
 
+impl Wire for u64 {
+    fn to_wire(&self) -> Vec<u8> {
+        self.to_le_bytes().to_vec()
+    }
+    fn from_wire(bytes: &[u8]) -> Result<Self> {
+        Ok(u64::from_le_bytes(
+            bytes
+                .try_into()
+                .map_err(|_| KdError::Decode("expected 8 bytes".into()))?,
+        ))
+    }
+}
+
 impl Wire for () {
     fn to_wire(&self) -> Vec<u8> {
         Vec::new()

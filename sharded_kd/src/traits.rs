@@ -28,7 +28,7 @@ pub trait KdScheme: Send + Sync + 'static {
     type LookupProof: Clone + Send + Sync + Wire;
     /// Parameters of a history query (e.g. AKD's `HistoryParams`, or the
     /// start epoch of an Aegon consistency proof).
-    type HistoryParams: Clone + Send + Sync;
+    type HistoryParams: Clone + Send + Sync + Wire;
     /// Proves something about one label across epochs.
     type HistoryProof: Clone + Send + Sync + Wire;
     /// Proves one epoch transition is valid.
@@ -109,4 +109,11 @@ pub trait KeyDirectory: Send + Sync + 'static {
 
     /// Proves the transition from epoch `prev_epoch` to `prev_epoch + 1`.
     async fn audit(&self, prev_epoch: u64) -> Result<<Self::Scheme as KdScheme>::AuditProof>;
+
+    /// Server-side compute time of this shard's most recent call, if the
+    /// shard measures it (remote shards do). Exact only when calls to this
+    /// shard are not concurrent.
+    fn last_server_ns(&self) -> Option<u64> {
+        None
+    }
 }

@@ -1,0 +1,226 @@
+//! Running a shard on another machine.
+//!
+//! [`serve`] exposes any [`KeyDirectory`] over TCP; [`RemoteShard`] is a
+//! [`KeyDirectory`] that forwards to it. Messages are length-prefixed frames
+//! of the scheme's [`Wire`] encodings, so the bytes on the wire are exactly
+//! the proof sizes the benchmarks report. Each response carries the time the
+//! server spent computing it, so callers can separate proving from network.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+use async_trait::async_trait;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
+use tokio::sync::{Mutex, Semaphore};
+
+use crate::wire::{Reader, Writer};
+use crate::{KdError, KdScheme, KeyDirectory, Label, Result, Value, Wire};
+
+const OP_COMMITMENT: u8 = 0;
+const OP_PUBLISH: u8 = 1;
+const OP_LOOKUP: u8 = 2;
+const OP_HISTORY: u8 = 3;
+const OP_AUDIT: u8 = 4;
+
+/// Frames larger than this are refused (an AKD audit proof for a large
+/// epoch can reach hundreds of MB).
+const MAX_FRAME: u64 = 8 << 30;
+
+async fn write_frame(s: &mut TcpStream, body: &[u8]) -> std::io::Result<()> {
+    s.write_all(&(body.len() as u64).to_le_bytes()).await?;
+    s.write_all(body).await
+}
+
+async fn read_frame(s: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+    let mut len = [0u8; 8];
+    s.read_exact(&mut len).await?;
+    let len = u64::from_le_bytes(len);
+    if len > MAX_FRAME {
+        return Err(std::io::Error::other(format!(
+            "frame of {len} bytes refused"
+        )));
+    }
+    let mut buf = vec![0u8; len as usize];
+    s.read_exact(&mut buf).await?;
+    Ok(buf)
+}
+
+async fn handle<D: KeyDirectory>(dir: &D, req: &[u8]) -> Result<Vec<u8>> {
+    let (&op, body) = req
+        .split_first()
+        .ok_or_else(|| KdError::Decode("empty request".into()))?;
+    let mut r = Reader(body);
+    let out = match op {
+        OP_COMMITMENT => dir.commitment().await?.to_wire(),
+        OP_PUBLISH => {
+            let n = r.u64()?;
+            let mut updates = Vec::with_capacity(n as usize);
+            for _ in 0..n {
+                updates.push((r.bytes()?.to_vec(), r.bytes()?.to_vec()));
+            }
+            dir.publish(updates).await?.to_wire()
+        }
+        OP_LOOKUP => dir.lookup(r.bytes()?).await?.to_wire(),
+        OP_HISTORY => {
+            let label = r.bytes()?.to_vec();
+            let params = <D::Scheme as KdScheme>::HistoryParams::from_wire(r.bytes()?)?;
+            dir.history(&label, &params).await?.to_wire()
+        }
+        OP_AUDIT => dir.audit(r.u64()?).await?.to_wire(),
+        _ => return Err(KdError::Decode(format!("unknown op {op}"))),
+    };
+    Ok(out)
+}
+
+async fn serve_conn<D: KeyDirectory>(dir: Arc<D>, mut s: TcpStream) -> std::io::Result<()> {
+    loop {
+        let req = match read_frame(&mut s).await {
+            Ok(r) => r,
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let t = Instant::now();
+        let res = handle(&*dir, &req).await;
+        let ns = t.elapsed().as_nanos() as u64;
+        let mut w = Writer::new();
+        match res {
+            Ok(payload) => w.u32(0).u64(ns).bytes(&payload),
+            Err(e) => w.u32(1).u64(ns).bytes(e.to_string().as_bytes()),
+        };
+        write_frame(&mut s, &w.0).await?;
+    }
+}
+
+/// Serves `dir` on `listener` until the process exits. Each connection is
+/// handled on its own task; requests on one connection are sequential.
+pub async fn serve<D: KeyDirectory>(dir: Arc<D>, listener: TcpListener) -> std::io::Result<()> {
+    loop {
+        let (s, _) = listener.accept().await?;
+        s.set_nodelay(true)?;
+        let dir = Arc::clone(&dir);
+        tokio::spawn(async move {
+            if let Err(e) = serve_conn(dir, s).await {
+                eprintln!("shard connection closed: {e}");
+            }
+        });
+    }
+}
+
+/// A shard on another machine, reached over a pool of persistent connections.
+pub struct RemoteShard<S: KdScheme> {
+    addr: String,
+    pp: S::PublicParams,
+    idle: Mutex<Vec<TcpStream>>,
+    permits: Semaphore,
+    last_server_ns: AtomicU64,
+    last_response_bytes: AtomicU64,
+}
+
+impl<S: KdScheme> RemoteShard<S> {
+    /// A client for the shard at `addr`, using at most `max_conns`
+    /// simultaneous connections. `pp` are the shard's public parameters,
+    /// which the caller obtains out of band (e.g. the published VRF key).
+    pub async fn connect(
+        addr: impl ToSocketAddrs + ToString,
+        pp: S::PublicParams,
+        max_conns: usize,
+    ) -> Result<Self> {
+        let shard = Self {
+            addr: addr.to_string(),
+            pp,
+            idle: Mutex::new(Vec::new()),
+            permits: Semaphore::new(max_conns.max(1)),
+            last_server_ns: AtomicU64::new(0),
+            last_response_bytes: AtomicU64::new(0),
+        };
+        shard.commitment().await?; // fail fast if unreachable
+        Ok(shard)
+    }
+
+    /// Size of the most recent response on the wire.
+    pub fn last_response_bytes(&self) -> u64 {
+        self.last_response_bytes.load(Ordering::Relaxed)
+    }
+
+    async fn call(&self, req: Vec<u8>) -> Result<Vec<u8>> {
+        let io = |e: std::io::Error| KdError::Directory(format!("shard {}: {e}", self.addr));
+        let _permit = self.permits.acquire().await.expect("semaphore closed");
+        let pooled = self.idle.lock().await.pop();
+        let mut conn = match pooled {
+            Some(c) => c,
+            None => {
+                let c = TcpStream::connect(&self.addr).await.map_err(io)?;
+                c.set_nodelay(true).map_err(io)?;
+                c
+            }
+        };
+        write_frame(&mut conn, &req).await.map_err(io)?;
+        let resp = read_frame(&mut conn).await.map_err(io)?;
+        self.idle.lock().await.push(conn);
+        let mut r = Reader(&resp);
+        let status = r.u32()?;
+        self.last_server_ns.store(r.u64()?, Ordering::Relaxed);
+        let payload = r.bytes()?;
+        self.last_response_bytes
+            .store(resp.len() as u64 + 8, Ordering::Relaxed);
+        if status == 0 {
+            Ok(payload.to_vec())
+        } else {
+            Err(KdError::Directory(format!(
+                "shard {}: {}",
+                self.addr,
+                String::from_utf8_lossy(payload)
+            )))
+        }
+    }
+}
+
+fn op(op: u8) -> Writer {
+    Writer(vec![op])
+}
+
+#[async_trait]
+impl<S: KdScheme> KeyDirectory for RemoteShard<S> {
+    type Scheme = S;
+
+    fn public_params(&self) -> S::PublicParams {
+        self.pp.clone()
+    }
+
+    async fn publish(&self, updates: Vec<(Label, Value)>) -> Result<S::Commitment> {
+        let mut w = op(OP_PUBLISH);
+        w.u64(updates.len() as u64);
+        for (l, v) in &updates {
+            w.bytes(l).bytes(v);
+        }
+        S::Commitment::from_wire(&self.call(w.0).await?)
+    }
+
+    async fn commitment(&self) -> Result<S::Commitment> {
+        S::Commitment::from_wire(&self.call(op(OP_COMMITMENT).0).await?)
+    }
+
+    async fn lookup(&self, label: &[u8]) -> Result<S::LookupProof> {
+        let mut w = op(OP_LOOKUP);
+        w.bytes(label);
+        S::LookupProof::from_wire(&self.call(w.0).await?)
+    }
+
+    async fn history(&self, label: &[u8], params: &S::HistoryParams) -> Result<S::HistoryProof> {
+        let mut w = op(OP_HISTORY);
+        w.bytes(label).bytes(&params.to_wire());
+        S::HistoryProof::from_wire(&self.call(w.0).await?)
+    }
+
+    async fn audit(&self, prev_epoch: u64) -> Result<S::AuditProof> {
+        let mut w = op(OP_AUDIT);
+        w.u64(prev_epoch);
+        S::AuditProof::from_wire(&self.call(w.0).await?)
+    }
+
+    fn last_server_ns(&self) -> Option<u64> {
+        Some(self.last_server_ns.load(Ordering::Relaxed))
+    }
+}

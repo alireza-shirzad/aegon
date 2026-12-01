@@ -20,7 +20,7 @@ futures = "0.3"
 rayon = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
-tokio = { version = "1", features = ["sync", "rt", "rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["sync", "rt", "rt-multi-thread", "macros", "net", "io-util", "time"] }
 
 # --- akd adapter ---
 # Same feature set as the original AKD benchmark (default + whatsapp_v1 + serde).
@@ -38,7 +38,7 @@ rand_chacha = { workspace = true, optional = true }
 
 [dev-dependencies]
 aegon = { path = "../aegon" }
-tokio = { version = "1", features = ["sync", "rt", "rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["sync", "rt", "rt-multi-thread", "macros", "net", "io-util", "time"] }
 
 [lints]
 workspace = true

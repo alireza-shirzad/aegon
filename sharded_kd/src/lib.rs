@@ -31,6 +31,7 @@
 
 pub mod adapters;
 mod error;
+pub mod remote;
 pub mod router;
 pub mod sharded;
 pub mod toy;

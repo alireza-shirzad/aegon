@@ -104,6 +104,34 @@ impl Wire for AkdHistoryProof {
     }
 }
 
+fn write_history_params(w: &mut Writer, p: HistoryParams) {
+    match p {
+        HistoryParams::Complete => w.u64(0),
+        HistoryParams::MostRecent(n) => w.u64(n as u64 + 1),
+    };
+}
+
+fn read_history_params(r: &mut Reader<'_>) -> Result<HistoryParams> {
+    Ok(match r.u64()? {
+        0 => HistoryParams::Complete,
+        n => HistoryParams::MostRecent((n - 1) as usize),
+    })
+}
+
+impl Wire for HistoryParams {
+    fn to_wire(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        write_history_params(&mut w, *self);
+        w.0
+    }
+    fn from_wire(b: &[u8]) -> Result<Self> {
+        let mut r = Reader(b);
+        let p = read_history_params(&mut r)?;
+        r.finish()?;
+        Ok(p)
+    }
+}
+
 /// `Directory::audit` proof for one epoch.
 #[derive(Clone)]
 pub struct AkdAuditProof(pub AppendOnlyProof);
