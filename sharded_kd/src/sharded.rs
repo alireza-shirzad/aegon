@@ -1,0 +1,774 @@
+//! The sharding transform: η instances of a directory behind one commitment.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+use tokio::sync::RwLock;
+
+use crate::wire::{Reader, Writer};
+use crate::{
+    KdError, KdScheme, KeyDirectory, Label, Result, ShardRouter, Value, VectorCommitment, Wire,
+};
+
+type Commitment<D> = <<D as KeyDirectory>::Scheme as KdScheme>::Commitment;
+
+/// The VC leaf for shard `j`: binds the shard index to its commitment (which
+/// carries the shard's epoch), so shards cannot be swapped or replayed.
+pub fn leaf_bytes<S: KdScheme>(shard: u32, c: &S::Commitment) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.bytes(b"sharded_kd.leaf.v1")
+        .u32(shard)
+        .bytes(&c.to_wire());
+    w.0
+}
+
+fn leaves<S: KdScheme>(cs: &[S::Commitment]) -> Vec<Vec<u8>> {
+    cs.iter()
+        .enumerate()
+        .map(|(j, c)| leaf_bytes::<S>(j as u32, c))
+        .collect()
+}
+
+// ------------------------------------------------------------------ public types
+
+/// What the sharded directory posts each epoch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TopCommitment<V: VectorCommitment> {
+    /// Global epoch; advances by one per sharded publish.
+    pub epoch: u64,
+    /// Commitment to the vector of shard leaves.
+    pub vc: V::Commitment,
+}
+
+/// Everything a client or auditor needs to verify sharded proofs.
+pub struct ShardedParams<S: KdScheme, R: ShardRouter, V: VectorCommitment> {
+    /// Public parameters of the inner scheme (shared by all shards).
+    pub inner: S::PublicParams,
+    /// Routing VRF key.
+    pub router_pk: R::PublicKey,
+    /// Vector commitment parameters.
+    pub vc: V,
+    /// `log2` of the number of shards.
+    pub log_n_shards: u32,
+}
+
+impl<S: KdScheme, R: ShardRouter, V: VectorCommitment> Clone for ShardedParams<S, R, V> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            router_pk: self.router_pk.clone(),
+            vc: self.vc.clone(),
+            log_n_shards: self.log_n_shards,
+        }
+    }
+}
+
+/// A shard's commitment at some global epoch, opened against that epoch's
+/// top commitment.
+pub struct ShardOpening<S: KdScheme, V: VectorCommitment> {
+    /// The global epoch whose [`TopCommitment`] this opens against.
+    pub global_epoch: u64,
+    /// The shard's commitment at that epoch.
+    pub commitment: S::Commitment,
+    /// VC opening of the shard's leaf.
+    pub opening: V::Opening,
+}
+
+impl<S: KdScheme, V: VectorCommitment> Clone for ShardOpening<S, V> {
+    fn clone(&self) -> Self {
+        Self {
+            global_epoch: self.global_epoch,
+            commitment: self.commitment.clone(),
+            opening: self.opening.clone(),
+        }
+    }
+}
+
+/// Proof of a label's current value in the sharded directory.
+pub struct ShardedLookupProof<S: KdScheme, R: ShardRouter, V: VectorCommitment> {
+    /// The label's shard.
+    pub shard: u32,
+    /// Routing proof.
+    pub route: R::Proof,
+    /// The shard's commitment at the current epoch.
+    pub at: ShardOpening<S, V>,
+    /// The shard's own lookup proof.
+    pub inner: S::LookupProof,
+}
+
+/// Proof of a history query in the sharded directory.
+pub struct ShardedHistoryProof<S: KdScheme, R: ShardRouter, V: VectorCommitment> {
+    /// The label's shard.
+    pub shard: u32,
+    /// Routing proof.
+    pub route: R::Proof,
+    /// The shard's commitments at each epoch the inner proof needs
+    /// ([`KdScheme::history_epochs`]), oldest first; the last is current.
+    pub at: Vec<ShardOpening<S, V>>,
+    /// The shard's own history proof.
+    pub inner: S::HistoryProof,
+}
+
+/// Proof that global epoch `epoch` validly follows `epoch - 1`.
+pub struct ShardedAuditProof<S: KdScheme> {
+    /// The new global epoch.
+    pub epoch: u64,
+    /// Every shard's commitment at the new epoch.
+    pub commitments: Vec<S::Commitment>,
+    /// Inner audit proofs of the shards that changed, by shard index (ascending).
+    pub inner: Vec<(u32, S::AuditProof)>,
+}
+
+// ------------------------------------------------------------------ server
+
+struct EpochState<S: KdScheme, V: VectorCommitment> {
+    commitments: Vec<S::Commitment>,
+    vc: V::Commitment,
+    data: V::ProverData,
+}
+
+struct State<S: KdScheme, V: VectorCommitment> {
+    /// Indexed by global epoch.
+    epochs: Vec<EpochState<S, V>>,
+    /// Per shard: shard epoch -> first global epoch at which it is the leaf.
+    shard_epoch_at: Vec<BTreeMap<u64, u64>>,
+}
+
+/// Timing of one sharded publish, for benchmarks.
+#[derive(Clone, Debug, Default)]
+pub struct PublishReport {
+    /// Time to route the batch (one VRF evaluation per label, in parallel).
+    pub route_ns: u64,
+    /// Wall time of each shard's publish (`None` if it got no updates).
+    pub shard_ns: Vec<Option<u64>>,
+    /// Time to recompute the vector commitment.
+    pub vc_ns: u64,
+    /// End-to-end time.
+    pub total_ns: u64,
+}
+
+/// `η = 2^ν` shards of a key directory behind one commitment.
+///
+/// Publishes take a write lock for their whole duration, so lookups never
+/// observe a half-published epoch.
+pub struct ShardedDirectory<D: KeyDirectory, R: ShardRouter, V: VectorCommitment> {
+    shards: Vec<Arc<D>>,
+    router: Arc<R>,
+    vc: V,
+    log_n: u32,
+    params: ShardedParams<D::Scheme, R, V>,
+    state: RwLock<State<D::Scheme, V>>,
+}
+
+impl<D: KeyDirectory, R: ShardRouter, V: VectorCommitment> ShardedDirectory<D, R, V> {
+    /// Wraps `shards` (a power of two, sharing public parameters). Global
+    /// epoch 0 commits to their current commitments.
+    pub async fn new(shards: Vec<D>, router: R, vc: V) -> Result<Self> {
+        if shards.is_empty() || !shards.len().is_power_of_two() {
+            return Err(KdError::Invalid(format!(
+                "shard count {} is not a power of two",
+                shards.len()
+            )));
+        }
+        let log_n = shards.len().trailing_zeros();
+        let mut commitments = Vec::with_capacity(shards.len());
+        for s in &shards {
+            commitments.push(s.commitment().await?);
+        }
+        let (c, data) = vc.commit(&leaves::<D::Scheme>(&commitments));
+        let shard_epoch_at = commitments
+            .iter()
+            .map(|c| BTreeMap::from([(D::Scheme::commitment_epoch(c), 0u64)]))
+            .collect();
+        let params = ShardedParams {
+            inner: shards[0].public_params(),
+            router_pk: router.public_key(),
+            vc: vc.clone(),
+            log_n_shards: log_n,
+        };
+        Ok(Self {
+            shards: shards.into_iter().map(Arc::new).collect(),
+            router: Arc::new(router),
+            vc,
+            log_n,
+            params,
+            state: RwLock::new(State {
+                epochs: vec![EpochState {
+                    commitments,
+                    vc: c,
+                    data,
+                }],
+                shard_epoch_at,
+            }),
+        })
+    }
+
+    /// Verification parameters for clients and auditors.
+    pub fn params(&self) -> ShardedParams<D::Scheme, R, V> {
+        self.params.clone()
+    }
+
+    /// Number of shards.
+    pub fn n_shards(&self) -> usize {
+        self.shards.len()
+    }
+
+    /// Direct access to a shard (e.g. to read its storage statistics).
+    pub fn shard(&self, j: usize) -> &Arc<D> {
+        &self.shards[j]
+    }
+
+    /// The shard `label` routes to.
+    pub fn shard_of(&self, label: &[u8]) -> u32 {
+        self.router.route(label, self.log_n).0
+    }
+
+    /// The latest top commitment.
+    pub async fn top(&self) -> TopCommitment<V> {
+        let st = self.state.read().await;
+        let e = st.epochs.len() - 1;
+        TopCommitment {
+            epoch: e as u64,
+            vc: st.epochs[e].vc.clone(),
+        }
+    }
+
+    /// The top commitment of a past global epoch (the bulletin board).
+    pub async fn top_at(&self, epoch: u64) -> Option<TopCommitment<V>> {
+        let st = self.state.read().await;
+        st.epochs.get(epoch as usize).map(|e| TopCommitment {
+            epoch,
+            vc: e.vc.clone(),
+        })
+    }
+
+    /// Every shard's commitment at a global epoch (what an auditor starts from).
+    pub async fn commitments_at(&self, epoch: u64) -> Option<Vec<Commitment<D>>> {
+        let st = self.state.read().await;
+        st.epochs.get(epoch as usize).map(|e| e.commitments.clone())
+    }
+
+    /// Publishes one global epoch. See [`Self::publish_with_report`].
+    pub async fn publish(&self, updates: Vec<(Label, Value)>) -> Result<TopCommitment<V>> {
+        Ok(self.publish_with_report(updates).await?.0)
+    }
+
+    /// Routes `updates` to their shards, publishes every shard that received
+    /// any in parallel, and commits to the new shard commitments.
+    ///
+    /// If a shard fails, shards that already published are ahead of the
+    /// committed state and the directory must be recovered by the operator.
+    pub async fn publish_with_report(
+        &self,
+        updates: Vec<(Label, Value)>,
+    ) -> Result<(TopCommitment<V>, PublishReport)> {
+        let t0 = Instant::now();
+        let mut st = self.state.write().await;
+
+        {
+            let mut seen = std::collections::HashSet::with_capacity(updates.len());
+            if !updates.iter().all(|(l, _)| seen.insert(l)) {
+                return Err(KdError::Invalid("duplicate label in batch".into()));
+            }
+        }
+
+        // Route in parallel off the async runtime.
+        let (router, log_n) = (Arc::clone(&self.router), self.log_n);
+        let (updates, shard_ids) = tokio::task::spawn_blocking(move || {
+            use rayon::prelude::*;
+            let ids: Vec<u32> = updates
+                .par_iter()
+                .map(|(l, _)| router.route(l, log_n).0)
+                .collect();
+            (updates, ids)
+        })
+        .await
+        .map_err(|e| KdError::Directory(format!("routing task failed: {e}")))?;
+        let route_ns = t0.elapsed().as_nanos() as u64;
+
+        let mut groups: Vec<Vec<(Label, Value)>> = vec![Vec::new(); self.shards.len()];
+        for (u, j) in updates.into_iter().zip(shard_ids) {
+            groups[j as usize].push(u);
+        }
+
+        let mut tasks = Vec::new();
+        for (j, group) in groups.into_iter().enumerate() {
+            if group.is_empty() {
+                continue;
+            }
+            let shard = Arc::clone(&self.shards[j]);
+            tasks.push(tokio::spawn(async move {
+                let t = Instant::now();
+                let r = shard.publish(group).await;
+                (j, r, t.elapsed().as_nanos() as u64)
+            }));
+        }
+
+        let last = st.epochs.last().unwrap();
+        let mut commitments = last.commitments.clone();
+        let mut shard_ns = vec![None; self.shards.len()];
+        let mut first_err = None;
+        for t in tasks {
+            let (j, r, ns) = t
+                .await
+                .map_err(|e| KdError::Directory(format!("shard task failed: {e}")))?;
+            shard_ns[j] = Some(ns);
+            match r {
+                Ok(c) => {
+                    let (old, new) = (
+                        D::Scheme::commitment_epoch(&commitments[j]),
+                        D::Scheme::commitment_epoch(&c),
+                    );
+                    if new != old + 1 {
+                        first_err.get_or_insert(KdError::Directory(format!(
+                            "shard {j} moved from epoch {old} to {new}, expected {}",
+                            old + 1
+                        )));
+                    }
+                    commitments[j] = c;
+                }
+                Err(e) => {
+                    first_err.get_or_insert(KdError::Directory(format!("shard {j}: {e}")));
+                }
+            }
+        }
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+
+        let tv = Instant::now();
+        let (vc, data) = self.vc.commit(&leaves::<D::Scheme>(&commitments));
+        let vc_ns = tv.elapsed().as_nanos() as u64;
+        let epoch = st.epochs.len() as u64;
+        for (j, c) in commitments.iter().enumerate() {
+            st.shard_epoch_at[j]
+                .entry(D::Scheme::commitment_epoch(c))
+                .or_insert(epoch);
+        }
+        st.epochs.push(EpochState {
+            commitments,
+            vc: vc.clone(),
+            data,
+        });
+
+        let report = PublishReport {
+            route_ns,
+            shard_ns,
+            vc_ns,
+            total_ns: t0.elapsed().as_nanos() as u64,
+        };
+        Ok((TopCommitment { epoch, vc }, report))
+    }
+
+    /// Proves the current value of `label`.
+    pub async fn lookup(&self, label: &[u8]) -> Result<ShardedLookupProof<D::Scheme, R, V>> {
+        let (shard, route) = self.router.route(label, self.log_n);
+        let st = self.state.read().await;
+        let g = st.epochs.len() - 1;
+        let e = &st.epochs[g];
+        let at = ShardOpening {
+            global_epoch: g as u64,
+            commitment: e.commitments[shard as usize].clone(),
+            opening: self.vc.open(&e.data, shard as usize),
+        };
+        let inner = self.shards[shard as usize].lookup(label).await?;
+        Ok(ShardedLookupProof {
+            shard,
+            route,
+            at,
+            inner,
+        })
+    }
+
+    /// Answers a history query for `label`.
+    pub async fn history(
+        &self,
+        label: &[u8],
+        params: &<D::Scheme as KdScheme>::HistoryParams,
+    ) -> Result<ShardedHistoryProof<D::Scheme, R, V>> {
+        let (shard, route) = self.router.route(label, self.log_n);
+        let j = shard as usize;
+        let st = self.state.read().await;
+        let current = D::Scheme::commitment_epoch(&st.epochs.last().unwrap().commitments[j]);
+        let inner = self.shards[j].history(label, params).await?;
+        let mut at = Vec::new();
+        for e in D::Scheme::history_epochs(&inner, current) {
+            // Open against the latest global epoch for the current shard epoch,
+            // and the first global epoch where the shard reached `e` otherwise.
+            let g = if e == current {
+                st.epochs.len() as u64 - 1
+            } else {
+                *st.shard_epoch_at[j]
+                    .get(&e)
+                    .ok_or_else(|| KdError::NotFound(format!("shard {j} epoch {e}")))?
+            };
+            let es = &st.epochs[g as usize];
+            at.push(ShardOpening {
+                global_epoch: g,
+                commitment: es.commitments[j].clone(),
+                opening: self.vc.open(&es.data, j),
+            });
+        }
+        Ok(ShardedHistoryProof {
+            shard,
+            route,
+            at,
+            inner,
+        })
+    }
+
+    /// Proves global epoch `prev_epoch + 1` validly follows `prev_epoch`.
+    pub async fn audit(&self, prev_epoch: u64) -> Result<ShardedAuditProof<D::Scheme>> {
+        let st = self.state.read().await;
+        let (Some(prev), Some(next)) = (
+            st.epochs.get(prev_epoch as usize),
+            st.epochs.get(prev_epoch as usize + 1),
+        ) else {
+            return Err(KdError::NotFound(format!(
+                "global epochs {prev_epoch}..={}",
+                prev_epoch + 1
+            )));
+        };
+        let mut tasks = Vec::new();
+        for j in 0..self.shards.len() {
+            let (a, b) = (&prev.commitments[j], &next.commitments[j]);
+            if D::Scheme::commitment_epoch(a) != D::Scheme::commitment_epoch(b) {
+                let shard = Arc::clone(&self.shards[j]);
+                let e = D::Scheme::commitment_epoch(a);
+                tasks.push(tokio::spawn(
+                    async move { (j as u32, shard.audit(e).await) },
+                ));
+            }
+        }
+        let mut inner = Vec::with_capacity(tasks.len());
+        for t in tasks {
+            let (j, r) = t
+                .await
+                .map_err(|e| KdError::Directory(format!("audit task failed: {e}")))?;
+            inner.push((j, r?));
+        }
+        Ok(ShardedAuditProof {
+            epoch: prev_epoch + 1,
+            commitments: next.commitments.clone(),
+            inner,
+        })
+    }
+}
+
+// ------------------------------------------------------------------ verifiers
+
+impl<S: KdScheme, R: ShardRouter, V: VectorCommitment> ShardedParams<S, R, V> {
+    fn n(&self) -> usize {
+        1usize << self.log_n_shards
+    }
+
+    fn check_route(&self, label: &[u8], shard: u32, route: &R::Proof) -> Result<()> {
+        if (shard as usize) < self.n()
+            && R::verify(&self.router_pk, label, self.log_n_shards, shard, route)
+        {
+            Ok(())
+        } else {
+            Err(KdError::verify("routing proof"))
+        }
+    }
+
+    fn check_opening(
+        &self,
+        top: &TopCommitment<V>,
+        shard: u32,
+        at: &ShardOpening<S, V>,
+    ) -> Result<()> {
+        if at.global_epoch != top.epoch {
+            return Err(KdError::verify(format!(
+                "opening is for global epoch {}, expected {}",
+                at.global_epoch, top.epoch
+            )));
+        }
+        let leaf = leaf_bytes::<S>(shard, &at.commitment);
+        if self
+            .vc
+            .verify(&top.vc, self.n(), shard as usize, &leaf, &at.opening)
+        {
+            Ok(())
+        } else {
+            Err(KdError::verify("vector commitment opening"))
+        }
+    }
+
+    /// Checks a lookup proof against the current top commitment and returns
+    /// the proven value.
+    pub fn verify_lookup(
+        &self,
+        top: &TopCommitment<V>,
+        label: &[u8],
+        proof: &ShardedLookupProof<S, R, V>,
+    ) -> Result<Value> {
+        self.check_route(label, proof.shard, &proof.route)?;
+        self.check_opening(top, proof.shard, &proof.at)?;
+        S::verify_lookup(&self.inner, &proof.at.commitment, label, &proof.inner)
+    }
+
+    /// Checks a history proof. `current` is the latest top commitment;
+    /// `board` returns past top commitments (the bulletin board).
+    pub fn verify_history(
+        &self,
+        current: &TopCommitment<V>,
+        board: impl Fn(u64) -> Option<TopCommitment<V>>,
+        label: &[u8],
+        proof: &ShardedHistoryProof<S, R, V>,
+    ) -> Result<()> {
+        self.check_route(label, proof.shard, &proof.route)?;
+        let last = proof
+            .at
+            .last()
+            .ok_or_else(|| KdError::verify("no shard openings"))?;
+        if last.global_epoch != current.epoch {
+            return Err(KdError::verify("last opening is not at the current epoch"));
+        }
+        let needed = S::history_epochs(&proof.inner, S::commitment_epoch(&last.commitment));
+        let got: Vec<u64> = proof
+            .at
+            .iter()
+            .map(|a| S::commitment_epoch(&a.commitment))
+            .collect();
+        if needed != got {
+            return Err(KdError::verify(format!(
+                "history needs shard epochs {needed:?}, proof has {got:?}"
+            )));
+        }
+        for at in &proof.at {
+            let top = if at.global_epoch == current.epoch {
+                current.clone()
+            } else {
+                board(at.global_epoch).ok_or_else(|| {
+                    KdError::verify(format!("no top commitment for epoch {}", at.global_epoch))
+                })?
+            };
+            self.check_opening(&top, proof.shard, at)?;
+        }
+        let commitments: Vec<S::Commitment> =
+            proof.at.iter().map(|a| a.commitment.clone()).collect();
+        S::verify_history(&self.inner, &commitments, label, &proof.inner)
+    }
+}
+
+/// An auditor that follows the sharded directory epoch by epoch.
+pub struct ShardedAuditor<S: KdScheme, R: ShardRouter, V: VectorCommitment> {
+    params: ShardedParams<S, R, V>,
+    epoch: u64,
+    commitments: Vec<S::Commitment>,
+    states: Vec<S::AuditorState>,
+}
+
+impl<S: KdScheme, R: ShardRouter, V: VectorCommitment> ShardedAuditor<S, R, V> {
+    /// Starts from a top commitment and the shard commitments it commits to.
+    pub fn new(
+        params: ShardedParams<S, R, V>,
+        start: &TopCommitment<V>,
+        commitments: Vec<S::Commitment>,
+    ) -> Result<Self> {
+        if commitments.len() != params.n() {
+            return Err(KdError::verify("wrong number of shard commitments"));
+        }
+        if params.vc.commit(&leaves::<S>(&commitments)).0 != start.vc {
+            return Err(KdError::verify(
+                "shard commitments do not match the top commitment",
+            ));
+        }
+        let states = commitments
+            .iter()
+            .map(|c| S::new_auditor_state(&params.inner, c))
+            .collect();
+        Ok(Self {
+            params,
+            epoch: start.epoch,
+            commitments,
+            states,
+        })
+    }
+
+    /// The last global epoch verified.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Verifies the next epoch and, if valid, advances to it.
+    pub async fn verify_next(
+        &mut self,
+        next: &TopCommitment<V>,
+        proof: &ShardedAuditProof<S>,
+    ) -> Result<()> {
+        if next.epoch != self.epoch + 1 || proof.epoch != next.epoch {
+            return Err(KdError::verify(format!(
+                "expected epoch {}, got top {} / proof {}",
+                self.epoch + 1,
+                next.epoch,
+                proof.epoch
+            )));
+        }
+        if proof.commitments.len() != self.params.n() {
+            return Err(KdError::verify("wrong number of shard commitments"));
+        }
+        if self.params.vc.commit(&leaves::<S>(&proof.commitments)).0 != next.vc {
+            return Err(KdError::verify(
+                "shard commitments do not match the top commitment",
+            ));
+        }
+        if !proof.inner.windows(2).all(|w| w[0].0 < w[1].0) {
+            return Err(KdError::verify("inner audit proofs not sorted by shard"));
+        }
+        let mut inner = proof.inner.iter().peekable();
+        let mut states = self.states.clone();
+        for j in 0..self.params.n() {
+            let (old, new) = (&self.commitments[j], &proof.commitments[j]);
+            let p = inner.next_if(|(k, _)| *k as usize == j).map(|(_, p)| p);
+            if old.to_wire() == new.to_wire() {
+                if p.is_some() {
+                    return Err(KdError::verify(format!(
+                        "audit proof for unchanged shard {j}"
+                    )));
+                }
+                continue;
+            }
+            if S::commitment_epoch(new) != S::commitment_epoch(old) + 1 {
+                return Err(KdError::verify(format!("shard {j} skipped an epoch")));
+            }
+            let p =
+                p.ok_or_else(|| KdError::verify(format!("missing audit proof for shard {j}")))?;
+            S::verify_audit(&self.params.inner, &mut states[j], old, new, p)
+                .await
+                .map_err(|e| KdError::verify(format!("shard {j}: {e}")))?;
+        }
+        if inner.next().is_some() {
+            return Err(KdError::verify(
+                "audit proof for a shard index out of range",
+            ));
+        }
+        self.epoch = next.epoch;
+        self.commitments = proof.commitments.clone();
+        self.states = states;
+        Ok(())
+    }
+}
+
+// ------------------------------------------------------------------ encodings
+
+impl<S: KdScheme, R: ShardRouter, V: VectorCommitment> ShardedLookupProof<S, R, V> {
+    /// Bytes added by sharding on top of the inner proof (routing proof,
+    /// shard commitment, VC opening, framing).
+    pub fn overhead_bytes(&self) -> usize {
+        self.to_wire().len() - self.inner.to_wire().len()
+    }
+}
+
+impl<S: KdScheme, R: ShardRouter, V: VectorCommitment> ShardedHistoryProof<S, R, V> {
+    /// Bytes added by sharding on top of the inner proof.
+    pub fn overhead_bytes(&self) -> usize {
+        self.to_wire().len() - self.inner.to_wire().len()
+    }
+}
+
+fn write_opening<S: KdScheme, V: VectorCommitment>(w: &mut Writer, at: &ShardOpening<S, V>) {
+    w.u64(at.global_epoch)
+        .bytes(&at.commitment.to_wire())
+        .bytes(&at.opening.to_wire());
+}
+
+fn read_opening<S: KdScheme, V: VectorCommitment>(
+    r: &mut Reader<'_>,
+) -> Result<ShardOpening<S, V>> {
+    Ok(ShardOpening {
+        global_epoch: r.u64()?,
+        commitment: S::Commitment::from_wire(r.bytes()?)?,
+        opening: V::Opening::from_wire(r.bytes()?)?,
+    })
+}
+
+impl<S: KdScheme, R: ShardRouter, V: VectorCommitment> Wire for ShardedLookupProof<S, R, V> {
+    fn to_wire(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.u32(self.shard).bytes(&self.route.to_wire());
+        write_opening(&mut w, &self.at);
+        w.bytes(&self.inner.to_wire());
+        w.0
+    }
+    fn from_wire(b: &[u8]) -> Result<Self> {
+        let mut r = Reader(b);
+        let shard = r.u32()?;
+        let route = R::Proof::from_wire(r.bytes()?)?;
+        let at = read_opening(&mut r)?;
+        let inner = S::LookupProof::from_wire(r.bytes()?)?;
+        r.finish()?;
+        Ok(Self {
+            shard,
+            route,
+            at,
+            inner,
+        })
+    }
+}
+
+impl<S: KdScheme, R: ShardRouter, V: VectorCommitment> Wire for ShardedHistoryProof<S, R, V> {
+    fn to_wire(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.u32(self.shard)
+            .bytes(&self.route.to_wire())
+            .u32(self.at.len() as u32);
+        for at in &self.at {
+            write_opening(&mut w, at);
+        }
+        w.bytes(&self.inner.to_wire());
+        w.0
+    }
+    fn from_wire(b: &[u8]) -> Result<Self> {
+        let mut r = Reader(b);
+        let shard = r.u32()?;
+        let route = R::Proof::from_wire(r.bytes()?)?;
+        let k = r.u32()?;
+        let at = (0..k)
+            .map(|_| read_opening(&mut r))
+            .collect::<Result<_>>()?;
+        let inner = S::HistoryProof::from_wire(r.bytes()?)?;
+        r.finish()?;
+        Ok(Self {
+            shard,
+            route,
+            at,
+            inner,
+        })
+    }
+}
+
+impl<S: KdScheme> Wire for ShardedAuditProof<S> {
+    fn to_wire(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.u64(self.epoch).u32(self.commitments.len() as u32);
+        for c in &self.commitments {
+            w.bytes(&c.to_wire());
+        }
+        w.u32(self.inner.len() as u32);
+        for (j, p) in &self.inner {
+            w.u32(*j).bytes(&p.to_wire());
+        }
+        w.0
+    }
+    fn from_wire(b: &[u8]) -> Result<Self> {
+        let mut r = Reader(b);
+        let epoch = r.u64()?;
+        let n = r.u32()?;
+        let commitments = (0..n)
+            .map(|_| S::Commitment::from_wire(r.bytes()?))
+            .collect::<Result<_>>()?;
+        let k = r.u32()?;
+        let inner = (0..k)
+            .map(|_| Ok((r.u32()?, S::AuditProof::from_wire(r.bytes()?)?)))
+            .collect::<Result<_>>()?;
+        r.finish()?;
+        Ok(Self {
+            epoch,
+            commitments,
+            inner,
+        })
+    }
+}
