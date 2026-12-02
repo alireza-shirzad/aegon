@@ -116,25 +116,23 @@ dependencies = [
 [[package]]
 name = "akd"
 version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65dd81c1ad91ef0dcfbcae8cc8d3a78ce9d26cd799c495dc5451266b7ec637b2"
 dependencies = [
  "akd_core",
  "async-recursion",
  "async-trait",
+ "bincode 1.3.3",
  "dashmap",
  "hex",
  "log",
  "protobuf",
  "serde",
  "tokio",
+ "vkd",
 ]
 
 [[package]]
 name = "akd_core"
 version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce56523cc567545912841354a5efe22db939f87eb4e817372466491c7845053f"
 dependencies = [
  "async-trait",
  "blake3",
@@ -4617,11 +4615,7 @@ checksum = "051eb1abcf10076295e815102942cc58f9d5e3b4560e46e53c21e8ff6f3af7b1"
 name = "vkd"
 version = "0.1.0"
 dependencies = [
- "akd",
- "akd_core",
  "async-trait",
- "bincode 1.3.3",
- "serde",
  "thiserror 2.0.18",
 ]
 

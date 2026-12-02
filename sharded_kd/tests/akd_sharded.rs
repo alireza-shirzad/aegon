@@ -1,11 +1,14 @@
 //! Sharded AKD end to end, with in-memory AKD shards.
 #![cfg(feature = "akd")]
 
+use akd::vkd::{AkdHistoryParams, AkdVkd};
 use akd::HistoryParams;
+use akd::WhatsAppV1Configuration;
 use sharded_kd::{
     EcVrfRouter, MerkleVc, ShardedAuditProof, ShardedAuditor, ShardedDirectory, Wire,
 };
-use vkd::akd::{AkdDirectory, AkdScheme};
+
+type AkdScheme = akd::vkd::AkdScheme<WhatsAppV1Configuration>;
 
 fn label(i: u32) -> Vec<u8> {
     format!("user-{i:020}").into_bytes()
@@ -20,7 +23,11 @@ async fn sharded_akd_end_to_end() {
     for n in [1usize, 2, 4] {
         let mut shards = Vec::new();
         for _ in 0..n {
-            shards.push(AkdDirectory::in_memory().await.unwrap());
+            shards.push(
+                AkdVkd::<WhatsAppV1Configuration, _, _>::in_memory()
+                    .await
+                    .unwrap(),
+            );
         }
         let dir = ShardedDirectory::new(shards, EcVrfRouter::insecure_fixed(), MerkleVc)
             .await
@@ -57,22 +64,34 @@ async fn sharded_akd_end_to_end() {
             );
 
             let h = dir
-                .history(&label(i), &HistoryParams::Complete)
+                .history(&label(i), &AkdHistoryParams(HistoryParams::Complete))
                 .await
                 .unwrap();
             let board = |_| None;
             params
-                .verify_history(&top, board, &label(i), &HistoryParams::Complete, &h)
+                .verify_history(
+                    &top,
+                    board,
+                    &label(i),
+                    &AkdHistoryParams(HistoryParams::Complete),
+                    &h,
+                )
                 .unwrap();
             assert_eq!(h.inner.proof.update_proofs.len(), if i < 8 { 2 } else { 1 });
             // A server answering "latest version only" to a request for the
             // complete history must be caught.
             let narrower = dir
-                .history(&label(i), &HistoryParams::MostRecent(1))
+                .history(&label(i), &AkdHistoryParams(HistoryParams::MostRecent(1)))
                 .await
                 .unwrap();
             assert!(params
-                .verify_history(&top, board, &label(i), &HistoryParams::Complete, &narrower)
+                .verify_history(
+                    &top,
+                    board,
+                    &label(i),
+                    &AkdHistoryParams(HistoryParams::Complete),
+                    &narrower
+                )
                 .is_err());
         }
 

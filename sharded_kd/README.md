@@ -40,12 +40,12 @@ Directories that implement `vkd`:
 
 | Directory | Where |
 | :--- | :--- |
-| AKD (WhatsApp) | `vkd::akd::AkdDirectory` (feature `akd` of `vkd`; AKD is third-party) |
+| AKD (WhatsApp) | `akd::vkd::AkdVkd` (feature `vkd` of `akd`, `vkd` branch of the akd fork: v0.13.0 plus the feature) |
 | Aegon, one dictionary | `aegon::vkd::AegonVkd` (feature `vkd` of `aegon`) |
 | IronDict | `iron_key::vkd::IronVkd` (feature `vkd` of `iron-key`, `vkd` branch of irondict) |
 
-`vkd` and irondict are expected next to this repository (`../vkd`,
-`../irondict`).
+`vkd`, akd and irondict are expected next to this repository (`../vkd`,
+`../akd`, `../irondict`).
 
 ## Example
 

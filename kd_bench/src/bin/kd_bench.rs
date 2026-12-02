@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use akd::vkd::{AkdCommitment, AkdHistoryParams};
 use akd::HistoryParams;
 use clap::{Parser, ValueEnum};
 use kd_bench::records::{pct, rss_kb, AuditSample, ConcSample, LookupSample, PublishBatchSample};
@@ -22,7 +23,11 @@ use sharded_kd::{
     EcVrfRouter, MerkleVc, ShardedAuditor, ShardedDirectory, ShardedParams, VkdScheme, VkdServer,
     Wire,
 };
-use vkd::akd::{AkdCommitment, AkdScheme};
+
+/// AKD's verifiers for WhatsApp's configuration.
+type AkdScheme = akd::vkd::AkdScheme<akd::WhatsAppV1Configuration>;
+/// The complete key history, the query the original benchmark measured.
+const COMPLETE: AkdHistoryParams = AkdHistoryParams(HistoryParams::Complete);
 
 type Sharded = ShardedDirectory<RemoteShard<AkdScheme>, EcVrfRouter, MerkleVc>;
 
@@ -153,9 +158,9 @@ impl LookupHandle {
     async fn run(&self, label: &[u8], history: bool) -> bool {
         match (self, history) {
             (Self::Unsharded(s), false) => s.lookup(label).await.is_ok(),
-            (Self::Unsharded(s), true) => s.history(label, &HistoryParams::Complete).await.is_ok(),
+            (Self::Unsharded(s), true) => s.history(label, &COMPLETE).await.is_ok(),
             (Self::Sharded(d), false) => d.lookup(label).await.is_ok(),
-            (Self::Sharded(d), true) => d.history(label, &HistoryParams::Complete).await.is_ok(),
+            (Self::Sharded(d), true) => d.history(label, &COMPLETE).await.is_ok(),
         }
     }
 }
@@ -217,20 +222,12 @@ impl Target {
                 data_bytes = p.0.value.0.len() as u64;
 
                 let t = Instant::now();
-                let h = shard
-                    .history(&label, &HistoryParams::Complete)
-                    .await
-                    .expect("history");
+                let h = shard.history(&label, &COMPLETE).await.expect("history");
                 hist_ns = ns(t);
                 let t = Instant::now();
-                ok_h = AkdScheme::verify_history(
-                    pp,
-                    std::slice::from_ref(cur),
-                    &label,
-                    &HistoryParams::Complete,
-                    &h,
-                )
-                .is_ok();
+                ok_h =
+                    AkdScheme::verify_history(pp, std::slice::from_ref(cur), &label, &COMPLETE, &h)
+                        .is_ok();
                 hist_verify_ns = ns(t);
                 akd_hist_bytes = bincode_len(&h.proof);
                 hist_bytes = akd_hist_bytes;
@@ -254,16 +251,13 @@ impl Target {
                 s.shard_overhead_bytes = p.overhead_bytes() as u64;
 
                 let t = Instant::now();
-                let h = dir
-                    .history(&label, &HistoryParams::Complete)
-                    .await
-                    .expect("history");
+                let h = dir.history(&label, &COMPLETE).await.expect("history");
                 hist_ns = ns(t);
                 s.shard_server_history_ns =
                     dir.shard(h.shard as usize).last_server_ns().unwrap_or(0);
                 let t = Instant::now();
                 ok_h = params
-                    .verify_history(&top, |_| None, &label, &HistoryParams::Complete, &h)
+                    .verify_history(&top, |_| None, &label, &COMPLETE, &h)
                     .is_ok();
                 hist_verify_ns = ns(t);
                 hist_bytes = h.to_wire().len() as u64;

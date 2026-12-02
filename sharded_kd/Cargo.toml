@@ -11,7 +11,7 @@ rust-version = "1.88.0"
 default = []
 # The end-to-end tests over real directories. Each pulls in that
 # directory's implementation of the `vkd` traits.
-akd = ["vkd/akd", "dep:akd"]
+akd = ["dep:akd"]
 aegon = ["dep:aegon", "aegon/vkd", "dep:ark-bn254"]
 irondict = ["dep:iron-key"]
 
@@ -27,7 +27,9 @@ sha2 = { workspace = true }
 tokio = { version = "1", features = ["sync", "rt", "rt-multi-thread", "macros", "net", "io-util", "time"] }
 
 # --- for the tests over real directories (see [features]) ---
-akd = { version = "0.13.0", optional = true, features = ["whatsapp_v1", "serde_serialization"] }
+# The `vkd` branch of https://github.com/alireza-shirzad/akd (v0.13.0 plus the
+# `vkd` feature), checked out next to this repository.
+akd = { path = "../../akd/akd", optional = true, features = ["whatsapp_v1", "serde_serialization", "vkd"] }
 aegon = { path = "../aegon", optional = true }
 ark-bn254 = { workspace = true, optional = true }
 # The `vkd` branch of https://github.com/alireza-shirzad/irondict, checked

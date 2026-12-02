@@ -10,11 +10,13 @@ publish = false
 
 [dependencies]
 sharded_kd = { path = "../sharded_kd" }
-# The common VKD interface, with its AKD adapter. https://github.com/alireza-shirzad/vkd,
-# checked out next to this repository.
-vkd = { path = "../../vkd", features = ["akd"] }
-# Same akd build as vkd's AKD adapter (and the original AKD benchmark).
-akd = { version = "0.13.0", features = ["whatsapp_v1", "serde_serialization"] }
+# The common VKD interface. https://github.com/alireza-shirzad/vkd, checked out
+# next to this repository.
+vkd = { path = "../../vkd" }
+# AKD v0.13.0 with the `vkd` feature: the `vkd` branch of
+# https://github.com/alireza-shirzad/akd, checked out next to this repository.
+# Same features as the original AKD benchmark, plus `vkd`.
+akd = { path = "../../akd/akd", features = ["whatsapp_v1", "serde_serialization", "vkd"] }
 async-trait = "0.1"
 clap = { version = "4", features = ["derive"] }
 bincode = "1"
