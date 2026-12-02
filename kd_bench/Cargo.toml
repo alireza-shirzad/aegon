@@ -22,6 +22,7 @@ akd = { path = "../../akd/akd", features = ["whatsapp_v1", "serde_serialization"
 iron-key = { path = "../../irondict/iron-key", features = ["vkd"] }
 # Aegon with the `vkd` feature (this workspace).
 aegon = { path = "../aegon", features = ["vkd"] }
+ark-bn254 = "0.5.0"
 async-trait = "0.1"
 clap = { version = "4", features = ["derive"] }
 bincode = "1"

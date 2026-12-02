@@ -53,6 +53,40 @@ struct Args {
     /// Aegon (hiding): where to serve masking control.
     #[arg(long, default_value = "0.0.0.0:7100")]
     masking_control: std::net::SocketAddr,
+    /// Aegon (hiding): masking servers to use, on this machine or others,
+    /// e.g. `http://127.0.0.1:50061`. Each is attached as soon as it answers
+    /// (retried for up to 30 minutes, so it may start after the shard).
+    /// With none, the shard builds masking packages itself.
+    #[arg(long, value_delimiter = ',')]
+    masking_servers: Vec<String>,
+}
+
+/// Attaches `endpoint` to `set`, retrying until it answers.
+async fn attach_when_up(
+    set: Arc<aegon::masking::MaskingSet<ark_bn254::Bn254, aegon::vkd::Pcs>>,
+    endpoint: String,
+) {
+    let start = std::time::Instant::now();
+    loop {
+        let (s, e) = (Arc::clone(&set), endpoint.clone());
+        match tokio::task::spawn_blocking(move || s.attach(&e)).await {
+            Ok(Ok(())) => {
+                eprintln!("kd_shard_server: masking server {endpoint} attached");
+                return;
+            }
+            Ok(Err(e)) if start.elapsed() < std::time::Duration::from_secs(1800) => {
+                if !e.to_string().contains("connect") {
+                    eprintln!("kd_shard_server: masking server {endpoint} refused: {e}");
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+            r => {
+                eprintln!("kd_shard_server: giving up on masking server {endpoint}: {r:?}");
+                return;
+            }
+        }
+    }
 }
 
 #[tokio::main(flavor = "multi_thread")]
@@ -90,6 +124,9 @@ async fn main() -> std::io::Result<()> {
                 shard = shard.with_ivc(ivc).expect("IVC");
             }
             if let Some(set) = shard.masking() {
+                for ep in &args.masking_servers {
+                    tokio::spawn(attach_when_up(Arc::clone(&set), ep.clone()));
+                }
                 let addr = args.masking_control;
                 tokio::spawn(async move {
                     if let Err(e) = aegon::masking::serve_control(set, addr).await {
@@ -98,12 +135,13 @@ async fn main() -> std::io::Result<()> {
                 });
             }
             eprintln!(
-                "kd_shard_server: Aegon 2^{} slots (k={k}, zk={}, ivc={}, retain={}, masking control {}) listening on {}",
+                "kd_shard_server: Aegon 2^{} slots (k={k}, zk={}, ivc={}, retain={}, masking control {}, masking servers {:?}) listening on {}",
                 args.log_capacity,
                 args.zk,
                 args.ivc,
                 args.retain,
                 if args.zk { args.masking_control.to_string() } else { "off".into() },
+                args.masking_servers,
                 args.listen
             );
             sharded_kd::remote::serve(Arc::new(shard), listener).await

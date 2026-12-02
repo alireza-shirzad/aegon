@@ -3,7 +3,7 @@
 `akd-cluster.sh` runs the sharded key-directory benchmark on GCE: `kd_bench`
 on one VM driving `kd_shard_server` shards on others, for AKD (`DICT=akd`,
 MySQL on each shard), IronDict (`DICT=irondict`) or Aegon (`DICT=aegon`,
-with optional masking-server VMs). Run it without arguments for the full
+each shard with a masking server on its own VM). Run it without arguments for the full
 command and environment list.
 
 ## Prerequisites
@@ -19,9 +19,9 @@ command and environment list.
 
 ```bash
 export DICT=aegon N_SHARDS=8 SHARD_LOG_CAPACITY=25 ZONE=us-central1-a
-scripts/akd-cluster.sh up        # VPC, NAT, firewall, 8 shards + bench VM (+ N_MASKING masking VMs)
+scripts/akd-cluster.sh up        # VPC, NAT, firewall, 8 shards + bench VM
 scripts/akd-cluster.sh deploy    # build and copy the binaries
-scripts/akd-cluster.sh start     # fresh shard servers (and masking servers, attached)
+scripts/akd-cluster.sh start     # fresh shard servers (Aegon: each with its local masking server)
 RUN=medium scripts/akd-cluster.sh run --true-log-capacity 26 --publish-batch-size 131072
 RUN=medium scripts/akd-cluster.sh progress
 RUN=medium scripts/akd-cluster.sh collect   # -> bench-results/$DICT-sharded/$RUN/
@@ -34,18 +34,18 @@ Every VM is an `n2-standard-16`. `down` fails loudly if any VM is left.
 
 - `IVC=true` (default): each shard folds its epochs into its own IVC, and
   audits are compressed IVC proofs.
-- `N_MASKING` masking VMs are created by `up` and started by `start`; each
-  masking server attaches itself to every shard. While a run is going,
-  `masking-add N` brings up N more and `masking-remove N` stops N (each
-  detaches from every shard before it exits) and deletes their VMs. With
-  none attached, shards build masking packages themselves. `kd_bench`
+- `MASKING=local` (default): each shard VM runs `aegon_masking_server` on
+  127.0.0.1:50061 with `MASKING_PRODUCERS` (4) threads, and the shard uses
+  it (`kd_shard_server --masking-servers`). `MASKING=none`: shards build
+  masking packages themselves. More masking servers, local or remote, can
+  be attached to a running shard with `aegon_masking_ctl`. `kd_bench`
   records, per fill level, how many packages each shard got from masking
   servers and how many it built itself.
 
 ## Network
 
 VMs have no external IPs: SSH goes through IAP and outbound traffic through
-Cloud NAT. Firewall rules allow only: SSH from IAP; bench → shards on 7000
-(shard protocol) and 7100 (masking control); shards → masking servers on
-50061; masking servers → shards on 7100. All of this traffic is plaintext
+Cloud NAT. Firewall rules allow only: SSH from IAP, and bench → shards on
+7000 (shard protocol) and 7100 (masking control). Local masking servers
+listen on 127.0.0.1 only. All of this traffic is plaintext
 and unauthenticated (see `SECURITY.md`).

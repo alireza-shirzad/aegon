@@ -14,24 +14,32 @@ them in `aegon::vkd` (feature `vkd`).
   a VRF routes each label to a shard, and each epoch's shard commitments are
   combined in a vector commitment that clients and auditors check proofs
   against. In the benchmark, `kd_bench` plays this role.
-- **Masking servers (private mode, optional, on demand).** Each value-side
-  opening consumes a masking package. A shard draws them from whichever
-  masking servers are attached to it, round-robin, and builds them itself
-  when none is. Masking servers can be started and stopped at any time:
+- **Masking servers (private mode, optional).** Each value-side opening
+  consumes a masking package. A shard draws them from the masking servers it
+  is configured with, round-robin, and builds them itself when it has none.
+  A masking server is just an address, on the shard's own machine or another
+  one:
 
   ```bash
-  # attaches itself to every listed shard, detaches on SIGINT/SIGTERM
-  aegon_masking_server --bind 0.0.0.0:50061 --advertise http://10.0.0.9:50061 \
-      --num-vars 25 --insecure-test-srs \
-      --attach http://10.0.0.7:7100,http://10.0.0.8:7100
-  # or by hand
-  aegon_masking_ctl attach --masking http://10.0.0.9:50061 http://10.0.0.7:7100
-  aegon_masking_ctl list http://10.0.0.7:7100 http://10.0.0.8:7100
+  aegon_masking_server --bind 127.0.0.1:50061 --num-vars 25 --insecure-test-srs --producers 4 &
+  kd_shard_server --dict aegon --log-capacity 25 --ivc true \
+      --masking-servers http://127.0.0.1:50061          # or remote addresses, comma-separated
   ```
 
-  A shard refuses a masking server built for a different SRS or size, and
-  drops one that stops answering (three failures in a row). A masking server
-  can serve any number of shards that share its SRS.
+  The shard attaches each address once it answers (so the masking server may
+  start later). Servers can also be added and removed while the shard runs,
+  through its masking-control port:
+
+  ```bash
+  aegon_masking_ctl attach --masking http://10.0.0.9:50061 http://10.0.0.7:7100
+  aegon_masking_ctl detach --masking http://10.0.0.9:50061 http://10.0.0.7:7100
+  aegon_masking_ctl list http://10.0.0.7:7100
+  ```
+
+  (`aegon_masking_server --attach <control endpoints>` does the attaching
+  itself and detaches on shutdown.) A shard refuses a masking server built
+  for a different SRS or size and drops one that fails three times in a
+  row. One masking server can serve any number of shards that share its SRS.
 
 ## Audits: one IVC per shard
 
@@ -53,14 +61,14 @@ at `s0`, so a shard keeps them for the last `--retain` epochs (default 2).
 ## Benchmark cluster on GCE
 
 [`scripts/akd-cluster.sh`](../scripts/akd-cluster.sh) runs the sharded
-benchmark for AKD, IronDict or Aegon:
+benchmark for AKD, IronDict or Aegon. For Aegon, each shard VM also runs a
+masking server on localhost (`MASKING=local`, the default; `MASKING=none`
+for none):
 
 ```bash
-export DICT=aegon N_SHARDS=8 SHARD_LOG_CAPACITY=25 N_MASKING=0
+export DICT=aegon N_SHARDS=8 SHARD_LOG_CAPACITY=25
 scripts/akd-cluster.sh up && scripts/akd-cluster.sh deploy && scripts/akd-cluster.sh start
 scripts/akd-cluster.sh run --true-log-capacity 26 --publish-batch-size 131072
-scripts/akd-cluster.sh masking-add 2      # while it runs: two masking servers join
-scripts/akd-cluster.sh masking-remove 1   # one leaves (detaching first)
 scripts/akd-cluster.sh collect && scripts/akd-cluster.sh down
 ```
 
