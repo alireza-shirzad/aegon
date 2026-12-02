@@ -1,16 +1,24 @@
 //! One shard, served over TCP: AKD over a local MySQL (`--dict akd`), or an
-//! in-memory IronDict dictionary (`--dict irondict`).
+//! in-memory IronDict (`--dict irondict`) or Aegon (`--dict aegon`)
+//! dictionary.
+//!
+//! A hiding Aegon shard also serves masking control (`--masking-control`):
+//! masking servers attach to and detach from it at runtime, and without
+//! any it builds masking packages itself.
 
 use std::sync::Arc;
 
+use aegon::vkd::{AegonIvc, AegonVkd};
 use clap::{ArgAction, Parser, ValueEnum};
 use iron_key::vkd::IronVkd;
 use kd_bench::{open_mysql_shard, MySqlArgs};
+use sharded_kd::VkdServer;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum Dict {
     Akd,
     Irondict,
+    Aegon,
 }
 
 #[derive(Parser)]
@@ -23,18 +31,28 @@ struct Args {
     /// AKD: the MySQL to use.
     #[command(flatten)]
     mysql: MySqlArgs,
-    /// IronDict: log2 of this shard's slots.
+    /// IronDict, Aegon: log2 of this shard's slots.
     #[arg(long, default_value_t = 23)]
     log_capacity: usize,
     /// IronDict: SRS seed. Every shard and the client must use the same one.
     #[arg(long, default_value_t = 1)]
     seed: u64,
-    /// IronDict: hiding value commitments and openings.
+    /// IronDict, Aegon: hiding value commitments and openings.
     #[arg(long, default_value_t = true, action = ArgAction::Set)]
     zk: bool,
-    /// IronDict: epochs whose randomized polynomial is kept for self-audits.
+    /// IronDict, Aegon: epochs whose randomized polynomials are kept for
+    /// history proofs (self-audits, consistency proofs).
     #[arg(long, default_value_t = 2)]
     retain: usize,
+    /// Aegon: KZH-k's k (default: the preset for `--log-capacity`).
+    #[arg(long)]
+    kzh_k: Option<usize>,
+    /// Aegon: fold every epoch into an IVC proof and answer audits with it.
+    #[arg(long, default_value_t = false, action = ArgAction::Set)]
+    ivc: bool,
+    /// Aegon (hiding): where to serve masking control.
+    #[arg(long, default_value = "0.0.0.0:7100")]
+    masking_control: std::net::SocketAddr,
 }
 
 #[tokio::main(flavor = "multi_thread")]
@@ -57,6 +75,36 @@ async fn main() -> std::io::Result<()> {
             eprintln!(
                 "kd_shard_server: IronDict 2^{} slots (zk={}, retain={}) listening on {}",
                 args.log_capacity, args.zk, args.retain, args.listen
+            );
+            sharded_kd::remote::serve(Arc::new(shard), listener).await
+        }
+        Dict::Aegon => {
+            let k = args
+                .kzh_k
+                .unwrap_or_else(|| aegon::optimal_kzh_k(args.log_capacity));
+            let mut shard: AegonVkd = AegonVkd::insecure_setup(args.log_capacity, k, args.zk)
+                .expect("Aegon dictionary")
+                .with_history_window(Some(args.retain as u64));
+            if args.ivc {
+                let ivc = AegonIvc::setup(&shard.public_params().ctx).expect("IVC setup");
+                shard = shard.with_ivc(ivc).expect("IVC");
+            }
+            if let Some(set) = shard.masking() {
+                let addr = args.masking_control;
+                tokio::spawn(async move {
+                    if let Err(e) = aegon::masking::serve_control(set, addr).await {
+                        eprintln!("kd_shard_server: masking control on {addr} failed: {e}");
+                    }
+                });
+            }
+            eprintln!(
+                "kd_shard_server: Aegon 2^{} slots (k={k}, zk={}, ivc={}, retain={}, masking control {}) listening on {}",
+                args.log_capacity,
+                args.zk,
+                args.ivc,
+                args.retain,
+                if args.zk { args.masking_control.to_string() } else { "off".into() },
+                args.listen
             );
             sharded_kd::remote::serve(Arc::new(shard), listener).await
         }

@@ -57,7 +57,7 @@ struct SlotWrite<F> {
 ///
 /// The four rand polynomial / state fields are `Option` so a dictionary
 /// that never serves `consistency_proof(label, s0)` can drop them at
-/// publish time via `Aegon::set_retain_epoch_polys(false)`. The
+/// publish time via `Aegon::set_history_window`. The
 /// commitments are always kept: `epoch_commitment(epoch)`, which
 /// auditors use, reads only those.
 struct EpochSnapshot<E: Pairing, P: AegonPcs<E>> {
@@ -183,12 +183,12 @@ where
     // epoch number; epoch 0 is the empty initial state.
     epoch_history: BTreeMap<u64, EpochSnapshot<E, P>>,
 
-    // When false, each `publish` records only the four commitments per
-    // epoch (not the rand polynomials or their PCS state), so
-    // `open_rand_*_at_slot_in_epoch` will fail for non-current epochs
-    // but `epoch_commitment` keeps working. Default `true`. Set `false`
-    // when `consistency_proof` is not needed, to free ~50 MB/epoch.
-    retain_epoch_polys: bool,
+    // How many of the most recent epochs keep their rand polynomials and
+    // PCS state (what `consistency_proof` opens at `s0`). `None` keeps
+    // every epoch. Older epochs keep only their commitments, so
+    // `epoch_commitment` keeps working but `consistency_proof` from
+    // them returns `InvalidEpoch`.
+    history_window: Option<u64>,
 
     // Set by `commit_data`, consumed by `advance_epoch`, both within
     // one `publish`. `None` when no publish is in flight.
@@ -398,11 +398,11 @@ where
         let (index_commitment, index_state) =
             commit_with_aux_non_zk::<E, P>(&prover_param, &index_poly)?;
         let (value_commitment, value_state) =
-            commit_with_aux_value_side::<E, P>(&prover_param, &value_poly)?;
+            commit_genesis_value_side::<E, P>(&prover_param, log_capacity)?;
         let (rand_index_commitment, rand_index_state) =
             commit_with_aux_non_zk::<E, P>(&prover_param, &rand_index_poly)?;
         let (rand_value_commitment, rand_value_state) =
-            commit_with_aux_value_side::<E, P>(&prover_param, &rand_value_poly)?;
+            commit_genesis_value_side::<E, P>(&prover_param, log_capacity)?;
 
         let mut epoch_history = BTreeMap::new();
         let (init_value_tau, init_rand_value_tau) =
@@ -469,7 +469,7 @@ where
             r_value: E::ScalarField::zero(),
             label_table: HashMap::new(),
             epoch_history,
-            retain_epoch_polys: true,
+            history_window: None,
             pending: None,
             _phantom: PhantomData,
         })
@@ -489,15 +489,34 @@ where
         self.masking_client = Some(source);
     }
 
-    /// Toggle whether each `publish` retains the rand polynomials + PCS
-    /// state in `epoch_history`. Default `true`. When `false`, only the
-    /// four commitments are kept per epoch — `epoch_commitment(epoch)`
-    /// keeps working but
-    /// `open_rand_*_at_slot_in_epoch` returns `InvalidEpoch` for any
-    /// non-current epoch. Call once at startup; flipping mid-run leaves
-    /// already-recorded snapshots in whatever shape they had.
-    pub fn set_retain_epoch_polys(&mut self, retain: bool) {
-        self.retain_epoch_polys = retain;
+    /// Keep the rand polynomials and PCS state of only the `window` most
+    /// recent epochs (the current one included); `None` keeps all of
+    /// them (the default). A consistency proof from `s0` needs `s0`'s.
+    /// Each retained epoch costs a copy of the two rand polynomials and
+    /// their state, so a long-running dictionary should bound this.
+    /// `Some(0)` keeps none, not even the current epoch's copy.
+    pub fn set_history_window(&mut self, window: Option<u64>) {
+        self.history_window = window;
+        self.prune_epoch_history();
+    }
+
+    /// Strip polynomials and state from snapshots outside the window.
+    fn prune_epoch_history(&mut self) {
+        let Some(window) = self.history_window else {
+            return;
+        };
+        let keep_from = (self.epoch + 1).saturating_sub(window);
+        for (_, snap) in self.epoch_history.range_mut(..keep_from) {
+            snap.rand_index_poly = None;
+            snap.rand_index_state = None;
+            snap.rand_value_poly = None;
+            snap.rand_value_state = None;
+        }
+    }
+
+    /// The PCS prover parameters (shared, not copied).
+    pub fn prover_param(&self) -> std::sync::Arc<P::ProverParam> {
+        std::sync::Arc::clone(&self.prover_param)
     }
 
     /// Clone of the PCS verifier key.
@@ -662,7 +681,7 @@ where
             r_value: ckpt.r_value,
             label_table,
             epoch_history,
-            retain_epoch_polys: true,
+            history_window: None,
             pending: None,
             _phantom: PhantomData,
         })
@@ -686,11 +705,11 @@ where
         let (index_commitment, index_state) =
             commit_with_aux_non_zk::<E, P>(self.prover_param.as_ref(), &self.index_poly)?;
         let (value_commitment, value_state) =
-            commit_with_aux_value_side::<E, P>(self.prover_param.as_ref(), &self.value_poly)?;
+            commit_genesis_value_side::<E, P>(self.prover_param.as_ref(), self.log_capacity)?;
         let (rand_index_commitment, rand_index_state) =
             commit_with_aux_non_zk::<E, P>(self.prover_param.as_ref(), &self.rand_index_poly)?;
         let (rand_value_commitment, rand_value_state) =
-            commit_with_aux_value_side::<E, P>(self.prover_param.as_ref(), &self.rand_value_poly)?;
+            commit_genesis_value_side::<E, P>(self.prover_param.as_ref(), self.log_capacity)?;
         self.index_commitment = index_commitment.clone();
         self.index_state = index_state;
         self.value_commitment = value_commitment.clone();
@@ -780,7 +799,7 @@ where
     /// on a non-hiding SRS so callers always get a uniform tuple.
     ///
     /// These tiny scalars (32 B each) are retained per-epoch even
-    /// when `retain_epoch_polys=false` drops the full state — the
+    /// when `a history window that excludes it` drops the full state — the
     /// masking-server protocol at lookup time needs `tau_f` to
     /// compute `rho_prime = alpha*tau_f + rho`.
     fn snapshot_value_taus(&self) -> (Option<P::HidingScalar>, Option<P::HidingScalar>) {
@@ -1292,18 +1311,15 @@ where
         self.r_value = new_r_value;
         self.epoch += 1;
 
-        // When `retain_epoch_polys` is false (bench mode), keep only the
-        // four commitments per epoch and drop the rand polys + states.
-        // `epoch_commitment(epoch)` reads only the commitments; the dropped fields are needed only
-        // by `open_rand_*_at_slot_in_epoch`, which the bench doesn't
-        // call. Frees ~50 MB/epoch — turns an OOM at ~280 epochs into a
-        // run that scales linearly through 90% fill.
+        // Snapshot the rand polynomials and state unless the history
+        // window keeps none; `prune_epoch_history` below drops copies
+        // that fall out of the window.
         let (
             snap_rand_index_poly,
             snap_rand_index_state,
             snap_rand_value_poly,
             snap_rand_value_state,
-        ) = if self.retain_epoch_polys {
+        ) = if self.history_window != Some(0) {
             (
                 Some(self.rand_index_poly.clone()),
                 Some(self.rand_index_state.clone()),
@@ -1313,11 +1329,8 @@ where
         } else {
             (None, None, None, None)
         };
-        // Always snapshot the new epoch's value-side `tau_f` scalars.
-        // Even with `retain_epoch_polys=false` (bench mode) we keep
-        // these so lookup_history's masking layer can find the right
-        // `tau_f` per epoch. Two 32-byte field elements per epoch —
-        // ~256 KB at 4K epochs, independent of `retain_epoch_polys`.
+        // Always snapshot the new epoch's value-side `tau_f` scalars (two
+        // field elements per epoch), whatever the history window.
         let (publish_value_tau, publish_rand_value_tau) = self.snapshot_value_taus();
         self.epoch_history.insert(
             self.epoch,
@@ -1335,6 +1348,7 @@ where
                 audit_value_blinding_proof,
             },
         );
+        self.prune_epoch_history();
         log_rss_ctx("phase2.exit", &format!("epoch={}", self.epoch));
         if super::instrument::publish_profile_enabled() {
             eprintln!(
@@ -1515,7 +1529,7 @@ where
     /// auto-dispatches on SRS hiding-ness (inline-ZK under hiding).
     ///
     /// Returns `AegonError::InvalidEpoch` when `epoch` is unknown OR
-    /// when its snapshot was recorded with `retain_epoch_polys = false`
+    /// when its snapshot was recorded with `a history window that excludes it`
     /// (the polys + state were dropped on purpose to save memory).
     pub fn open_rand_index_at_slot_in_epoch(
         &self,
@@ -1551,7 +1565,7 @@ where
     /// protocol.
     ///
     /// Returns `AegonError::InvalidEpoch` when `epoch` is unknown OR
-    /// when its snapshot was recorded with `retain_epoch_polys = false`.
+    /// when its snapshot was recorded with `a history window that excludes it`.
     pub fn open_rand_value_at_slot_in_epoch(
         &self,
         slot_bits: &[bool],
@@ -1686,7 +1700,7 @@ where
             .get(&s0)
             .ok_or(AegonError::InvalidEpoch(s0))?;
         // Pair-openings reach back to `s0`'s polynomial state — only
-        // available when `retain_epoch_polys` was true at that publish.
+        // available while `s0` is inside the history window.
         let snap_s0_rand_index_poly = snap_s0
             .rand_index_poly
             .as_ref()
@@ -1837,6 +1851,37 @@ where
     };
     P::update_state(pp, &wrapped, &com, &mut state)?;
     Ok((com, state))
+}
+
+/// Commit the empty value-side polynomial for the genesis epoch with
+/// hiding scalar `tau = 0`, so the commitment is the identity.
+///
+/// The empty dictionary is public, so there is nothing to hide; and a
+/// canonical genesis lets anyone, given only the public parameters,
+/// derive the starting point of the dictionary's audit chain (which an
+/// IVC auditor that comes online late needs). Later commitments stay
+/// hiding: each publish adds a fresh delta commitment's `tau`, and
+/// `rand_value`'s `tau` is re-randomised every epoch.
+fn commit_genesis_value_side<E, P>(
+    pp: &P::ProverParam,
+    log_capacity: usize,
+) -> Result<(P::Commitment, P::State), AegonError>
+where
+    E: Pairing,
+    P: AegonPcs<E>,
+    P::ProverParam: aegon_crypto::pcs::PCSGlobalParam,
+    P::Commitment: Clone + std::ops::Add<Output = P::Commitment>,
+{
+    let zero = SparseMultilinearExtension::from_evaluations(log_capacity, &[]);
+    let (com, mut state) = commit_with_aux_value_side::<E, P>(pp, &zero)?;
+    match P::set_hiding_scalar(&mut state, E::ScalarField::zero()) {
+        Some(delta) => {
+            let shift = P::scaled_mask_generator_pp(pp, &com, delta)
+                .ok_or_else(|| AegonError::Config("hiding SRS without h".into()))?;
+            Ok((com + shift, state))
+        }
+        None => Ok((com, state)),
+    }
 }
 
 /// Free-fn analogue of [`Aegon::snapshot_value_taus`] for code paths

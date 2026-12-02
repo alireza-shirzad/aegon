@@ -52,13 +52,13 @@ struct Args {
     kzh_k: usize,
 
     /// Path to the serialized (hiding) SRS.
-    #[arg(long, conflicts_with = "setup_seed")]
+    #[arg(long)]
     srs_path: Option<PathBuf>,
 
-    /// Derive the hiding SRS from a seed, as `Aegon::setup` does with
-    /// `ChaCha20Rng::seed_from_u64(seed)`. Test mode only.
-    #[arg(long)]
-    setup_seed: Option<u64>,
+    /// Use the fixed test SRS for this shape (what `Aegon::setup` and
+    /// `AegonVkd::insecure_setup` use). Not a trusted setup.
+    #[arg(long, conflicts_with = "srs_path")]
+    insecure_test_srs: bool,
 
     /// Bounded queue of pre-built packages.
     #[arg(long, default_value_t = 256)]
@@ -92,14 +92,14 @@ fn load_params(
     ),
     String,
 > {
-    let (pk, vk) = match (&args.srs_path, args.setup_seed) {
+    let (pk, vk) = match (&args.srs_path, args.insecure_test_srs) {
         (Some(path), _) => {
             eprintln!("loading SRS from {}", path.display());
             read_srs_from_file::<Bn254, Pcs>(path).map_err(|e| e.to_string())?
         }
-        (None, Some(seed)) => {
-            eprintln!("WARNING: deriving the hiding SRS from seed {seed} (test mode only)");
-            let mut rng = ChaCha20Rng::seed_from_u64(seed);
+        (None, true) => {
+            eprintln!("WARNING: using the insecure test SRS");
+            let mut rng = ChaCha20Rng::from_entropy();
             let srs = Pcs::gen_srs_for_testing(
                 KZHKConfig::new(args.kzh_k, true),
                 &mut rng,
@@ -108,7 +108,7 @@ fn load_params(
             .map_err(|e| format!("{e:?}"))?;
             Pcs::trim(&srs, None, Some(args.num_vars)).map_err(|e| format!("{e:?}"))?
         }
-        (None, None) => return Err("provide --srs-path or --setup-seed".into()),
+        (None, false) => return Err("provide --srs-path or --insecure-test-srs".into()),
     };
     Ok((Arc::new(pk), srs_id(&vk)))
 }

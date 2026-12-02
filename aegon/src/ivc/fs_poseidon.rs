@@ -235,7 +235,7 @@ pub fn poseidon_sigma_challenge(
 ///
 /// Deliberately mirrors the field order of
 /// [`EpochCommitment`](crate::EpochCommitment).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EpochPoints {
     /// Commitment to the tuple's index polynomial.
     pub index: ArkG1Affine,

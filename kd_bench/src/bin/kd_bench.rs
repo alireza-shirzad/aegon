@@ -1,5 +1,5 @@
 //! Workload driver: AKD unsharded (in-process over MySQL), or sharded_kd over
-//! remote shards of AKD or IronDict (`--dict`). Same flow and JSON schema as
+//! remote shards of AKD, IronDict or Aegon (`--dict`). Same flow and JSON schema as
 //! the original `akd_compat_bench`, plus real client and auditor
 //! verification.
 //!
@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use aegon::vkd::{AegonIvc, AegonParams, AegonVkd};
 use akd::vkd::{AkdCommitment, AkdHistoryParams};
 use akd::HistoryParams;
 use clap::{ArgAction, Parser, ValueEnum};
@@ -26,6 +27,8 @@ use sharded_kd::{
     VkdScheme, VkdServer, Wire,
 };
 
+/// Aegon's verifiers (SHA-256 slot hashing, as the shards use).
+type AegonScheme = aegon::vkd::AegonScheme<aegon::Sha256Hash>;
 /// AKD's verifiers for WhatsApp's configuration.
 type AkdScheme = akd::vkd::AkdScheme<akd::WhatsAppV1Configuration>;
 /// The complete key history, the query the original benchmark measured.
@@ -80,6 +83,22 @@ impl BenchScheme for IronScheme {
     }
 }
 
+impl BenchScheme for AegonScheme {
+    /// A consistency proof: "unchanged since the shard's previous epoch".
+    fn history_query(shard_epoch: u64) -> u64 {
+        shard_epoch.saturating_sub(1)
+    }
+    fn value_len(p: &aegon::vkd::AegonLookupProof) -> u64 {
+        p.value.len() as u64
+    }
+    fn history_bytes(p: &aegon::vkd::AegonHistoryProof) -> u64 {
+        p.to_wire().len() as u64
+    }
+    fn history_entries(_: &aegon::vkd::AegonHistoryProof) -> u64 {
+        1
+    }
+}
+
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum Mode {
     /// One AKD directory in this process over MySQL (the original baseline).
@@ -92,6 +111,7 @@ enum Mode {
 enum Dict {
     Akd,
     Irondict,
+    Aegon,
 }
 
 #[derive(Parser, Debug)]
@@ -104,13 +124,24 @@ struct Args {
     /// IronDict: the shards' SRS seed (the client derives the same SRS).
     #[arg(long, default_value_t = 1)]
     iron_seed: u64,
-    /// IronDict: log2 of each shard's slots. Default: the true capacity
-    /// split over the shards; the paper's runs use 4x that (alpha = 4).
+    /// IronDict and Aegon: log2 of each shard's slots. Default: the true
+    /// capacity split over the shards; the papers' runs use 4x that
+    /// (alpha = 4).
+    #[arg(long, alias = "iron-log-capacity")]
+    shard_log_capacity: Option<usize>,
+    /// IronDict and Aegon: whether the shards are zk (hiding).
+    #[arg(long, alias = "iron-zk", default_value_t = true, action = ArgAction::Set)]
+    zk: bool,
+    /// Aegon: KZH-k's k (default: the preset for the shard size).
     #[arg(long)]
-    iron_log_capacity: Option<usize>,
-    /// IronDict: whether the shards are zk.
-    #[arg(long, default_value_t = true, action = ArgAction::Set)]
-    iron_zk: bool,
+    kzh_k: Option<usize>,
+    /// Aegon: audits are per-shard IVC proofs (the shards run `--ivc`).
+    #[arg(long, default_value_t = false, action = ArgAction::Set)]
+    ivc: bool,
+    /// Aegon: the shards' masking-control endpoints, to record where their
+    /// masking packages came from at each level.
+    #[arg(long, value_delimiter = ',')]
+    masking_controls: Vec<String>,
     /// log2 of the keyspace (small=20, medium=26, large=32).
     #[arg(long)]
     true_log_capacity: u32,
@@ -151,6 +182,35 @@ struct Args {
     /// shard; the default is high enough not to throttle the throughput sweep.
     #[arg(long, default_value_t = 1024)]
     max_conns_per_shard: usize,
+}
+
+/// Log2 of each shard's slots for IronDict and Aegon.
+fn shard_log_capacity(args: &Args) -> usize {
+    args.shard_log_capacity
+        .unwrap_or(args.true_log_capacity as usize - args.shards.len().trailing_zeros() as usize)
+}
+
+/// Aegon's KZH-k `k`: `--kzh-k`, else the preset for the shard size.
+fn aegon_kzh_k(args: &Args) -> usize {
+    args.kzh_k
+        .unwrap_or_else(|| aegon::optimal_kzh_k(shard_log_capacity(args)))
+}
+
+/// Each listed shard's masking servers and package counters, as JSON.
+async fn masking_state(controls: &[String]) -> serde_json::Value {
+    let mut out = Vec::new();
+    for c in controls {
+        out.push(match aegon::masking::list(c).await {
+            Ok(s) => json!({
+                "control": c,
+                "servers": s.endpoints,
+                "remote_packages": s.stats.remote,
+                "inline_packages": s.stats.inline,
+            }),
+            Err(e) => json!({ "control": c, "error": e.to_string() }),
+        });
+    }
+    serde_json::Value::Array(out)
 }
 
 fn label_of(idx: u64) -> Vec<u8> {
@@ -367,6 +427,7 @@ enum Target {
     },
     ShardedAkd(Box<ShardedTarget<AkdScheme>>),
     ShardedIron(Box<ShardedTarget<IronScheme>>),
+    ShardedAegon(Box<ShardedTarget<AegonScheme>>),
 }
 
 /// What the throughput sweep hammers.
@@ -375,6 +436,7 @@ enum LookupHandle {
     Unsharded(Arc<MySqlAkdShard>),
     ShardedAkd(Arc<Sharded<AkdScheme>>),
     ShardedIron(Arc<Sharded<IronScheme>>),
+    ShardedAegon(Arc<Sharded<AegonScheme>>),
 }
 
 impl LookupHandle {
@@ -384,6 +446,7 @@ impl LookupHandle {
             (Self::Unsharded(s), true) => s.history(label, &COMPLETE).await.is_ok(),
             (Self::ShardedAkd(d), h) => ShardedTarget::run(d, label, h).await,
             (Self::ShardedIron(d), h) => ShardedTarget::run(d, label, h).await,
+            (Self::ShardedAegon(d), h) => ShardedTarget::run(d, label, h).await,
         }
     }
 }
@@ -394,6 +457,7 @@ impl Target {
             Self::Unsharded { shard, .. } => LookupHandle::Unsharded(Arc::clone(shard)),
             Self::ShardedAkd(t) => LookupHandle::ShardedAkd(Arc::clone(&t.dir)),
             Self::ShardedIron(t) => LookupHandle::ShardedIron(Arc::clone(&t.dir)),
+            Self::ShardedAegon(t) => LookupHandle::ShardedAegon(Arc::clone(&t.dir)),
         }
     }
 
@@ -402,6 +466,7 @@ impl Target {
             Self::Unsharded { cur, .. } => vec![cur.epoch],
             Self::ShardedAkd(t) => t.shard_epochs().await,
             Self::ShardedIron(t) => t.shard_epochs().await,
+            Self::ShardedAegon(t) => t.shard_epochs().await,
         }
     }
 
@@ -422,6 +487,7 @@ impl Target {
             }
             Self::ShardedAkd(t) => t.publish(batch).await,
             Self::ShardedIron(t) => t.publish(batch).await,
+            Self::ShardedAegon(t) => t.publish(batch).await,
         }
     }
 
@@ -462,6 +528,7 @@ impl Target {
             }
             Self::ShardedAkd(t) => t.lookup_sample(&mut s, &label).await,
             Self::ShardedIron(t) => t.lookup_sample(&mut s, &label).await,
+            Self::ShardedAegon(t) => t.lookup_sample(&mut s, &label).await,
         };
         // Legacy fields (see records.rs): client_* = server call time.
         s.server_lookup_label_ns = m.value_ns;
@@ -530,6 +597,7 @@ impl Target {
             }
             Self::ShardedAkd(t) => t.audit_sample(&mut s).await,
             Self::ShardedIron(t) => t.audit_sample(&mut s).await,
+            Self::ShardedAegon(t) => t.audit_sample(&mut s).await,
         };
         ok.then_some(s)
     }
@@ -631,7 +699,7 @@ async fn main() {
                 cur,
             }
         }
-        (Mode::Unsharded, Dict::Irondict) => {
+        (Mode::Unsharded, Dict::Irondict | Dict::Aegon) => {
             panic!("unsharded mode runs AKD over MySQL only")
         }
         (Mode::Sharded, Dict::Akd) => Target::ShardedAkd(Box::new(
@@ -644,16 +712,31 @@ async fn main() {
         )),
         (Mode::Sharded, Dict::Irondict) => {
             // The verifier key of the shards' SRS (same seed, same SRS).
-            let log_shard = args.iron_log_capacity.unwrap_or(
-                args.true_log_capacity as usize - args.shards.len().trailing_zeros() as usize,
-            );
-            let pp = IronVkd::insecure_params(log_shard, args.iron_zk, args.iron_seed)
+            let log_shard = shard_log_capacity(&args);
+            let pp = IronVkd::insecure_params(log_shard, args.zk, args.iron_seed)
                 .expect("IronDict setup");
             let vk = pp.verifier_key();
             kzh_k = vk.vk.get_dimensions().len();
             drop(pp);
             Target::ShardedIron(Box::new(
                 ShardedTarget::connect(&args.shards, vk, args.max_conns_per_shard).await,
+            ))
+        }
+        (Mode::Sharded, Dict::Aegon) => {
+            // The shards' verifier context (same shape, same test SRS) and,
+            // for IVC audits, the Nova parameters for it.
+            let log_shard = shard_log_capacity(&args);
+            kzh_k = aegon_kzh_k(&args);
+            let ctx = AegonVkd::<aegon::Sha256Hash>::insecure_context(log_shard, kzh_k, args.zk)
+                .expect("Aegon setup");
+            let ivc = args.ivc.then(|| AegonIvc::setup(&ctx).expect("IVC setup"));
+            Target::ShardedAegon(Box::new(
+                ShardedTarget::connect(
+                    &args.shards,
+                    AegonParams { ctx, ivc },
+                    args.max_conns_per_shard,
+                )
+                .await,
             ))
         }
     };
@@ -721,7 +804,7 @@ async fn main() {
         // epoch", so sample labels that already existed then (registered
         // before the last preload batch). AKD samples every label.
         let pool = match args.dict {
-            Dict::Irondict if current > last_batch => current - last_batch,
+            Dict::Irondict | Dict::Aegon if current > last_batch => current - last_batch,
             _ => current.max(1),
         };
         let mut lookups = Vec::with_capacity(args.samples_per_level);
@@ -777,6 +860,7 @@ async fn main() {
         }
 
         let conc = throughput_sweep(target.handle(), current.max(1), &args).await;
+        let masking = masking_state(&args.masking_controls).await;
 
         levels.push(json!({
             "preload_count": target_count,
@@ -787,6 +871,7 @@ async fn main() {
             "publish_bench": { "batches": publish_batches },
             "audit": { "samples": audits },
             "concurrency_sweep": { "lookup_kind": args.throughput_lookup_kind, "samples": conc },
+            "masking": masking,
         }));
         // Write after every level so a long run that dies keeps what it has.
         write_output(
@@ -815,19 +900,22 @@ fn write_output(
         (Mode::Unsharded, _) => "akd-mysql",
         (Mode::Sharded, Dict::Akd) => "akd-mysql-sharded",
         (Mode::Sharded, Dict::Irondict) => "irondict-sharded",
+        (Mode::Sharded, Dict::Aegon) => "aegon-sharded",
     };
-    let private = args.dict == Dict::Akd || args.iron_zk;
+    let private = args.dict == Dict::Akd || args.zk;
     let out = json!({
         "params": {
             "mode": mode,
             "harness": "kd_bench (aegon/kd_bench, real verification timings)",
             "n_shards": n_shards,
             "log_n_shards": log_n,
-            // Log2 of each shard's slots (IronDict: the polynomial's size).
-            "shard_log_capacity": match (args.dict, args.iron_log_capacity) {
-                (Dict::Irondict, Some(l)) => l as u32,
-                _ => args.true_log_capacity - log_n,
+            // Log2 of each shard's slots (IronDict, Aegon: the polynomial's
+            // size).
+            "shard_log_capacity": match args.dict {
+                Dict::Akd => args.true_log_capacity - log_n,
+                _ => shard_log_capacity(args) as u32,
             },
+            "ivc_audit": args.dict == Dict::Aegon && args.ivc,
             "true_log_capacity": args.true_log_capacity,
             "kzh_k": kzh_k,
             "private": private,
@@ -846,6 +934,8 @@ fn write_output(
                 Dict::Akd => "complete key history",
                 Dict::Irondict => "self-audit: unchanged since the shard's previous epoch \
                                    (labels sampled from before the last preload batch)",
+                Dict::Aegon => "consistency: unchanged since the shard's previous epoch \
+                                (labels sampled from before the last preload batch)",
             },
         },
         "setup_ms": setup_ms,

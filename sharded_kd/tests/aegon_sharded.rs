@@ -1,9 +1,17 @@
-//! Generic sharding over single Aegon dictionaries (small capacity).
+//! Generic sharding over single Aegon dictionaries (small capacity): plain
+//! and hiding, per-epoch and IVC audits, masking servers attached and
+//! detached at runtime, in process and over TCP.
 #![cfg(feature = "aegon")]
 
-use aegon::vkd::{AegonScheme, AegonVkd};
+use std::sync::Arc;
+
+use aegon::masking::{self, MaskingServer};
+use aegon::vkd::{AegonIvc, AegonScheme, AegonVkd, Pcs};
+use ark_bn254::Bn254;
+use sharded_kd::remote::{serve, RemoteShard};
 use sharded_kd::{
-    EcVrfRouter, MerkleVc, ShardedAuditProof, ShardedAuditor, ShardedDirectory, VkdScheme, Wire,
+    EcVrfRouter, MerkleVc, ShardedAuditProof, ShardedAuditor, ShardedDirectory, VkdScheme,
+    VkdServer, Wire,
 };
 
 const LOG_CAPACITY: usize = 6;
@@ -17,79 +25,247 @@ fn value(i: u32, v: u32) -> Vec<u8> {
     format!("key-{i}-v{v}").into_bytes()
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn sharded_aegon_end_to_end() {
-    for n in [1usize, 2] {
-        // Same seed => same SRS => one set of public parameters.
-        let shards = (0..n)
-            .map(|_| AegonVkd::insecure_setup(LOG_CAPACITY, KZH_K, false, 42).unwrap())
-            .collect();
-        let dir = ShardedDirectory::new(shards, EcVrfRouter::insecure_fixed(), MerkleVc)
+/// Registers labels, updates some, and checks lookups, history (unchanged
+/// passes, changed fails) and every epoch's audit.
+async fn exercise<D: VkdServer<Scheme = AegonScheme>>(shards: Vec<D>, ivc: bool) {
+    let dir = ShardedDirectory::new(shards, EcVrfRouter::insecure_fixed(), MerkleVc)
+        .await
+        .unwrap();
+    let params = dir.params();
+    let genesis = dir.top().await;
+    let mut auditor = ShardedAuditor::new(
+        params.clone(),
+        &genesis,
+        dir.commitments_at(0).await.unwrap(),
+    )
+    .unwrap();
+
+    dir.publish((0..8).map(|i| (label(i), value(i, 0))).collect())
+        .await
+        .unwrap();
+    dir.publish((8..12).map(|i| (label(i), value(i, 0))).collect())
+        .await
+        .unwrap();
+    // Key updates only.
+    dir.publish((0..2).map(|i| (label(i), value(i, 1))).collect())
+        .await
+        .unwrap();
+    let top = dir.top().await;
+
+    for i in [0u32, 1, 2, 7, 8, 11] {
+        let p = dir.lookup(&label(i)).await.unwrap();
+        let v = params.verify_lookup(&top, &label(i), &p).unwrap();
+        assert_eq!(v, value(i, u32::from(i < 2)), "i={i}");
+    }
+    let p = dir.lookup(&label(3)).await.unwrap();
+    assert!(
+        params.verify_lookup(&top, &label(4), &p).is_err(),
+        "proof reused for another label"
+    );
+
+    // History: unchanged since the previous epoch passes; label 0, changed
+    // in the last epoch, fails.
+    let mut tops = Vec::new();
+    for e in 0..=top.epoch {
+        tops.push(dir.top_at(e).await.unwrap());
+    }
+    let board = |e: u64| tops.get(e as usize).cloned();
+    let prev = dir.commitments_at(top.epoch - 1).await.unwrap();
+    let since = |i: u32| {
+        AegonScheme::<aegon::Sha256Hash>::commitment_epoch(&prev[dir.shard_of(&label(i)) as usize])
+    };
+    let h = dir.history(&label(5), &since(5)).await.unwrap();
+    params
+        .verify_history(&top, board, &label(5), &since(5), &h)
+        .unwrap();
+    let h = dir.history(&label(0), &since(0)).await.unwrap();
+    assert!(
+        params
+            .verify_history(&top, board, &label(0), &since(0), &h)
+            .is_err(),
+        "changed value passed"
+    );
+
+    for e in 0..top.epoch {
+        let proof = dir.audit(e).await.unwrap();
+        let proof = ShardedAuditProof::<AegonScheme>::from_wire(&proof.to_wire()).unwrap();
+        auditor
+            .verify_next(&tops[e as usize + 1], &proof)
             .await
             .unwrap();
-        let params = dir.params();
-        let genesis = dir.top().await;
-        let mut auditor = ShardedAuditor::new(
+    }
+    assert_eq!(auditor.epoch(), top.epoch);
+
+    // An IVC auditor can start at any epoch: here, just the last one.
+    if ivc {
+        let last = top.epoch - 1;
+        let mut late = ShardedAuditor::new(
             params.clone(),
-            &genesis,
-            dir.commitments_at(0).await.unwrap(),
+            &tops[last as usize],
+            dir.commitments_at(last).await.unwrap(),
         )
         .unwrap();
-
-        dir.publish((0..8).map(|i| (label(i), value(i, 0))).collect())
+        late.verify_next(&top, &dir.audit(last).await.unwrap())
             .await
             .unwrap();
-        dir.publish((8..12).map(|i| (label(i), value(i, 0))).collect())
-            .await
-            .unwrap();
-        dir.publish((0..2).map(|i| (label(i), value(i, 1))).collect())
-            .await
-            .unwrap();
-        let top = dir.top().await;
-
-        for i in [0u32, 1, 2, 7, 8, 11] {
-            let p = dir.lookup(&label(i)).await.unwrap();
-            let v = params.verify_lookup(&top, &label(i), &p).unwrap();
-            assert_eq!(v, value(i, if i < 2 { 1 } else { 0 }), "n={n} i={i}");
-        }
-        let p = dir.lookup(&label(3)).await.unwrap();
-        assert!(
-            params.verify_lookup(&top, &label(4), &p).is_err(),
-            "proof reused for another label"
-        );
-
-        // History (consistency): label 5 unchanged since registration, label 0 changed.
-        let mut tops = Vec::new();
-        for e in 0..=top.epoch {
-            tops.push(dir.top_at(e).await.unwrap());
-        }
-        let board = |e: u64| tops.get(e as usize).cloned();
-        let cs1 = dir.commitments_at(1).await.unwrap();
-        let since = |i: u32| {
-            AegonScheme::<aegon::Sha256Hash>::commitment_epoch(
-                &cs1[dir.shard_of(&label(i)) as usize],
-            )
-        };
-        let h = dir.history(&label(5), &since(5)).await.unwrap();
-        params
-            .verify_history(&top, board, &label(5), &since(5), &h)
-            .unwrap();
-        let h = dir.history(&label(0), &since(0)).await.unwrap();
-        assert!(
-            params
-                .verify_history(&top, board, &label(0), &since(0), &h)
-                .is_err(),
-            "changed value passed"
-        );
-
-        for e in 0..top.epoch {
-            let proof = dir.audit(e).await.unwrap();
-            let proof = ShardedAuditProof::<AegonScheme>::from_wire(&proof.to_wire()).unwrap();
-            auditor
-                .verify_next(&tops[e as usize + 1], &proof)
-                .await
-                .unwrap();
-        }
-        assert_eq!(auditor.epoch(), top.epoch);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sharded_aegon_per_epoch_audits() {
+    for n in [1usize, 2] {
+        // Same shape => same test SRS => one set of public parameters.
+        let shards = (0..n)
+            .map(|_| AegonVkd::insecure_setup(LOG_CAPACITY, KZH_K, false).unwrap())
+            .collect();
+        exercise(shards, false).await;
+    }
+}
+
+/// Hiding shards, one IVC per shard, and one masking server serving both.
+#[tokio::test(flavor = "multi_thread")]
+async fn sharded_aegon_ivc_and_masking_servers() {
+    let shards: Vec<AegonVkd> = (0..2)
+        .map(|_| AegonVkd::insecure_setup(LOG_CAPACITY, KZH_K, true).unwrap())
+        .collect();
+    let ivc = AegonIvc::setup(&shards[0].public_params().ctx).unwrap();
+    let shards: Vec<AegonVkd> = shards
+        .into_iter()
+        .map(|s| s.with_ivc(Arc::clone(&ivc)).unwrap())
+        .collect();
+
+    // A masking server for the shards' SRS, attached to both shards
+    // through their control services.
+    let set = shards[0].masking().unwrap();
+    let ctx = shards[0].public_params().ctx;
+    let masking_addr = free_addr();
+    let server = MaskingServer::<Bn254, Pcs>::new(
+        pp_of(&shards[0]),
+        LOG_CAPACITY,
+        aegon::srs::srs_id(&ctx.verifier_param),
+        8,
+        2,
+    );
+    tokio::spawn(server.serve(masking_addr));
+    let masking_ep = format!("http://{masking_addr}");
+    let mut controls = Vec::new();
+    for s in &shards {
+        let addr = free_addr();
+        tokio::spawn(masking::serve_control(s.masking().unwrap(), addr));
+        controls.push(format!("http://{addr}"));
+    }
+    for c in &controls {
+        let state = retry(|| masking::attach(c, &masking_ep)).await;
+        assert_eq!(state.endpoints, vec![masking_ep.clone()]);
+    }
+
+    exercise(shards, true).await;
+    let served = set.stats();
+    assert!(served.remote > 0, "masking server never used: {served:?}");
+    assert_eq!(served.inline, 0, "{served:?}");
+
+    // Detached: the shards build packages themselves.
+    for c in &controls {
+        assert!(masking::detach(c, &masking_ep)
+            .await
+            .unwrap()
+            .endpoints
+            .is_empty());
+    }
+}
+
+/// A masking server built for another SRS is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn masking_server_for_another_srs_is_refused() {
+    let shard: AegonVkd = AegonVkd::insecure_setup(LOG_CAPACITY, KZH_K, true).unwrap();
+    // Same size, different KZH-k shape, hence a different SRS.
+    let other: AegonVkd = AegonVkd::insecure_setup(LOG_CAPACITY, 3, true).unwrap();
+    let addr = free_addr();
+    tokio::spawn(
+        MaskingServer::<Bn254, Pcs>::new(
+            pp_of(&other),
+            LOG_CAPACITY,
+            aegon::srs::srs_id(&other.public_params().ctx.verifier_param),
+            4,
+            1,
+        )
+        .serve(addr),
+    );
+    let set = shard.masking().unwrap();
+    let ep = format!("http://{addr}");
+    let (s2, ep2) = (Arc::clone(&set), ep.clone());
+    let err = retry_blocking(move || s2.attach(&ep2)).await;
+    assert!(err.is_err(), "mismatched masking server accepted");
+    assert!(set.endpoints().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sharded_aegon_remote() {
+    let mut shards = Vec::new();
+    let mut params = None;
+    for _ in 0..2 {
+        let shard: AegonVkd = AegonVkd::insecure_setup(LOG_CAPACITY, KZH_K, true).unwrap();
+        let pp = shard.public_params();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(Arc::new(shard), listener));
+        params = Some(pp.clone());
+        shards.push(
+            RemoteShard::<AegonScheme>::connect(&addr.to_string(), pp, 4)
+                .await
+                .unwrap(),
+        );
+    }
+    // The client derives the same context without a dictionary.
+    let ctx = AegonVkd::<aegon::Sha256Hash>::insecure_context(LOG_CAPACITY, KZH_K, true).unwrap();
+    assert_eq!(
+        aegon::srs::srs_id(&ctx.verifier_param),
+        aegon::srs::srs_id(&params.unwrap().ctx.verifier_param)
+    );
+    exercise(shards, false).await;
+}
+
+fn pp_of(
+    shard: &AegonVkd,
+) -> Arc<<Pcs as aegon_crypto::pcs::PolynomialCommitmentScheme<Bn254>>::ProverParam> {
+    shard.prover_param()
+}
+
+fn free_addr() -> std::net::SocketAddr {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+}
+
+/// Retry while a just-spawned server comes up.
+async fn retry<T, F, Fut>(f: F) -> T
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<T, aegon::AegonError>>,
+{
+    for _ in 0..50 {
+        if let Ok(v) = f().await {
+            return v;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    f().await.unwrap()
+}
+
+/// Waits until the server accepts connections, then returns `f`'s result.
+async fn retry_blocking<T: Send + 'static>(
+    f: impl Fn() -> Result<T, aegon::AegonError> + Send + Sync + 'static,
+) -> Result<T, aegon::AegonError> {
+    let f = Arc::new(f);
+    for _ in 0..50 {
+        let g = Arc::clone(&f);
+        match tokio::task::spawn_blocking(move || g()).await.unwrap() {
+            Err(aegon::AegonError::Config(m)) if m.contains("connect") => {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            r => return r,
+        }
+    }
+    tokio::task::spawn_blocking(move || f()).await.unwrap()
 }

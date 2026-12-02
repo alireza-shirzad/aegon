@@ -149,65 +149,47 @@ where
         // SRS carries a `hiding_sparsity` field that flips `is_zk()`, which
         // changes the open dispatch — sharing a file across both flavours
         // would silently route non-zk runs through the zk path.
-        let srs_path = current_dir().unwrap().join(format!(
-            "../artifacts/srs/srs_{:?}_{}_{}.bin",
-            k,
-            supported_size,
-            if zk { "zk" } else { "nozk" }
-        ));
-        let srs = if srs_path.exists() {
-            eprintln!("Loading SRS");
-            // Stream from disk through the deserializer instead of
-            // reading the entire file into a `Vec<u8>` first. Holding
-            // both the on-disk bytes and the decoded SRS doubled peak
-            // RAM at load — at nv ≥ 28 the file alone is tens of GB.
-            let reader = BufReader::new(File::open(&srs_path).unwrap());
-            Self::SRS::deserialize_uncompressed_unchecked(reader).unwrap_or_else(|_| {
-                panic!("Failed to deserialize SRS from {:?}", srs_path);
-            })
-        } else {
-            eprintln!("Computing SRS");
-            let mut rng = test_rng();
-            let srs =
-                KZHKUniversalParams::gen_srs_for_testing(&mut rng, k, zk, supported_size).unwrap();
-            if let Some(parent) = srs_path.parent() {
-                create_dir_all(parent).unwrap_or_else(|_| {
-                    panic!("could not create directory for SRS at {:?}", parent)
-                });
+        //
+        // The cache lives in `$AEGON_SRS_CACHE` if set, else
+        // `../artifacts/srs` relative to the working directory. It is
+        // best-effort: if it cannot be read or written the SRS is simply
+        // computed, so a read-only or unexpected working directory never
+        // stops a server from starting.
+        let dir = std::env::var_os("AEGON_SRS_CACHE")
+            .map(std::path::PathBuf::from)
+            .or_else(|| current_dir().ok().map(|d| d.join("../artifacts/srs")));
+        let srs_path = dir.map(|d| {
+            d.join(format!(
+                "srs_{:?}_{}_{}.bin",
+                k,
+                supported_size,
+                if zk { "zk" } else { "nozk" }
+            ))
+        });
+        // Stream from disk through the deserializer instead of reading the
+        // whole file first: at nv >= 28 the file alone is tens of GB.
+        let cached = srs_path.as_ref().filter(|p| p.exists()).and_then(|p| {
+            eprintln!("Loading SRS from {p:?}");
+            let reader = BufReader::new(File::open(p).ok()?);
+            match Self::SRS::deserialize_uncompressed_unchecked(reader) {
+                Ok(srs) => Some(srs),
+                Err(e) => {
+                    eprintln!("ignoring unreadable SRS cache {p:?}: {e}");
+                    None
+                }
             }
-            // Write to a process-unique temporary file and rename it into
-            // place. `rename` is atomic on POSIX, so a concurrent reader
-            // either sees no file at all or sees a complete one.
-            //
-            // Without this the check-then-write above is a race: the test
-            // binary runs cases concurrently, and two cases sharing a
-            // `(k, size, zk)` key would have one observe a half-written
-            // file and fail deserialization. `aegon` depends on `aegon_crypto`
-            // with `parallel` on, so that is the configuration the tests
-            // actually run under.
-            //
-            // Streaming (rather than serializing into an intermediate
-            // `Vec<u8>`) matters independently: at nv >= 28 the buffer
-            // would be tens of GB on top of the live SRS.
-            let tmp_path = srs_path.with_extension(format!(
-                "tmp.{}.{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
-            ));
-            let mut writer = BufWriter::new(
-                File::create(&tmp_path)
-                    .unwrap_or_else(|_| panic!("could not create file for SRS at {:?}", tmp_path)),
-            );
-            srs.serialize_uncompressed(&mut writer).unwrap();
-            writer.flush().unwrap();
-            drop(writer);
-            std::fs::rename(&tmp_path, &srs_path)
-                .unwrap_or_else(|e| panic!("could not move SRS into place at {srs_path:?}: {e}"));
-            srs
-        };
+        });
+        if let Some(srs) = cached {
+            return Ok(srs);
+        }
+        eprintln!("Computing SRS");
+        let mut rng = test_rng();
+        let srs = KZHKUniversalParams::gen_srs_for_testing(&mut rng, k, zk, supported_size)?;
+        if let Some(path) = &srs_path {
+            if let Err(e) = write_srs_cache(&srs, path) {
+                eprintln!("not caching SRS at {path:?}: {e}");
+            }
+        }
         Ok(srs)
     }
 
@@ -453,6 +435,12 @@ where
         let tau_new = E::ScalarField::rand(rng);
         state.set_tau(tau_new);
         Some(tau_new - tau_old)
+    }
+
+    fn set_hiding_scalar(state: &mut Self::State, tau: E::ScalarField) -> Option<E::ScalarField> {
+        let tau_old = *state.maybe_tau()?;
+        state.set_tau(tau);
+        Some(tau - tau_old)
     }
 
     fn scaled_mask_generator_pp(
@@ -1736,4 +1724,27 @@ fn sparsity_of<F: ark_ff::Field>(poly: &DenseOrSparseMLE<F>) -> usize {
 
 pub fn compute_k(poly_size: usize, _is_zk: bool) -> usize {
     poly_size / 2
+}
+
+/// Write `srs` to `path` through a process-unique temporary file and an
+/// atomic rename, so a concurrent reader sees either no file or a complete
+/// one.
+fn write_srs_cache<T: CanonicalSerialize>(srs: &T, path: &std::path::Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!(
+        "tmp.{}.{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let mut writer = BufWriter::new(File::create(&tmp)?);
+    srs.serialize_uncompressed(&mut writer)
+        .map_err(std::io::Error::other)?;
+    writer.flush()?;
+    drop(writer);
+    std::fs::rename(&tmp, path)
 }

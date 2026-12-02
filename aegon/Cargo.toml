@@ -35,8 +35,8 @@ mimalloc_alloc = []
 # the folding circuit and prover sit behind this feature.
 ivc_audit = ["dep:bincode"]
 # Implement the common VKD interface (`vkd` crate) for one `Aegon`
-# dictionary; see `src/vkd.rs`.
-vkd = ["dep:vkd", "dep:async-trait"]
+# dictionary, with optional IVC auditing; see `src/vkd.rs`.
+vkd = ["dep:vkd", "dep:async-trait", "ivc_audit"]
 
 [dependencies]
 aegon_crypto = { version = "0.1.0", path = "../aegon_crypto", default-features = false, features = [

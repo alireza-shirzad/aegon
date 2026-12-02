@@ -334,6 +334,15 @@ pub trait PolynomialCommitmentScheme<E: Pairing> {
         None
     }
 
+    /// Install `tau` as `state`'s hiding scalar and return `tau − tau_old`
+    /// (shift the matching commitment by that times `h`). `None` when the
+    /// state has no hiding slot (non-zk SRS). Used to commit a public
+    /// polynomial (e.g. the empty genesis dictionary) canonically, with
+    /// `tau = 0`.
+    fn set_hiding_scalar(_state: &mut Self::State, _tau: E::ScalarField) -> Option<E::ScalarField> {
+        None
+    }
+
     /// Re-mask an already-computed non-ZK opening into a hiding one
     /// using a precomputed package and the polynomial's per-epoch
     /// hiding scalar `tau_f`. Used by the history-lookup path to
