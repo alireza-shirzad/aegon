@@ -1,29 +1,33 @@
 #!/usr/bin/env bash
-# Sharded-AKD benchmark cluster on GCE (kd_bench + kd_shard_server).
+# Sharded key-directory benchmark cluster on GCE (kd_bench + kd_shard_server),
+# for AKD (DICT=akd, MySQL on each shard) or IronDict (DICT=irondict, in
+# memory).
 #
 # Commands:
 #   up       VPC + Cloud NAT + firewall + N shard VMs + 1 bench VM
-#   deploy   Build kd_bench/kd_shard_server locally, copy them, install Docker
-#   start    On every shard: start MySQL 8.4 (Docker, host network) and a
-#            fresh kd_shard_server (tables reset)
+#   deploy   Build kd_bench/kd_shard_server locally, copy them (and, for AKD,
+#            install Docker)
+#   start    On every shard: start a fresh kd_shard_server (AKD: on a fresh
+#            MySQL 8.4 in Docker, host network)
 #   run      Start kd_bench on the bench VM in the background (args after `run`
 #            are passed to kd_bench; --shards is filled in)
 #   tail     Follow the bench log
 #   progress Print the bench's latest progress line and whether it is running
 #   stop     Stop kd_bench and the shard servers (VMs keep running)
-#   collect  Copy results and logs to ./bench-results/akd-sharded/$RUN/
+#   collect  Copy results and logs to ./bench-results/$DICT-sharded/$RUN/
 #   status   Show VMs and regional quota usage
 #   down     Delete VMs, firewall rules, NAT, router and VPC
 #
 # Every VM is an n2-standard-16, the machine type of the Aegon runs. Shard
-# VMs hold one AKD shard each, with MySQL on the same machine. The bench VM
-# is the coordinator and the client. VMs have no external IPs; SSH goes
+# VMs hold one shard each (AKD with MySQL on the same machine, or IronDict
+# in memory). The bench VM is the coordinator and the client. VMs have no external IPs; SSH goes
 # through IAP and outbound traffic through Cloud NAT.
 #
 # Environment (defaults):
-#   PROJECT=aegon-507615  ZONE=us-central1-a  N_SHARDS=8
-#   MACHINE_TYPE=n2-standard-16  SHARD_DISK_GB=500  BENCH_DISK_GB=100
-#   MYSQL_BUFFER_POOL=36G  RUN=run-<timestamp>
+#   PROJECT=aegon-507615  ZONE=us-central1-a  N_SHARDS=8  DICT=akd
+#   MACHINE_TYPE=n2-standard-16  SHARD_DISK_GB=500 (akd) / 100 (irondict)
+#   BENCH_DISK_GB=100  MYSQL_BUFFER_POOL=36G  RUN=run-<timestamp>
+#   IronDict: SHARD_LOG_CAPACITY=23 (log2 slots per shard)  IRON_SEED=1
 
 set -euo pipefail
 
@@ -31,8 +35,11 @@ PROJECT="${PROJECT:-aegon-507615}"
 ZONE="${ZONE:-us-central1-a}"
 REGION="${ZONE%-*}"
 N_SHARDS="${N_SHARDS:-8}"
+DICT="${DICT:-akd}"
 MACHINE_TYPE="${MACHINE_TYPE:-n2-standard-16}"
-SHARD_DISK_GB="${SHARD_DISK_GB:-500}"
+if [[ "$DICT" == akd ]]; then SHARD_DISK_GB="${SHARD_DISK_GB:-500}"; else SHARD_DISK_GB="${SHARD_DISK_GB:-100}"; fi
+SHARD_LOG_CAPACITY="${SHARD_LOG_CAPACITY:-23}"
+IRON_SEED="${IRON_SEED:-1}"
 BENCH_DISK_GB="${BENCH_DISK_GB:-100}"
 MYSQL_BUFFER_POOL="${MYSQL_BUFFER_POOL:-36G}"
 IMAGE_FAMILY="ubuntu-2604-lts-amd64"
@@ -65,6 +72,7 @@ shard_addrs() {
 }
 
 [[ $((N_SHARDS & (N_SHARDS - 1))) -eq 0 && $N_SHARDS -gt 0 ]] || die "N_SHARDS must be a power of two"
+[[ "$DICT" == akd || "$DICT" == irondict ]] || die "DICT must be akd or irondict"
 
 # Waits for the given background PIDs; fails if any of them failed.
 wait_all() {
@@ -122,12 +130,27 @@ cmd_deploy() {
       set -e
       vm="$(shard_name "$i")"
       copy_to "$vm" "$bin/kd_shard_server"
-      remote "$vm" "command -v docker >/dev/null || (sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker.io >/dev/null); sudo docker pull -q mysql:8.4 >/dev/null"
+      if [[ "$DICT" == akd ]]; then
+        remote "$vm" "command -v docker >/dev/null || (sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker.io >/dev/null); sudo docker pull -q mysql:8.4 >/dev/null"
+      fi
       log "$vm deployed"
     ) & pids+=($!)
   done
   ( set -e; copy_to "$(bench_name)" "$bin/kd_bench"; log "$(bench_name) deployed" ) & pids+=($!)
   wait_all "${pids[@]}"
+}
+
+# Starts kd_shard_server with these arguments on $1 and waits until it
+# listens (IronDict first samples its SRS, which takes a while).
+start_server_cmd() {
+  echo "
+        rm -f shard.log
+        # One connection per in-flight request from the coordinator: the
+        # default limit of 1024 open files is too low for the throughput sweep.
+        ulimit -n \$(ulimit -Hn)
+        setsid nohup ./kd_shard_server --listen 0.0.0.0:$SHARD_PORT $* > shard.log 2>&1 < /dev/null &
+        for _ in \$(seq 1 600); do grep -q listening shard.log && exit 0; sleep 1; done
+        cat shard.log; exit 1"
 }
 
 cmd_start() {
@@ -136,28 +159,30 @@ cmd_start() {
     (
       set -e
       vm="$(shard_name "$i")"
-      remote "$vm" "
-        set -e
-        pkill -x kd_shard_server || true
-        sudo docker rm -f kd-mysql >/dev/null 2>&1 || true
-        sudo rm -rf /var/lib/kd-mysql && sudo mkdir -p /var/lib/kd-mysql
-        sudo docker run -d --name kd-mysql --network host -v /var/lib/kd-mysql:/var/lib/mysql \
-          -e MYSQL_ROOT_PASSWORD=example mysql:8.4 --mysql-native-password=ON \
-          --innodb-buffer-pool-size=$MYSQL_BUFFER_POOL --innodb-flush-log-at-trx-commit=2 --sync-binlog=0 \
-          --innodb-redo-log-capacity=8G --innodb-io-capacity=4000 --innodb-io-capacity-max=8000 \
-          --innodb-flush-method=O_DIRECT --skip-log-bin --max-connections=2000 >/dev/null
-        # Ping over TCP: during first-time init the image runs a temporary
-        # socket-only server, which a socket ping would report as alive.
-        until sudo docker exec kd-mysql mysqladmin -h127.0.0.1 --protocol=tcp -uroot -pexample ping 2>/dev/null | grep -q alive; do sleep 2; done
-        rm -f shard.log
-        # One connection per in-flight request from the coordinator: the
-        # default limit of 1024 open files is too low for the throughput sweep.
-        ulimit -n \$(ulimit -Hn)
-        setsid nohup ./kd_shard_server --listen 0.0.0.0:$SHARD_PORT --mysql-db akd --reset > shard.log 2>&1 < /dev/null &
-        for _ in \$(seq 1 60); do grep -q listening shard.log && exit 0; sleep 1; done
-        cat shard.log; exit 1
-      "
-      log "$vm: MySQL + kd_shard_server up"
+      if [[ "$DICT" == akd ]]; then
+        remote "$vm" "
+          set -e
+          pkill -x kd_shard_server || true
+          sudo docker rm -f kd-mysql >/dev/null 2>&1 || true
+          sudo rm -rf /var/lib/kd-mysql && sudo mkdir -p /var/lib/kd-mysql
+          sudo docker run -d --name kd-mysql --network host -v /var/lib/kd-mysql:/var/lib/mysql \
+            -e MYSQL_ROOT_PASSWORD=example mysql:8.4 --mysql-native-password=ON \
+            --innodb-buffer-pool-size=$MYSQL_BUFFER_POOL --innodb-flush-log-at-trx-commit=2 --sync-binlog=0 \
+            --innodb-redo-log-capacity=8G --innodb-io-capacity=4000 --innodb-io-capacity-max=8000 \
+            --innodb-flush-method=O_DIRECT --skip-log-bin --max-connections=2000 >/dev/null
+          # Ping over TCP: during first-time init the image runs a temporary
+          # socket-only server, which a socket ping would report as alive.
+          until sudo docker exec kd-mysql mysqladmin -h127.0.0.1 --protocol=tcp -uroot -pexample ping 2>/dev/null | grep -q alive; do sleep 2; done
+          $(start_server_cmd --dict akd --mysql-db akd --reset)"
+        log "$vm: MySQL + kd_shard_server (AKD) up"
+      else
+        remote "$vm" "
+          set -e
+          pkill -x kd_shard_server || true
+          sleep 1
+          $(start_server_cmd --dict irondict --log-capacity "$SHARD_LOG_CAPACITY" --seed "$IRON_SEED")"
+        log "$vm: kd_shard_server (IronDict 2^$SHARD_LOG_CAPACITY) up"
+      fi
     ) & pids+=($!)
   done
   wait_all "${pids[@]}"
@@ -175,7 +200,8 @@ cmd_run() {
     if pgrep -x kd_bench >/dev/null; then echo 'kd_bench is already running' >&2; exit 1; fi
     mkdir -p $RUN
     ulimit -n \$(ulimit -Hn)
-    setsid nohup ./kd_bench --mode sharded --shards $shards --output $RUN/result.json $args \
+    setsid nohup ./kd_bench --mode sharded --dict $DICT --iron-seed $IRON_SEED --shards $shards \
+      --output $RUN/result.json $args \
       > $RUN/bench.log 2>&1 < /dev/null &
     echo started"
   echo "RUN=$RUN  (use: RUN=$RUN $0 tail | collect)"
@@ -199,12 +225,14 @@ cmd_stop() {
 leftover_vms() { gc compute instances list --filter="name~^${PREFIX}-" --format="value(name)"; }
 
 cmd_collect() {
-  local dest="$REPO/bench-results/akd-sharded/$RUN"
+  local dest="$REPO/bench-results/$DICT-sharded/$RUN"
   mkdir -p "$dest"
   gc compute scp --zone="$ZONE" --tunnel-through-iap --quiet "$(bench_name):$RUN/*" "$dest/"
   for i in $(seq 0 $((N_SHARDS - 1))); do
     gc compute scp --zone="$ZONE" --tunnel-through-iap --quiet "$(shard_name "$i"):shard.log" "$dest/shard$i.log" || true
-    remote "$(shard_name "$i")" "sudo du -sb /var/lib/kd-mysql | cut -f1" > "$dest/shard$i.mysql_bytes" || true
+    if [[ "$DICT" == akd ]]; then
+      remote "$(shard_name "$i")" "sudo du -sb /var/lib/kd-mysql | cut -f1" > "$dest/shard$i.mysql_bytes" || true
+    fi
   done
   log "collected into $dest"
 }
@@ -241,5 +269,5 @@ case "${1:-}" in
   collect) cmd_collect ;;
   status) cmd_status ;;
   down) cmd_down ;;
-  *) sed -n '2,27p' "$0"; exit 1 ;;
+  *) sed -n '2,30p' "$0"; exit 1 ;;
 esac

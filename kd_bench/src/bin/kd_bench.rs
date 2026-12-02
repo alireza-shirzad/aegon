@@ -1,6 +1,7 @@
-//! Workload driver: AKD unsharded (in-process over MySQL) or sharded
-//! (sharded_kd over remote AKD shards). Same flow and JSON schema as the
-//! original `akd_compat_bench`, plus real client and auditor verification.
+//! Workload driver: AKD unsharded (in-process over MySQL), or sharded_kd over
+//! remote shards of AKD or IronDict (`--dict`). Same flow and JSON schema as
+//! the original `akd_compat_bench`, plus real client and auditor
+//! verification.
 //!
 //! Per fill level: preload to the level, sample lookups and key histories,
 //! sample audits of the last epoch, time publishes at several batch sizes,
@@ -12,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use akd::vkd::{AkdCommitment, AkdHistoryParams};
 use akd::HistoryParams;
-use clap::{Parser, ValueEnum};
+use clap::{ArgAction, Parser, ValueEnum};
+use iron_key::vkd::{IronScheme, IronVkd};
 use kd_bench::records::{pct, rss_kb, AuditSample, ConcSample, LookupSample, PublishBatchSample};
 use kd_bench::{akd_vrf_public_key, open_mysql_shard, MySqlAkdShard, MySqlArgs};
 use rand::rngs::StdRng;
@@ -20,8 +22,8 @@ use rand::{Rng, SeedableRng};
 use serde_json::json;
 use sharded_kd::remote::RemoteShard;
 use sharded_kd::{
-    EcVrfRouter, MerkleVc, ShardedAuditor, ShardedDirectory, ShardedParams, VkdScheme, VkdServer,
-    Wire,
+    EcVrfRouter, MerkleVc, ShardedAuditor, ShardedDirectory, ShardedParams, TopCommitment,
+    VkdScheme, VkdServer, Wire,
 };
 
 /// AKD's verifiers for WhatsApp's configuration.
@@ -29,20 +31,82 @@ type AkdScheme = akd::vkd::AkdScheme<akd::WhatsAppV1Configuration>;
 /// The complete key history, the query the original benchmark measured.
 const COMPLETE: AkdHistoryParams = AkdHistoryParams(HistoryParams::Complete);
 
-type Sharded = ShardedDirectory<RemoteShard<AkdScheme>, EcVrfRouter, MerkleVc>;
+type Sharded<S> = ShardedDirectory<RemoteShard<S>, EcVrfRouter, MerkleVc>;
+
+/// What the workload needs to know about a directory beyond the `vkd`
+/// traits.
+trait BenchScheme: VkdScheme {
+    /// The history query measured for a label whose shard is at
+    /// `shard_epoch`.
+    fn history_query(shard_epoch: u64) -> Self::HistoryParams;
+    /// Length of the value a lookup proof carries.
+    fn value_len(p: &Self::LookupProof) -> u64;
+    /// Size of the directory's own history proof.
+    fn history_bytes(p: &Self::HistoryProof) -> u64;
+    /// Versions a history proof covers.
+    fn history_entries(p: &Self::HistoryProof) -> u64;
+}
+
+impl BenchScheme for AkdScheme {
+    /// The complete history, as in the original benchmark.
+    fn history_query(_: u64) -> AkdHistoryParams {
+        COMPLETE
+    }
+    fn value_len(p: &akd::vkd::AkdLookupProof) -> u64 {
+        p.0.value.0.len() as u64
+    }
+    fn history_bytes(p: &akd::vkd::AkdHistoryProof) -> u64 {
+        bincode_len(&p.proof)
+    }
+    fn history_entries(p: &akd::vkd::AkdHistoryProof) -> u64 {
+        p.proof.update_proofs.len() as u64
+    }
+}
+
+impl BenchScheme for IronScheme {
+    /// A self-audit: "unchanged since the shard's previous epoch". Its cost
+    /// does not depend on how far back the start epoch is (two openings).
+    fn history_query(shard_epoch: u64) -> u64 {
+        shard_epoch.saturating_sub(1)
+    }
+    fn value_len(p: &iron_key::vkd::IronLookup) -> u64 {
+        p.value.len() as u64
+    }
+    fn history_bytes(p: &iron_key::vkd::IronHistoryProof) -> u64 {
+        p.to_wire().len() as u64
+    }
+    fn history_entries(_: &iron_key::vkd::IronHistoryProof) -> u64 {
+        1
+    }
+}
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum Mode {
     /// One AKD directory in this process over MySQL (the original baseline).
     Unsharded,
-    /// sharded_kd over remote AKD shards (`--shards`).
+    /// sharded_kd over remote shards (`--shards`) of `--dict`.
     Sharded,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum Dict {
+    Akd,
+    Irondict,
 }
 
 #[derive(Parser, Debug)]
 struct Args {
     #[arg(long, value_enum)]
     mode: Mode,
+    /// The directory the shards run (sharded mode).
+    #[arg(long, value_enum, default_value = "akd")]
+    dict: Dict,
+    /// IronDict: the shards' SRS seed (the client derives the same SRS).
+    #[arg(long, default_value_t = 1)]
+    iron_seed: u64,
+    /// IronDict: whether the shards are zk.
+    #[arg(long, default_value_t = true, action = ArgAction::Set)]
+    iron_zk: bool,
     /// log2 of the keyspace (small=20, medium=26, large=32).
     #[arg(long)]
     true_log_capacity: u32,
@@ -133,25 +197,180 @@ struct PublishTiming {
     max_shard_ms: f64,
 }
 
+/// sharded_kd over remote shards of one directory, and the posted top
+/// commitments (the bulletin board a client reads past epochs from).
+struct ShardedTarget<S: BenchScheme> {
+    dir: Arc<Sharded<S>>,
+    params: ShardedParams<S, EcVrfRouter, MerkleVc>,
+    board: Vec<TopCommitment>,
+}
+
+/// One lookup sample's measurements, before they are spread over the
+/// (legacy and new) record fields.
+#[derive(Default)]
+struct Measured {
+    value_ns: u64,
+    value_verify_ns: u64,
+    value_bytes: u64,
+    inner_value_bytes: u64,
+    data_bytes: u64,
+    ok_v: bool,
+    hist_ns: u64,
+    hist_verify_ns: u64,
+    hist_bytes: u64,
+    inner_hist_bytes: u64,
+    entries: u64,
+    ok_h: bool,
+}
+
+impl<S: BenchScheme> ShardedTarget<S> {
+    async fn connect(addrs: &[String], pp: S::PublicParams, max_conns: usize) -> Self {
+        assert!(
+            addrs.len().is_power_of_two(),
+            "--shards must list a power of two of addresses"
+        );
+        let mut shards = Vec::new();
+        for a in addrs {
+            shards.push(
+                RemoteShard::<S>::connect(a.clone(), pp.clone(), max_conns)
+                    .await
+                    .expect("connect to shard"),
+            );
+        }
+        let dir = ShardedDirectory::new(shards, EcVrfRouter::insecure_fixed(), MerkleVc)
+            .await
+            .expect("sharded directory");
+        let params = dir.params();
+        let board = vec![dir.top().await];
+        Self {
+            dir: Arc::new(dir),
+            params,
+            board,
+        }
+    }
+
+    async fn shard_epochs(&self) -> Vec<u64> {
+        self.dir
+            .commitments_at(0)
+            .await
+            .expect("genesis commitments")
+            .iter()
+            .map(S::commitment_epoch)
+            .collect()
+    }
+
+    async fn publish(&mut self, batch: Vec<(Vec<u8>, Vec<u8>)>) -> PublishTiming {
+        let (top, r) = self.dir.publish_with_report(batch).await.expect("publish");
+        self.board.push(top);
+        let max_shard = r.shard_ns.iter().flatten().max().copied().unwrap_or(0);
+        PublishTiming {
+            total_ms: r.total_ns as f64 / 1e6,
+            route_ms: r.route_ns as f64 / 1e6,
+            max_shard_ms: max_shard as f64 / 1e6,
+        }
+    }
+
+    /// The history query for `label` (it depends on the label's shard's
+    /// current epoch for IronDict).
+    async fn history_query(dir: &Sharded<S>, label: &[u8]) -> S::HistoryParams {
+        let top = dir.top().await;
+        let cs = dir.commitments_at(top.epoch).await.expect("commitments");
+        S::history_query(S::commitment_epoch(&cs[dir.shard_of(label) as usize]))
+    }
+
+    async fn run(dir: &Sharded<S>, label: &[u8], history: bool) -> bool {
+        if history {
+            let q = Self::history_query(dir, label).await;
+            dir.history(label, &q).await.is_ok()
+        } else {
+            dir.lookup(label).await.is_ok()
+        }
+    }
+
+    async fn lookup_sample(&self, s: &mut LookupSample, label: &[u8]) -> Measured {
+        let (dir, params) = (&self.dir, &self.params);
+        let mut m = Measured::default();
+        let top = dir.top().await;
+        let t = Instant::now();
+        let p = dir.lookup(label).await.expect("lookup");
+        m.value_ns = ns(t);
+        s.shard_idx = p.shard;
+        s.shard_server_value_ns = dir.shard(p.shard as usize).last_server_ns().unwrap_or(0);
+        let t = Instant::now();
+        m.ok_v = params.verify_lookup(&top, label, &p).is_ok();
+        m.value_verify_ns = ns(t);
+        m.value_bytes = p.to_wire().len() as u64;
+        m.inner_value_bytes = p.inner.to_wire().len() as u64;
+        m.data_bytes = S::value_len(&p.inner);
+        s.shard_overhead_bytes = p.overhead_bytes() as u64;
+
+        let q = Self::history_query(dir, label).await;
+        let t = Instant::now();
+        let h = dir.history(label, &q).await.expect("history");
+        m.hist_ns = ns(t);
+        s.shard_server_history_ns = dir.shard(h.shard as usize).last_server_ns().unwrap_or(0);
+        let board = |e: u64| self.board.get(e as usize).cloned();
+        let t = Instant::now();
+        m.ok_h = params.verify_history(&top, board, label, &q, &h).is_ok();
+        m.hist_verify_ns = ns(t);
+        m.hist_bytes = h.to_wire().len() as u64;
+        m.inner_hist_bytes = S::history_bytes(&h.inner);
+        m.entries = S::history_entries(&h.inner);
+        m
+    }
+
+    async fn audit_sample(&self, s: &mut AuditSample) -> bool {
+        let dir = &self.dir;
+        let g = dir.top().await.epoch;
+        if g == 0 {
+            return false;
+        }
+        let t = Instant::now();
+        let p = dir.audit(g - 1).await.expect("audit");
+        s.server_fetch_ns = ns(t);
+        // Shards prove in parallel; generation time is the slowest one.
+        s.audit_invariance_ns = p
+            .inner
+            .iter()
+            .filter_map(|(j, _)| dir.shard(*j as usize).last_server_ns())
+            .max()
+            .unwrap_or(0);
+        s.audit_proof_bytes = p.to_wire().len() as u64;
+        s.audit_shards_changed = p.inner.len() as u32;
+        let start = self.board[g as usize - 1];
+        let mut auditor = ShardedAuditor::new(
+            self.params.clone(),
+            &start,
+            dir.commitments_at(g - 1).await.unwrap(),
+        )
+        .expect("auditor");
+        let next = self.board[g as usize];
+        (s.audit_verify_ok, s.audit_verify_ns) =
+            on_one_thread(async move { auditor.verify_next(&next, &p).await.is_ok() }).await;
+        (s.prev_epoch, s.next_epoch) = (g - 1, g);
+        true
+    }
+}
+
 /// The system under test.
 enum Target {
+    /// One AKD directory over MySQL, in process.
     Unsharded {
         shard: Arc<MySqlAkdShard>,
         pp: Vec<u8>,
         prev: AkdCommitment,
         cur: AkdCommitment,
     },
-    Sharded {
-        dir: Arc<Sharded>,
-        params: ShardedParams<AkdScheme, EcVrfRouter, MerkleVc>,
-    },
+    ShardedAkd(Box<ShardedTarget<AkdScheme>>),
+    ShardedIron(Box<ShardedTarget<IronScheme>>),
 }
 
 /// What the throughput sweep hammers.
 #[derive(Clone)]
 enum LookupHandle {
     Unsharded(Arc<MySqlAkdShard>),
-    Sharded(Arc<Sharded>),
+    ShardedAkd(Arc<Sharded<AkdScheme>>),
+    ShardedIron(Arc<Sharded<IronScheme>>),
 }
 
 impl LookupHandle {
@@ -159,8 +378,8 @@ impl LookupHandle {
         match (self, history) {
             (Self::Unsharded(s), false) => s.lookup(label).await.is_ok(),
             (Self::Unsharded(s), true) => s.history(label, &COMPLETE).await.is_ok(),
-            (Self::Sharded(d), false) => d.lookup(label).await.is_ok(),
-            (Self::Sharded(d), true) => d.history(label, &COMPLETE).await.is_ok(),
+            (Self::ShardedAkd(d), h) => ShardedTarget::run(d, label, h).await,
+            (Self::ShardedIron(d), h) => ShardedTarget::run(d, label, h).await,
         }
     }
 }
@@ -169,7 +388,16 @@ impl Target {
     fn handle(&self) -> LookupHandle {
         match self {
             Self::Unsharded { shard, .. } => LookupHandle::Unsharded(Arc::clone(shard)),
-            Self::Sharded { dir, .. } => LookupHandle::Sharded(Arc::clone(dir)),
+            Self::ShardedAkd(t) => LookupHandle::ShardedAkd(Arc::clone(&t.dir)),
+            Self::ShardedIron(t) => LookupHandle::ShardedIron(Arc::clone(&t.dir)),
+        }
+    }
+
+    async fn shard_epochs(&self) -> Vec<u64> {
+        match self {
+            Self::Unsharded { cur, .. } => vec![cur.epoch],
+            Self::ShardedAkd(t) => t.shard_epochs().await,
+            Self::ShardedIron(t) => t.shard_epochs().await,
         }
     }
 
@@ -188,15 +416,8 @@ impl Target {
                     max_shard_ms: 0.0, // sharded-only column
                 }
             }
-            Self::Sharded { dir, .. } => {
-                let (_, r) = dir.publish_with_report(batch).await.expect("publish");
-                let max_shard = r.shard_ns.iter().flatten().max().copied().unwrap_or(0);
-                PublishTiming {
-                    total_ms: r.total_ns as f64 / 1e6,
-                    route_ms: r.route_ns as f64 / 1e6,
-                    max_shard_ms: max_shard as f64 / 1e6,
-                }
-            }
+            Self::ShardedAkd(t) => t.publish(batch).await,
+            Self::ShardedIron(t) => t.publish(batch).await,
         }
     }
 
@@ -207,95 +428,68 @@ impl Target {
             label_idx,
             ..Default::default()
         };
-        let (value_ns, value_verify_ns, value_bytes, akd_value_bytes, data_bytes, ok_v);
-        let (hist_ns, hist_verify_ns, hist_bytes, akd_hist_bytes, entries, ok_h);
-        match self {
+        let m = match self {
             Self::Unsharded { shard, pp, cur, .. } => {
+                let mut m = Measured::default();
                 let t = Instant::now();
                 let p = shard.lookup(&label).await.expect("lookup");
-                value_ns = ns(t);
+                m.value_ns = ns(t);
                 let t = Instant::now();
-                ok_v = AkdScheme::verify_lookup(pp, cur, &label, &p).is_ok();
-                value_verify_ns = ns(t);
-                value_bytes = p.to_wire().len() as u64;
-                akd_value_bytes = value_bytes;
-                data_bytes = p.0.value.0.len() as u64;
+                m.ok_v = AkdScheme::verify_lookup(pp, cur, &label, &p).is_ok();
+                m.value_verify_ns = ns(t);
+                m.value_bytes = p.to_wire().len() as u64;
+                m.inner_value_bytes = m.value_bytes;
+                m.data_bytes = AkdScheme::value_len(&p);
 
                 let t = Instant::now();
                 let h = shard.history(&label, &COMPLETE).await.expect("history");
-                hist_ns = ns(t);
+                m.hist_ns = ns(t);
                 let t = Instant::now();
-                ok_h =
+                m.ok_h =
                     AkdScheme::verify_history(pp, std::slice::from_ref(cur), &label, &COMPLETE, &h)
                         .is_ok();
-                hist_verify_ns = ns(t);
-                akd_hist_bytes = bincode_len(&h.proof);
-                hist_bytes = akd_hist_bytes;
-                entries = h.proof.update_proofs.len() as u64;
-                s.shard_server_value_ns = value_ns;
-                s.shard_server_history_ns = hist_ns;
+                m.hist_verify_ns = ns(t);
+                m.inner_hist_bytes = AkdScheme::history_bytes(&h);
+                m.hist_bytes = m.inner_hist_bytes;
+                m.entries = AkdScheme::history_entries(&h);
+                s.shard_server_value_ns = m.value_ns;
+                s.shard_server_history_ns = m.hist_ns;
+                m
             }
-            Self::Sharded { dir, params } => {
-                let top = dir.top().await;
-                let t = Instant::now();
-                let p = dir.lookup(&label).await.expect("lookup");
-                value_ns = ns(t);
-                s.shard_idx = p.shard;
-                s.shard_server_value_ns = dir.shard(p.shard as usize).last_server_ns().unwrap_or(0);
-                let t = Instant::now();
-                ok_v = params.verify_lookup(&top, &label, &p).is_ok();
-                value_verify_ns = ns(t);
-                value_bytes = p.to_wire().len() as u64;
-                akd_value_bytes = p.inner.to_wire().len() as u64;
-                data_bytes = p.inner.0.value.0.len() as u64;
-                s.shard_overhead_bytes = p.overhead_bytes() as u64;
-
-                let t = Instant::now();
-                let h = dir.history(&label, &COMPLETE).await.expect("history");
-                hist_ns = ns(t);
-                s.shard_server_history_ns =
-                    dir.shard(h.shard as usize).last_server_ns().unwrap_or(0);
-                let t = Instant::now();
-                ok_h = params
-                    .verify_history(&top, |_| None, &label, &COMPLETE, &h)
-                    .is_ok();
-                hist_verify_ns = ns(t);
-                hist_bytes = h.to_wire().len() as u64;
-                akd_hist_bytes = bincode_len(&h.inner.proof);
-                entries = h.inner.proof.update_proofs.len() as u64;
-            }
-        }
+            Self::ShardedAkd(t) => t.lookup_sample(&mut s, &label).await,
+            Self::ShardedIron(t) => t.lookup_sample(&mut s, &label).await,
+        };
         // Legacy fields (see records.rs): client_* = server call time.
-        s.server_lookup_label_ns = value_ns;
-        s.server_lookup_value_ns = value_ns;
-        s.client_lookup_label_ns = value_ns;
-        s.client_lookup_value_ns = value_ns;
-        s.server_lookup_history_ns = hist_ns;
-        s.server_lookup_label_history_ns = hist_ns;
-        s.client_lookup_history_ns = hist_ns;
-        s.client_lookup_label_history_ns = hist_ns;
-        s.history_entries = entries;
-        s.label_lookup_proof_bytes = value_bytes;
-        s.label_lookup_total_bytes = value_bytes;
-        s.value_lookup_data_bytes = data_bytes;
-        s.value_lookup_proof_bytes = value_bytes;
-        s.value_lookup_total_bytes = value_bytes + data_bytes;
-        s.value_history_lookup_proof_bytes = hist_bytes;
-        s.value_history_lookup_total_bytes = hist_bytes;
-        s.label_history_lookup_proof_bytes = hist_bytes;
-        s.label_history_lookup_total_bytes = hist_bytes;
-        s.label_response_wire_bytes = value_bytes;
-        s.value_response_wire_bytes = value_bytes + data_bytes;
-        s.history_response_wire_bytes = hist_bytes;
-        s.label_history_response_wire_bytes = hist_bytes;
+        s.server_lookup_label_ns = m.value_ns;
+        s.server_lookup_value_ns = m.value_ns;
+        s.client_lookup_label_ns = m.value_ns;
+        s.client_lookup_value_ns = m.value_ns;
+        s.server_lookup_history_ns = m.hist_ns;
+        s.server_lookup_label_history_ns = m.hist_ns;
+        s.client_lookup_history_ns = m.hist_ns;
+        s.client_lookup_label_history_ns = m.hist_ns;
+        s.history_entries = m.entries;
+        s.label_lookup_proof_bytes = m.value_bytes;
+        s.label_lookup_total_bytes = m.value_bytes;
+        s.value_lookup_data_bytes = m.data_bytes;
+        s.value_lookup_proof_bytes = m.value_bytes;
+        s.value_lookup_total_bytes = m.value_bytes + m.data_bytes;
+        s.value_history_lookup_proof_bytes = m.hist_bytes;
+        s.value_history_lookup_total_bytes = m.hist_bytes;
+        s.label_history_lookup_proof_bytes = m.hist_bytes;
+        s.label_history_lookup_total_bytes = m.hist_bytes;
+        s.label_response_wire_bytes = m.value_bytes;
+        s.value_response_wire_bytes = m.value_bytes + m.data_bytes;
+        s.history_response_wire_bytes = m.hist_bytes;
+        s.label_history_response_wire_bytes = m.hist_bytes;
         // Real verification.
-        s.verify_lookup_value_ns = value_verify_ns;
-        s.verify_lookup_history_ns = hist_verify_ns;
-        s.client_e2e_lookup_value_ns = value_ns + value_verify_ns;
-        s.client_e2e_lookup_history_ns = hist_ns + hist_verify_ns;
-        s.verify_ok = ok_v && ok_h;
-        s.akd_value_proof_bytes = akd_value_bytes;
-        s.akd_history_proof_bytes = akd_hist_bytes;
+        s.verify_lookup_value_ns = m.value_verify_ns;
+        s.verify_lookup_history_ns = m.hist_verify_ns;
+        s.client_e2e_lookup_value_ns = m.value_ns + m.value_verify_ns;
+        s.client_e2e_lookup_history_ns = m.hist_ns + m.hist_verify_ns;
+        s.verify_ok = m.ok_v && m.ok_h;
+        s.akd_value_proof_bytes = m.inner_value_bytes;
+        s.akd_history_proof_bytes = m.inner_hist_bytes;
         s
     }
 
@@ -305,7 +499,7 @@ impl Target {
             audit_epoch_updates: epoch_updates,
             ..Default::default()
         };
-        match self {
+        let ok = match self {
             Self::Unsharded {
                 shard,
                 pp,
@@ -328,39 +522,12 @@ impl Target {
                 })
                 .await;
                 (s.prev_epoch, s.next_epoch, s.audit_shards_changed) = (prev.epoch, cur.epoch, 1);
+                true
             }
-            Self::Sharded { dir, params } => {
-                let g = dir.top().await.epoch;
-                if g == 0 {
-                    return None;
-                }
-                let t = Instant::now();
-                let p = dir.audit(g - 1).await.expect("audit");
-                s.server_fetch_ns = ns(t);
-                // Shards prove in parallel; generation time is the slowest one.
-                s.audit_invariance_ns = p
-                    .inner
-                    .iter()
-                    .filter_map(|(j, _)| dir.shard(*j as usize).last_server_ns())
-                    .max()
-                    .unwrap_or(0);
-                s.audit_proof_bytes = p.to_wire().len() as u64;
-                s.audit_shards_changed = p.inner.len() as u32;
-                let start = dir.top_at(g - 1).await.unwrap();
-                let mut auditor = ShardedAuditor::new(
-                    params.clone(),
-                    &start,
-                    dir.commitments_at(g - 1).await.unwrap(),
-                )
-                .expect("auditor");
-                let next = dir.top_at(g).await.unwrap();
-                (s.audit_verify_ok, s.audit_verify_ns) =
-                    on_one_thread(async move { auditor.verify_next(&next, &p).await.is_ok() })
-                        .await;
-                (s.prev_epoch, s.next_epoch) = (g - 1, g);
-            }
-        }
-        Some(s)
+            Self::ShardedAkd(t) => t.audit_sample(&mut s).await,
+            Self::ShardedIron(t) => t.audit_sample(&mut s).await,
+        };
+        ok.then_some(s)
     }
 }
 
@@ -447,45 +614,42 @@ async fn throughput_sweep(h: LookupHandle, total: u64, args: &Args) -> Vec<ConcS
 #[tokio::main(flavor = "multi_thread")]
 async fn main() {
     let args = Args::parse();
-    let pp = akd_vrf_public_key().await;
-
     let setup = Instant::now();
-    let mut target = match args.mode {
-        Mode::Unsharded => {
+    let mut kzh_k = 0;
+    let mut target = match (args.mode, args.dict) {
+        (Mode::Unsharded, Dict::Akd) => {
             let shard = open_mysql_shard(&args.mysql).await;
             let cur = shard.commitment().await.expect("commitment");
             Target::Unsharded {
                 shard: Arc::new(shard),
-                pp,
+                pp: akd_vrf_public_key().await,
                 prev: cur.clone(),
                 cur,
             }
         }
-        Mode::Sharded => {
-            assert!(
-                args.shards.len().is_power_of_two(),
-                "--shards must list a power of two of addresses"
-            );
-            let mut shards = Vec::new();
-            for a in &args.shards {
-                shards.push(
-                    RemoteShard::<AkdScheme>::connect(
-                        a.clone(),
-                        pp.clone(),
-                        args.max_conns_per_shard,
-                    )
-                    .await
-                    .expect("connect to shard"),
-                );
-            }
-            let dir = ShardedDirectory::new(shards, EcVrfRouter::insecure_fixed(), MerkleVc)
-                .await
-                .expect("sharded directory");
-            let params = dir.params();
-            Target::Sharded {
-                dir: Arc::new(dir),
-                params,
-            }
+        (Mode::Unsharded, Dict::Irondict) => {
+            panic!("unsharded mode runs AKD over MySQL only")
+        }
+        (Mode::Sharded, Dict::Akd) => Target::ShardedAkd(Box::new(
+            ShardedTarget::connect(
+                &args.shards,
+                akd_vrf_public_key().await,
+                args.max_conns_per_shard,
+            )
+            .await,
+        )),
+        (Mode::Sharded, Dict::Irondict) => {
+            // The verifier key of the shards' SRS (same seed, same SRS).
+            let log_shard =
+                args.true_log_capacity as usize - args.shards.len().trailing_zeros() as usize;
+            let pp = IronVkd::insecure_params(log_shard, args.iron_zk, args.iron_seed)
+                .expect("IronDict setup");
+            let vk = pp.verifier_key();
+            kzh_k = vk.vk.get_dimensions().len();
+            drop(pp);
+            Target::ShardedIron(Box::new(
+                ShardedTarget::connect(&args.shards, vk, args.max_conns_per_shard).await,
+            ))
         }
     };
     let setup_ms = setup.elapsed().as_millis() as u64;
@@ -495,22 +659,13 @@ async fn main() {
     };
     let log_n = n_shards.trailing_zeros();
     eprintln!(
-        "kd_bench: mode={:?} shards={n_shards} true_log_capacity={} fills={:?}",
-        args.mode, args.true_log_capacity, args.fill_percents
+        "kd_bench: mode={:?} dict={:?} shards={n_shards} true_log_capacity={} fills={:?}",
+        args.mode, args.dict, args.true_log_capacity, args.fill_percents
     );
     // The workload publishes labels 0, 1, 2, ... as new registrations. On a
     // directory that already holds them they would be updates, a different
     // workload, so refuse to start unless every shard is empty.
-    let shard_epochs: Vec<u64> = match &target {
-        Target::Unsharded { cur, .. } => vec![cur.epoch],
-        Target::Sharded { dir, .. } => dir
-            .commitments_at(0)
-            .await
-            .expect("genesis commitments")
-            .iter()
-            .map(AkdScheme::commitment_epoch)
-            .collect(),
-    };
+    let shard_epochs = target.shard_epochs().await;
     if shard_epochs.iter().any(|&e| e != 0) {
         eprintln!(
             "error: directory is not empty (shard epochs {shard_epochs:?}). Reset it first: \
@@ -557,13 +712,16 @@ async fn main() {
         eprintln!("  preload wall {:.1}s", t_pre.elapsed().as_secs_f64());
 
         let mut rng = StdRng::seed_from_u64(args.prefill_seed + level as u64);
+        // IronDict's history query is "unchanged since the shard's previous
+        // epoch", so sample labels that already existed then (registered
+        // before the last preload batch). AKD samples every label.
+        let pool = match args.dict {
+            Dict::Irondict if current > last_batch => current - last_batch,
+            _ => current.max(1),
+        };
         let mut lookups = Vec::with_capacity(args.samples_per_level);
         for i in 0..args.samples_per_level {
-            lookups.push(
-                target
-                    .lookup_sample(i, rng.random_range(0..current.max(1)))
-                    .await,
-            );
+            lookups.push(target.lookup_sample(i, rng.random_range(0..pool)).await);
         }
         let bad = lookups.iter().filter(|s| !s.verify_ok).count();
         eprintln!(
@@ -626,7 +784,15 @@ async fn main() {
             "concurrency_sweep": { "lookup_kind": args.throughput_lookup_kind, "samples": conc },
         }));
         // Write after every level so a long run that dies keeps what it has.
-        write_output(&args, n_shards, log_n, &preload_counts, setup_ms, &levels);
+        write_output(
+            &args,
+            n_shards,
+            log_n,
+            kzh_k,
+            &preload_counts,
+            setup_ms,
+            &levels,
+        );
     }
     eprintln!("wrote {}", args.output);
 }
@@ -635,14 +801,17 @@ fn write_output(
     args: &Args,
     n_shards: usize,
     log_n: u32,
+    kzh_k: usize,
     preload_counts: &[u64],
     setup_ms: u64,
     levels: &[serde_json::Value],
 ) {
-    let mode = match args.mode {
-        Mode::Unsharded => "akd-mysql",
-        Mode::Sharded => "akd-mysql-sharded",
+    let mode = match (args.mode, args.dict) {
+        (Mode::Unsharded, _) => "akd-mysql",
+        (Mode::Sharded, Dict::Akd) => "akd-mysql-sharded",
+        (Mode::Sharded, Dict::Irondict) => "irondict-sharded",
     };
+    let private = args.dict == Dict::Akd || args.iron_zk;
     let out = json!({
         "params": {
             "mode": mode,
@@ -651,8 +820,8 @@ fn write_output(
             "log_n_shards": log_n,
             "shard_log_capacity": args.true_log_capacity - log_n,
             "true_log_capacity": args.true_log_capacity,
-            "kzh_k": 0,
-            "private": true,
+            "kzh_k": kzh_k,
+            "private": private,
             "samples_per_level": args.samples_per_level,
             "publish_batch_size": args.publish_batch_size,
             "publish_batch_sizes": args.publish_batch_sizes,
@@ -663,6 +832,12 @@ fn write_output(
             "endpoints": Vec::<String>::new(),
             "preload_counts": preload_counts,
             "fill_percents": args.fill_percents,
+            "dict": format!("{:?}", args.dict).to_lowercase(),
+            "history_query": match args.dict {
+                Dict::Akd => "complete key history",
+                Dict::Irondict => "self-audit: unchanged since the shard's previous epoch \
+                                   (labels sampled from before the last preload batch)",
+            },
         },
         "setup_ms": setup_ms,
         "initial_prefill_ms": 0,

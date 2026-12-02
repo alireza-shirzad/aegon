@@ -17,6 +17,9 @@ vkd = { path = "../../vkd" }
 # https://github.com/alireza-shirzad/akd, checked out next to this repository.
 # Same features as the original AKD benchmark, plus `vkd`.
 akd = { path = "../../akd/akd", features = ["whatsapp_v1", "serde_serialization", "vkd"] }
+# IronDict with the `vkd` feature: the `vkd` branch of
+# https://github.com/alireza-shirzad/irondict, checked out next to this repository.
+iron-key = { path = "../../irondict/iron-key", features = ["vkd"] }
 async-trait = "0.1"
 clap = { version = "4", features = ["derive"] }
 bincode = "1"
