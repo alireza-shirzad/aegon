@@ -104,6 +104,10 @@ struct Args {
     /// IronDict: the shards' SRS seed (the client derives the same SRS).
     #[arg(long, default_value_t = 1)]
     iron_seed: u64,
+    /// IronDict: log2 of each shard's slots. Default: the true capacity
+    /// split over the shards; the paper's runs use 4x that (alpha = 4).
+    #[arg(long)]
+    iron_log_capacity: Option<usize>,
     /// IronDict: whether the shards are zk.
     #[arg(long, default_value_t = true, action = ArgAction::Set)]
     iron_zk: bool,
@@ -640,8 +644,9 @@ async fn main() {
         )),
         (Mode::Sharded, Dict::Irondict) => {
             // The verifier key of the shards' SRS (same seed, same SRS).
-            let log_shard =
-                args.true_log_capacity as usize - args.shards.len().trailing_zeros() as usize;
+            let log_shard = args.iron_log_capacity.unwrap_or(
+                args.true_log_capacity as usize - args.shards.len().trailing_zeros() as usize,
+            );
             let pp = IronVkd::insecure_params(log_shard, args.iron_zk, args.iron_seed)
                 .expect("IronDict setup");
             let vk = pp.verifier_key();
@@ -818,7 +823,11 @@ fn write_output(
             "harness": "kd_bench (aegon/kd_bench, real verification timings)",
             "n_shards": n_shards,
             "log_n_shards": log_n,
-            "shard_log_capacity": args.true_log_capacity - log_n,
+            // Log2 of each shard's slots (IronDict: the polynomial's size).
+            "shard_log_capacity": match (args.dict, args.iron_log_capacity) {
+                (Dict::Irondict, Some(l)) => l as u32,
+                _ => args.true_log_capacity - log_n,
+            },
             "true_log_capacity": args.true_log_capacity,
             "kzh_k": kzh_k,
             "private": private,

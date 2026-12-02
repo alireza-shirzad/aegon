@@ -200,7 +200,8 @@ cmd_run() {
     if pgrep -x kd_bench >/dev/null; then echo 'kd_bench is already running' >&2; exit 1; fi
     mkdir -p $RUN
     ulimit -n \$(ulimit -Hn)
-    setsid nohup ./kd_bench --mode sharded --dict $DICT --iron-seed $IRON_SEED --shards $shards \
+    setsid nohup ./kd_bench --mode sharded --dict $DICT --iron-seed $IRON_SEED \
+      --iron-log-capacity $SHARD_LOG_CAPACITY --shards $shards \
       --output $RUN/result.json $args \
       > $RUN/bench.log 2>&1 < /dev/null &
     echo started"
