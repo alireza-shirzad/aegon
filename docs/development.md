@@ -2,31 +2,26 @@
 
 ```bash
 cargo build --release -p aegon
-cargo test  --release -p aegon --tests
+cargo test  --release -p aegon --features vkd       # vkd includes ivc_audit
+cargo test  --release -p aegon_crypto
+cargo test  --release -p sharded_kd --features aegon,irondict,akd
 ```
 
-There are two `#[ignore]`'d benchmarks worth running before sizing:
+`sharded_kd`'s tests over real directories run sharded Aegon end to end:
+plain and private, per-epoch and IVC audits (including an auditor that
+starts late), a masking server shared by two shards and then detached, a
+masking server for another SRS being refused, and shards over TCP.
 
-```bash
-# 32-shard publish + lookup at log_capacity=15 per shard
-cargo test --release -p aegon --test sharded_aegon -- \
-  --ignored bench_setup_and_publish --nocapture
-
-# One shard at production size (log_capacity=29, k=10). ~12 min, ~37 GB RSS.
-cargo test --release -p aegon --test sharded_aegon -- \
-  --ignored bench_production_shard_scale --nocapture
-```
+The KZH-k test SRS is cached on disk, in `$AEGON_SRS_CACHE` or else
+`../artifacts/srs` relative to the working directory. The cache is
+best-effort: when it cannot be written, the SRS is recomputed.
 
 ## Test status
 
-`cargo test -p aegon` and `cargo test -p aegon_crypto` are both green, and CI
-keeps them that way. Test the two crates in **separate** invocations: a combined
+Test `aegon` and `aegon_crypto` in **separate** invocations: a combined
 `-p aegon -p aegon_crypto` unifies features, which switches `aegon_crypto` to
 `parallel` and runs its SRS-heavy unit tests under nested rayon pools,
 exhausting the thread limit inside arkworks' MSM.
-
-A few tests are `#[ignore]`d, all of them slow benchmarks rather than known
-failures; each carries its reason in the attribute, and `--ignored` runs them.
 
 ### Known limitation: `aegon_crypto` alone, with `parallel`
 
@@ -64,61 +59,26 @@ the hot path for every commit and opening, release builds included. Whether a
 newer arkworks revision avoids it is untested here; the revisions are pinned
 deliberately, and changing them moves the published measurements.
 
-### In-process shards now carry their own store
-
-Until recently an in-process shard had no storage: its publish write-sink
-discarded every chunk and its reads returned empty, so `ShardTransport::InProcess`
-served empty values and empty history at *any* `DbSource` -- silently, as `Ok`.
-`DbSource` configured only the coordinator. Two things changed:
-
-* `Aegon` now holds an optional `Box<dyn Db>`. `ShardedAegon::setup` opens one
-  RocksDB per in-process shard under `<db-path>.shards/<i>`, mirroring the
-  per-shard store a gRPC deployment gets. Each shard needs its own, because
-  `key_history_openings_local(epoch)` carries no shard discriminator --
-  shards sharing a keyspace would overwrite each other every epoch. For that
-  reason `DbSource::Redis` combined with `ShardTransport::InProcess` is now a
-  setup-time error rather than silent corruption.
-* A history entry's `prev_shard_commit` is read from the epoch snapshot rather
-  than the live commitment fields. By the time it was captured, phase 1 had
-  already overwritten those with the *new* epoch's values while `self.epoch`
-  was still the old number, so entries anchored their `rand_value_pre_proof`
-  against the wrong commitment. The genesis publish was also skipped entirely,
-  so a label's placement never appeared in its own history.
-
 ## Fast-forward (IVC) auditing
 
-Behind the off-by-default `ivc_audit` feature. An auditor that has been
-offline verifies one recursive proof instead of replaying every missed
-epoch, at a cost independent of how many it missed.
+Behind the `ivc_audit` feature (which `vkd` includes). An auditor that has
+been offline verifies one recursive proof instead of replaying every missed
+epoch, at a cost independent of how many it missed. One IVC folds one
+dictionary's chain; sharded Aegon runs one per shard.
 
 ```bash
-cargo test -p aegon --features ivc_audit
-cargo run --release -p aegon --features ivc_audit --bin aegon_ivc_bench -- --help
-cargo run --release -p aegon --features ivc_audit --example ivc_audit_grouped_e2e
+cargo test -p aegon --release --features ivc_audit
+cargo run  -p aegon --release --features ivc_audit --example dictionary
 ```
 
-The feature gates the folding circuit and prover only. The Poseidon audit
-transcript they depend on is the **default** and is always compiled in, so a
-directory started today can be fast-forward audited later without having been
-built with `ivc_audit` — which matters, because the transcript is fixed from a
-chain's first epoch and cannot be changed later.
-
-Every server, client, and benchmark binary takes `--audit-fs poseidon`
-(default) or `--audit-fs sha256`. In library code, install the hooks on the
-config builder:
+The IVC circuit recomputes the audit's Fiat-Shamir challenges, so the
+dictionary must use the Poseidon audit transcript from its first epoch:
 
 ```rust
-use aegon::{audit_fs::AuditFs, ivc::adapter::hooks_for};
-let cfg = ShardedAegonConfig::<Bn254, KZHK<Bn254>>::builder()
-    .audit_fs(hooks_for(AuditFs::Poseidon))   // or AuditFs::Sha256
-    // ...
-    .build()?;
+use aegon::ivc::adapter::poseidon_audit_fs;
+let config = presets::kzh::<Bn254>(log_capacity, k, true).with_audit_fs(poseidon_audit_fs());
 ```
 
-Note that the builder itself is generic over the curve and so defaults to
-SHA-256: Poseidon hashes into BN254's base field and is undefined elsewhere.
-Library code that wants the Poseidon default has to ask for it, as above.
-
-Servers and auditors must agree: a mismatch rejects every epoch. The Merkle
-commitment, lookup, consistency, and history paths are unaffected and stay on
-SHA-256 either way. See `SECURITY.md`.
+The generic `AegonConfig` default is SHA-256 (Poseidon hashes into BN254's
+base field and is undefined elsewhere); `AegonVkd` always uses Poseidon.
+Servers and auditors must agree: a mismatch rejects every epoch.

@@ -8,60 +8,68 @@
   <em>Self-auditable key transparency</em>
 </p>
 
-Sharded, polynomial-commitment-backed key transparency. **Aegon** is built
-on KZH-k polynomial commitments, sharded across N machines, and coordinated
-over gRPC. Every epoch is auditable in constant time, and an auditor that
-falls behind can catch up with a single recursive proof.
+Polynomial-commitment-backed key transparency. **Aegon** is a verifiable
+dictionary built on KZH-k polynomial commitments. Every epoch is auditable in
+constant time, and an auditor that falls behind catches up with a single
+recursive (IVC) proof.
 
-The repository has two crates: `aegon`, the engine, servers, and clients;
-and `aegon_crypto`, the polynomial commitment scheme and supporting
-primitives. It started as a fork of [facebook/akd](https://github.com/facebook/akd),
-but none of AKD's directory, Merkle-tree backend, or API remains — only its
-ECVRF implementation (see `NOTICE`).
+The repository has these crates:
+
+- `aegon`: one Aegon dictionary on one machine — publish, lookups,
+  consistency proofs, per-epoch and IVC audits, and masking servers on
+  demand.
+- `aegon_crypto`: the polynomial commitment scheme and supporting primitives.
+- `sharded_kd`: generic sharding over any dictionary implementing the
+  [`vkd`](https://github.com/alireza-shirzad/vkd) interface. Sharded Aegon is
+  `sharded_kd` over Aegon dictionaries; Aegon has no sharding of its own.
+- `kd_bench`: the benchmark harness for sharded AKD, IronDict and Aegon.
+
+It started as a fork of [facebook/akd](https://github.com/facebook/akd), but
+none of AKD's directory, Merkle-tree backend, or API remains — only its ECVRF
+implementation (see `NOTICE`).
 
 ---
 
 ## What it does
 
-- **Publish.** Coordinator batches `(label, value)` pairs, routes them to
-  shards via VRF-style open addressing across the full hypercube,
-  computes one shared Fiat-Shamir scalar over all shards' new
-  commitments, and asks every shard to finalize the epoch.
-- **Lookup.** Coordinator walks the cross-shard probe trail for a
-  label, asks each shard for its PCS opening at the relevant slot, and
-  bundles those openings with Merkle paths anchoring them under the
-  epoch's per-shard commitment Merkle root.
-- **Consistency proof.** Same shape as lookup but on the per-shard
-  `rand_index` / `rand_value` snapshots — proves a user's slot didn't
-  change between two epochs, with legitimate rejection (`Ok(false)`)
-  when the user did update their value.
-- **Audit.** Auditor verifies the published Merkle root, re-derives the
-  shared FS scalar, and checks each shard's chain witness at one
-  FS-random evaluation point. Constant-cost regardless of batch size.
+- **Publish.** A batch of `(label, value)` pairs becomes one epoch. Each
+  label gets a slot by VRF-style open addressing; the label and value
+  polynomials are updated and committed, and a randomized chain polynomial
+  absorbs the change under a Fiat-Shamir scalar.
+- **Lookup.** PCS openings along the label's probe walk and at its slot.
+  The value-side opening is zero-knowledge in private mode.
+- **Consistency proof.** Openings of the chain polynomials at two epochs:
+  the user's value has not changed in between (or legitimately fails if it
+  did).
+- **Audit.** Per epoch: two group equations on the published commitments
+  (plus a Schnorr proof in private mode). Fast-forward: one Nova proof that
+  folds every transition from genesis, about 10 KB compressed.
+- **Masking servers on demand.** Private-mode openings each need a masking
+  package. Masking servers pre-build them; they attach to and detach from
+  dictionaries at runtime, any server can serve any number of dictionaries
+  built from the same SRS, and a dictionary with none builds packages
+  itself.
 
-All three proofs verify against a single `ShardedEpochCommitment`
-(epoch + Merkle root over per-shard commits).
+**Sharded Aegon** is `sharded_kd` over Aegon dictionaries: a VRF routes each
+label to a shard, the shards' commitments are combined in a vector
+commitment, and each shard runs its own IVC.
 
 ---
 
 ## Prerequisites
 
-Two system libraries are needed before `cargo build` will work; neither is
-pulled in by Cargo.
+One system tool is needed before `cargo build` will work; Cargo does not
+pull it in.
 
 | Dependency | Why | Install |
 | :--- | :--- | :--- |
-| `protoc` | `aegon`'s build script compiles the gRPC `.proto` specs | `apt install protobuf-compiler` / `brew install protobuf` |
-| `libclang` | `librocksdb-sys` runs `bindgen` | `apt install libclang-dev clang` / `brew install llvm` |
+| `protoc` | `aegon`'s build script compiles the masking service's `.proto` | `apt install protobuf-compiler` / `brew install protobuf` |
 
-On Linux, installing `libclang-dev` is enough. On macOS, Homebrew's LLVM is
-not on the default search path and the build fails with a `dyld` error naming
-`libclang.dylib`; export both of these:
-
-```bash
-export LIBCLANG_PATH=/opt/homebrew/opt/llvm/lib
-export DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/opt/llvm/lib
-```
+`sharded_kd` and `kd_bench` also expect the
+[`vkd`](https://github.com/alireza-shirzad/vkd), AKD (`vkd` branch of
+[alireza-shirzad/akd](https://github.com/alireza-shirzad/akd)) and IronDict
+(`vkd` branch of [alireza-shirzad/irondict](https://github.com/alireza-shirzad/irondict))
+repositories checked out next to this one.
 
 The Rust toolchain is pinned in `rust-toolchain.toml` and installs itself on
 first `cargo` invocation. `Cargo.lock` is committed deliberately — this
@@ -87,30 +95,19 @@ rand_chacha  = "0.3"
 # arkworks crates resolve to incompatible versions.
 ```
 
-Then follow a walkthrough. Each one is a program you can run as it stands:
-
-- [One machine](aegon/examples/README.md): a dictionary in a single
-  process, across three epochs, ending in a fast-forward (IVC) audit —
-  then the same dictionary split into a shard server, a coordinator, and
-  a client.
-- [A four-shard cluster](aegon/examples/README-cluster.md): four shards,
-  two masking servers, and a coordinator, each its own process, running in
-  private mode.
-
-- [Every setting in one file](aegon/examples/configured_dictionary.rs): a
-  short program with every builder call — capacity, shard count, private
-  mode, audit transcript, chain groups, transport, storage, VRF key — each
-  with its default and options in the comments. Copy it and edit.
+Then run the walkthrough, [one dictionary on one machine](aegon/examples/README.md):
+three epochs in private mode with lookups, a consistency proof, per-epoch
+audits and a fast-forward (IVC) audit.
 
 ---
 
 ## Going further
 
-- [`docs/deployment.md`](docs/deployment.md): running across many machines
-  (SRS generation, one shard server per machine, the coordinator, TLS, and
-  retries), plus an architecture overview.
-- [`docs/development.md`](docs/development.md): building, testing, known
-  test limitations, and fast-forward (IVC) auditing.
+- [`docs/deployment.md`](docs/deployment.md): sharded Aegon across machines —
+  shard servers, masking servers on demand, IVC audits — and the cluster
+  script.
+- [`docs/development.md`](docs/development.md): building, testing, and known
+  test limitations.
 - [`SECURITY.md`](SECURITY.md): what this software does not protect against.
   Read it before deploying anything.
 

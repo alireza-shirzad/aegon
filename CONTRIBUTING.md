@@ -29,8 +29,9 @@ present it as such will not be merged.
    cargo test -p aegon_crypto
    ```
 
-   Test the two crates in separate invocations — see "Test status" in the
-   README for why. `Prerequisites` there covers `protoc` and `libclang`.
+   Test the two crates in separate invocations — see "Test status" in
+   `docs/development.md` for why. `Prerequisites` in the README covers
+   `protoc`.
 
 4. Do not pass `-D warnings` to clippy. The lint policy lives in
    `[workspace.lints]` in the root `Cargo.toml`, and command-line flags

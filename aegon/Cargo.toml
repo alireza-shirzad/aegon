@@ -99,6 +99,10 @@ tokio-stream = { version = "0.1", features = ["net"] }
 name = "ecvrf_microbench"
 harness = false
 
+[[example]]
+name = "dictionary"
+required-features = ["ivc_audit"]
+
 [[test]]
 name = "ivc_dictionary"
 required-features = ["ivc_audit"]

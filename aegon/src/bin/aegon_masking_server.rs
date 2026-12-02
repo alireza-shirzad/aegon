@@ -47,9 +47,10 @@ struct Args {
     #[arg(long)]
     num_vars: usize,
 
-    /// KZH-k block parameter. Must match the dictionaries.
+    /// KZH-k block parameter. Must match the dictionaries (default: the
+    /// preset for `--num-vars`, as the dictionaries use by default).
     #[arg(long)]
-    kzh_k: usize,
+    kzh_k: Option<usize>,
 
     /// Path to the serialized (hiding) SRS.
     #[arg(long)]
@@ -101,7 +102,7 @@ fn load_params(
             eprintln!("WARNING: using the insecure test SRS");
             let mut rng = ChaCha20Rng::from_entropy();
             let srs = Pcs::gen_srs_for_testing(
-                KZHKConfig::new(args.kzh_k, true),
+                KZHKConfig::new(kzh_k(args), true),
                 &mut rng,
                 args.num_vars,
             )
@@ -111,6 +112,11 @@ fn load_params(
         (None, false) => return Err("provide --srs-path or --insecure-test-srs".into()),
     };
     Ok((Arc::new(pk), srs_id(&vk)))
+}
+
+fn kzh_k(args: &Args) -> usize {
+    args.kzh_k
+        .unwrap_or_else(|| aegon::optimal_kzh_k(args.num_vars))
 }
 
 async fn attach_with_retry(control: String, me: String, timeout: Duration) {
@@ -166,7 +172,7 @@ async fn main() -> ExitCode {
         .unwrap_or_else(|| format!("http://{}", args.bind));
     eprintln!(
         "aegon_masking_server on {} as {me} (num_vars={}, kzh_k={}, srs={srs_id}, queue={}, producers={producers})",
-        args.bind, args.num_vars, args.kzh_k, args.queue_size,
+        args.bind, args.num_vars, kzh_k(&args), args.queue_size,
     );
 
     let server = MaskingServer::<Bn254, Pcs>::new(

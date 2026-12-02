@@ -6,12 +6,12 @@ Aegon is a research prototype accompanying an academic paper. It has **not**
 been audited, and it is **not** suitable for production key transparency.
 Concretely, before anyone relies on it:
 
-* **The trusted setup is not ceremonial.** `aegon_srs_gen` calls
-  `gen_srs_for_testing` and samples the KZH-k trapdoors locally from a
-  caller-supplied seed (the deploy scripts pass `--seed 42`). Anyone who
-  knows the seed knows the trapdoors and can forge openings. A real
-  deployment needs a multi-party setup ceremony and a binary that loads its
-  output; neither is implemented here.
+* **The trusted setup is not ceremonial.** `Aegon::setup`,
+  `AegonVkd::insecure_setup` and `aegon_masking_server --insecure-test-srs`
+  use `gen_srs_for_testing`, which samples the KZH-k trapdoors from a fixed
+  test RNG. Anyone can recompute the trapdoors and forge openings. A real
+  deployment needs a multi-party setup ceremony whose output it loads
+  (`aegon::srs::read_srs_from_file`); no ceremony is implemented here.
 * **The cryptographic implementation is unreviewed.** The KZH-k commitment
   scheme, the Sigma-protocol blinding-equality proof, the Fiat-Shamir
   derivations, and the IVC step circuit have had no external review.
@@ -20,25 +20,22 @@ Concretely, before anyone relies on it:
 * **The VRF key is a fixed constant unless you override it.** `hash.rs`
   falls back to the hard-coded `BENCH_VRF_SEED` when no seed is supplied
   through the environment.
-* **Transport security is optional and off by default.** The shard and
-  coordinator servers do support TLS (`ShardServerTlsConfig`,
-  `CoordinatorServerTlsConfig`, and the matching client configs), but it is
-  opt-in and the deploy scripts in `scripts/` do not wire it up:
-  coordinator-to-shard traffic runs as plaintext HTTP/2, and the Redis
-  backend runs without `requirepass`. There is no peer authentication or
-  authorization anywhere — a server trusts whatever reaches it. The
-  benchmark topology relies entirely on VPC firewall rules. See
-  `scripts/README.md` for the specifics.
+* **There is no transport security.** The masking service, the
+  masking-control service a dictionary hosts, and `sharded_kd`'s shard
+  protocol all run plaintext, with no peer authentication or authorization:
+  a server trusts whatever reaches it. In particular, anyone who can reach a
+  dictionary's masking-control port can attach a masking server, and a
+  masking server knows the masks of the openings it supplies. The benchmark
+  topology relies entirely on VPC firewall rules (see `scripts/README.md`).
 * **The audit transcript is fixed for the life of a chain.** The audit path's
-  Fiat-Shamir derivations default to Poseidon on every binary; `--audit-fs
-  sha256` selects the original SHA-256 ones. Library code chooses on the
-  config builder, whose generic default is SHA-256 (see the README). Servers
-  and auditors must agree, and the choice is baked into every epoch the server
-  publishes, so it cannot be changed on a live chain -- a mismatch rejects
-  every epoch. Poseidon is the default because it is the only transcript a
-  fast-forward auditor can recompute affordably in circuit, and a deployment
-  that might ever want that has to start on it. The Merkle commitment, lookup,
-  consistency and history paths are unaffected either way and stay on SHA-256.
+  Fiat-Shamir derivations are Poseidon or SHA-256, chosen on the config
+  (`AegonConfig::with_audit_fs`; the generic default is SHA-256, and
+  `AegonVkd` always uses Poseidon). Servers and auditors must agree, and the
+  choice is baked into every epoch the server publishes, so it cannot be
+  changed on a live chain -- a mismatch rejects every epoch. Poseidon is the
+  transcript a fast-forward (IVC) auditor can recompute affordably in circuit,
+  so a deployment that might ever want that has to start on it. Lookup and
+  consistency proofs are unaffected either way.
 
 ## Reporting a vulnerability
 

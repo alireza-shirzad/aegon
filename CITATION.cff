@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "If you use this software, please cite the accompanying paper."
 title: "Aegon: Self-Auditable Key Transparency"
 abstract: >-
-  Reference implementation of Aegon, a sharded, polynomial-commitment-backed
+  Reference implementation of Aegon, a polynomial-commitment-backed
   transparent dictionary with constant-cost auditing and optional
   fast-forward (IVC) audit proofs.
 license: MIT
