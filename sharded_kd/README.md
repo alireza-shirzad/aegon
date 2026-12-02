@@ -34,6 +34,7 @@ which shards received updates (not which labels).
 | `toy` | a naive directory for testing the transform |
 | `adapters::akd` (feature `akd`) | `AkdShard`: an unmodified `akd::Directory` over any storage |
 | `adapters::aegon` (feature `aegon`) | `AegonShard`: one `aegon::server::Aegon` (BN254, KZH-k) |
+| `adapters::irondict` (feature `irondict`) | `IronShard`: one IronDict dictionary (BN254, KZH-k); needs the `sharded-kd` branch of irondict checked out at `../irondict` |
 
 ## Example
 
@@ -50,4 +51,5 @@ assert_eq!(dir.params().verify_lookup(&top, b"alice", &proof)?, b"key-1");
 ```bash
 cargo test -p sharded_kd --features akd                              # toy, remote, AKD
 cargo test -p sharded_kd --features aegon --release --test aegon_sharded
+cargo test -p sharded_kd --features irondict --release --test irondict_sharded
 ```

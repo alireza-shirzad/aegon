@@ -6,3 +6,6 @@ pub mod akd;
 
 #[cfg(feature = "aegon")]
 pub mod aegon;
+
+#[cfg(feature = "irondict")]
+pub mod irondict;
