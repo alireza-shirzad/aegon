@@ -26,8 +26,8 @@
 //! is a Pedersen MSM on the evaluation vector.
 //!
 //! The auditor's old "openings at a random point" path is gone; in
-//! exchange the auditor's per-epoch cost dropped from `O(N_shards × 8
-//! PCS verifies)` to `O(N_shards × 2 group equations)`. No per-epoch
+//! exchange the auditor's per-epoch cost dropped from 8 PCS verifies to
+//! 2 group equations. No per-epoch
 //! proof bytes flow alongside the commitments — every group element the
 //! auditor needs is in [`EpochCommitment`] already.
 
@@ -36,9 +36,9 @@ use std::ops::{Add, Mul, Sub};
 use ark_ec::pairing::Pairing;
 
 use super::audit_fs::AuditFsHooks;
+use super::audit_fs::{CHAIN_INDEX, CHAIN_VALUE};
 use super::config::VerifierContext;
 use super::error::AegonError;
-use super::fs::derive_chain_scalar;
 use super::sigma::{verify as verify_blinding_eq, BlindingEqProof};
 use super::types::{AegonPcs, AuditState, EpochCommitment};
 use aegon_crypto::pcs::PCSGlobalParam;
@@ -67,10 +67,10 @@ where
         ));
     }
 
-    let new_r_index = derive_chain_scalar::<P::Transcript, E::ScalarField, P::Commitment>(
-        b"aegon.fs.r_index",
+    let new_r_index = ctx.audit_fs.chain_scalar(
+        CHAIN_INDEX,
         audit_state.r_index,
-        &next.index_commitment,
+        std::slice::from_ref(&next.index_commitment),
     );
     // Index polynomials are always committed non-zk in Aegon (no
     // tau·h term, see `commit_with_aux_non_zk` in server.rs), so the
@@ -89,10 +89,10 @@ where
         return Ok(false);
     }
 
-    let new_r_value = derive_chain_scalar::<P::Transcript, E::ScalarField, P::Commitment>(
-        b"aegon.fs.r_value",
+    let new_r_value = ctx.audit_fs.chain_scalar(
+        CHAIN_VALUE,
         audit_state.r_value,
-        &next.value_commitment,
+        std::slice::from_ref(&next.value_commitment),
     );
     // Value polynomials carry a `tau·h` hiding term under a zk SRS;
     // the published rand_value commitment was re-randomised with a

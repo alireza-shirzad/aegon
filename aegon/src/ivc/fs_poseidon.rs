@@ -7,7 +7,7 @@
 //!
 //! ## Why the audit FS has to change at all
 //!
-//! The chain scalars `(r_index, r_value)` and the per-shard Schnorr
+//! The chain scalars `(r_index, r_value)` and the per-tuple Schnorr
 //! challenge `e` are what stop a malicious server from choosing its
 //! randomness *after* seeing the commitments. A folding circuit that
 //! merely accepted them as witness would prove nothing: the server
@@ -15,24 +15,13 @@
 //! circuit has to recompute them, which means whatever hash produces
 //! them must be cheap in R1CS.
 //!
-//! SHA256 is not. At 128 shards the two chain derivations alone
-//! absorb ~8 KB, and with the 128 Schnorr challenges that is on the
-//! order of 4M constraints per epoch — several times the cost of all
-//! the elliptic-curve work the audit actually consists of. (This is
-//! the same wall the paper cites for Hekaton in §2.1.)
+//! SHA256 is not: in R1CS it costs several times more than all the
+//! elliptic-curve work the audit actually consists of. (This is the
+//! same wall the paper cites for Hekaton in §2.1.)
 //!
-//! So on the [`AuditFs::Poseidon`](crate::config::AuditFs)
-//! path these three derivations use Poseidon over the circuit field
-//! instead, at roughly 200k constraints total.
-//!
-//! ## What did *not* change
-//!
-//! The Merkle leaf/root/path hashing
-//! ([`merkle_leaf`](crate::sharded::merkle_leaf) and friends)
-//! stays on SHA256, because it never has to enter the circuit: the
-//! verifier already downloads the epoch's `per_shard` tuple, so it
-//! recomputes the SHA256 root natively exactly as it does today. Nor
-//! do lookup, consistency or history proofs change in any way.
+//! So on the [`AuditFs::Poseidon`](crate::audit_fs::AuditFs)
+//! path these derivations use Poseidon over the circuit field instead.
+//! Lookup and consistency proofs do not change.
 //!
 //! ## Why native and in-circuit agree
 //!
@@ -49,10 +38,10 @@
 //! Every derivation absorbs, in order:
 //!
 //! 1. a domain tag (a distinct small constant per derivation),
-//! 2. the binding parameters `nv` and `n_shards`,
+//! 2. the binding parameters `nv` and `width`,
 //! 3. the derivation's own inputs.
 //!
-//! Absorbing `nv`/`n_shards` matters because a group element is fed
+//! Absorbing `nv`/`width` matters because a group element is fed
 //! in as bare coordinates: unlike the SHA256 path, which hashed
 //! `KZHKCommitment`'s `CanonicalSerialize` output (and so covered the
 //! `nv` tag incidentally), Poseidon here sees only `(x, y,
@@ -72,7 +61,7 @@ use super::bridge::{
     ark_fr_to_circuit, ark_g1_to_coords, circuit_to_ark_fr, CircuitField, PointCoords,
 };
 
-/// One shard's Schnorr blinding-equality proof, as consumed by the
+/// One tuple's Schnorr blinding-equality proof, as consumed by the
 /// circuit. Mirrors [`BlindingEqProof`](crate::BlindingEqProof)
 /// with the commitment unwrapped to a bare group element.
 #[derive(Clone, Copy, Debug)]
@@ -95,16 +84,16 @@ impl Default for SigmaWitness {
 /// Domain tags. Distinct small field constants rather than hashed
 /// byte strings, so the circuit can allocate them as constants for
 /// free. They mirror the byte tags the SHA256 path uses:
-/// `aegon.sharded.fs.r_index`, `aegon.sharded.fs.r_value`,
+/// `aegon.fs.r_index`, `aegon.fs.r_value`,
 /// `aegon.audit.blinding_eq.v1`.
 pub mod domain {
-    /// `aegon.sharded.fs.r_index`
+    /// `aegon.fs.r_index`
     pub const CHAIN_INDEX: u64 = 1;
-    /// `aegon.sharded.fs.r_value`
+    /// `aegon.fs.r_value`
     pub const CHAIN_VALUE: u64 = 2;
     /// `aegon.audit.blinding_eq.v1`
     pub const SIGMA_CHALLENGE: u64 = 3;
-    /// Running digest of an epoch's per-shard commitment tuple.
+    /// Running digest of an epoch's per-tuple commitment tuple.
     /// Has no SHA256 counterpart — it exists only to let the IVC
     /// state commit to the epoch it is describing.
     pub const STATE_DIGEST: u64 = 4;
@@ -123,15 +112,15 @@ pub const CHALLENGE_BITS: usize = NUM_CHALLENGE_BITS;
 pub const DIGEST_BITS: usize = NUM_HASH_BITS;
 
 /// Shape parameters bound into every transcript. Two directories with
-/// different polynomial sizes or shard counts must never produce
+/// different polynomial sizes or tuple counts must never produce
 /// colliding challenges.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FsParams {
     /// Number of variables of the committed multilinear polynomials,
     /// i.e. `KZHKCommitment::get_num_vars`.
     pub num_vars: usize,
-    /// Number of shards in the directory.
-    pub n_shards: usize,
+    /// Number of tuples in the directory.
+    pub width: usize,
 }
 
 /// The Poseidon constants shared by the native and circuit sides.
@@ -151,7 +140,7 @@ pub fn ro_constants() -> PoseidonConstantsCircuit<CircuitField> {
 ///
 /// Every native derivation goes through here. Without the cache the
 /// server would regenerate the tables on every chain-scalar and every
-/// per-shard Schnorr challenge, which dominates the actual audit
+/// per-tuple Schnorr challenge, which dominates the actual audit
 /// arithmetic by two orders of magnitude.
 pub fn ro_constants_cached() -> &'static PoseidonConstantsCircuit<CircuitField> {
     static CONSTANTS: OnceLock<PoseidonConstantsCircuit<CircuitField>> = OnceLock::new();
@@ -166,12 +155,12 @@ fn new_ro(constants: &PoseidonConstantsCircuit<CircuitField>) -> PoseidonRO<Circ
 fn absorb_prefix(ro: &mut PoseidonRO<CircuitField>, domain: u64, params: FsParams) {
     ro.absorb(CircuitField::from(domain));
     ro.absorb(CircuitField::from(params.num_vars as u64));
-    ro.absorb(CircuitField::from(params.n_shards as u64));
+    ro.absorb(CircuitField::from(params.width as u64));
 }
 
-/// Prefix for per-shard transcripts, which bind the polynomial width
-/// but not the shard count.
-fn absorb_prefix_one_shard(ro: &mut PoseidonRO<CircuitField>, domain: u64, num_vars: usize) {
+/// Prefix for per-tuple transcripts, which bind the polynomial width
+/// but not the tuple count.
+fn absorb_prefix_one_tuple(ro: &mut PoseidonRO<CircuitField>, domain: u64, num_vars: usize) {
     ro.absorb(CircuitField::from(domain));
     ro.absorb(CircuitField::from(num_vars as u64));
 }
@@ -187,9 +176,9 @@ fn absorb_point(ro: &mut PoseidonRO<CircuitField>, p: &PointCoords) {
 
 /// Derive a chain scalar `r' = Poseidon(domain, shape, prev_r, commits…)`.
 ///
-/// The sharded analogue of `fs_chain_scalar` on the SHA256 path:
-/// `commits` is every shard's new data commitment, in shard-id order,
-/// so the challenge binds the whole epoch rather than one shard.
+/// `commits` is every tuple's new data commitment, in tuple order, so
+/// the challenge binds the whole epoch (for one dictionary, its single
+/// new commitment).
 ///
 /// Returns a 128-bit value, which embeds into `Fr` without reduction.
 pub fn poseidon_chain_scalar(
@@ -208,7 +197,7 @@ pub fn poseidon_chain_scalar(
     circuit_to_ark_fr(ro.squeeze(CHALLENGE_BITS, false))
 }
 
-/// Derive the Schnorr challenge `e` for one shard's value-chain
+/// Derive the Schnorr challenge `e` for one tuple's value-chain
 /// blinding-equality proof (paper §7).
 ///
 /// Mirrors the transcript of `sigma::fs_challenge` on the SHA256
@@ -217,9 +206,9 @@ pub fn poseidon_chain_scalar(
 /// choosing any of them after seeing the others.
 ///
 /// Takes `num_vars` rather than a full [`FsParams`] because this
-/// transcript is *per shard*: the shard count is neither available at
+/// transcript is *per tuple*: the tuple count is neither available at
 /// the call site nor meaningful here, since `r_chain` — which is in
-/// the transcript — already binds every shard's commitments.
+/// the transcript — already binds every tuple's commitments.
 #[allow(clippy::too_many_arguments)]
 pub fn poseidon_sigma_challenge(
     constants: &PoseidonConstantsCircuit<CircuitField>,
@@ -232,7 +221,7 @@ pub fn poseidon_sigma_challenge(
     r_commit: &ArkG1Affine,
 ) -> ArkFr {
     let mut ro = new_ro(constants);
-    absorb_prefix_one_shard(&mut ro, domain::SIGMA_CHALLENGE, num_vars);
+    absorb_prefix_one_tuple(&mut ro, domain::SIGMA_CHALLENGE, num_vars);
     for p in [prev_poly, next_poly, prev_rand, next_rand] {
         absorb_point(&mut ro, &ark_g1_to_coords(p));
     }
@@ -241,18 +230,16 @@ pub fn poseidon_sigma_challenge(
     circuit_to_ark_fr(ro.squeeze(CHALLENGE_BITS, false))
 }
 
-/// One shard's four published commitments, in the canonical order
+/// One tuple's four published commitments, in the canonical order
 /// they are absorbed into the state digest.
 ///
 /// Deliberately mirrors the field order of
-/// [`EpochCommitment`](crate::EpochCommitment) and of
-/// `merkle_leaf`, so the Poseidon digest and the SHA256 Merkle leaf
-/// cover exactly the same data.
+/// [`EpochCommitment`](crate::EpochCommitment).
 #[derive(Clone, Copy, Debug)]
-pub struct ShardCommitments {
-    /// Commitment to the shard's index polynomial.
+pub struct EpochPoints {
+    /// Commitment to the tuple's index polynomial.
     pub index: ArkG1Affine,
-    /// Commitment to the shard's value polynomial.
+    /// Commitment to the tuple's value polynomial.
     pub value: ArkG1Affine,
     /// Commitment to the index chain's randomised polynomial.
     pub rand_index: ArkG1Affine,
@@ -260,17 +247,17 @@ pub struct ShardCommitments {
     pub rand_value: ArkG1Affine,
 }
 
-impl ShardCommitments {
+impl EpochPoints {
     /// The four points in absorb order.
     pub fn as_array(&self) -> [ArkG1Affine; 4] {
         [self.index, self.value, self.rand_index, self.rand_value]
     }
 }
 
-/// Poseidon digest of a whole epoch's per-shard commitment tuple.
+/// Poseidon digest of a whole epoch's per-tuple commitment tuple.
 ///
 /// This is the IVC state's handle on "which epoch am I describing".
-/// The verifier recomputes it over the `per_shard` tuple it already
+/// The verifier recomputes it over the `per_tuple` tuple it already
 /// downloaded and compares against the folded output, which is what
 /// ties an otherwise free-floating recursive proof to the concrete
 /// commitments on the bulletin board.
@@ -279,12 +266,12 @@ impl ShardCommitments {
 pub fn poseidon_state_digest(
     constants: &PoseidonConstantsCircuit<CircuitField>,
     params: FsParams,
-    per_shard: &[ShardCommitments],
+    per_tuple: &[EpochPoints],
 ) -> CircuitField {
     let mut ro = new_ro(constants);
     absorb_prefix(&mut ro, domain::STATE_DIGEST, params);
-    for shard in per_shard {
-        for p in shard.as_array() {
+    for tuple in per_tuple {
+        for p in tuple.as_array() {
             absorb_point(&mut ro, &ark_g1_to_coords(&p));
         }
     }
@@ -306,7 +293,7 @@ mod tests {
     fn params() -> FsParams {
         FsParams {
             num_vars: 10,
-            n_shards: 4,
+            width: 4,
         }
     }
 
@@ -370,7 +357,7 @@ mod tests {
         // different shape
         let other_params = FsParams {
             num_vars: 11,
-            n_shards: 4,
+            width: 4,
         };
         assert_ne!(
             base,
@@ -395,7 +382,7 @@ mod tests {
                 &tweaked
             )
         );
-        // reordered commitments (shard-id order is part of the statement)
+        // reordered commitments (tuple order is part of the statement)
         let mut swapped = commits.clone();
         swapped.swap(0, 1);
         assert_ne!(
@@ -481,21 +468,21 @@ mod tests {
     }
 
     #[test]
-    fn state_digest_binds_every_shard_and_slot() {
+    fn state_digest_binds_every_tuple_and_slot() {
         let c = ro_constants();
-        let shard = |i: u64| ShardCommitments {
+        let tuple = |i: u64| EpochPoints {
             index: pt(i * 4),
             value: pt(i * 4 + 1),
             rand_index: pt(i * 4 + 2),
             rand_value: pt(i * 4 + 3),
         };
-        let base_shards: Vec<_> = (0..4).map(shard).collect();
-        let base = poseidon_state_digest(&c, params(), &base_shards);
-        assert_eq!(base, poseidon_state_digest(&c, params(), &base_shards));
+        let base_tuples: Vec<_> = (0..4).map(tuple).collect();
+        let base = poseidon_state_digest(&c, params(), &base_tuples);
+        assert_eq!(base, poseidon_state_digest(&c, params(), &base_tuples));
 
-        // perturb each of the four slots on one shard
+        // perturb each of the four slots on one tuple
         for slot in 0..4 {
-            let mut s = base_shards.clone();
+            let mut s = base_tuples.clone();
             let arr = &mut s[2];
             match slot {
                 0 => arr.index = pt(777),
@@ -506,8 +493,8 @@ mod tests {
             assert_ne!(base, poseidon_state_digest(&c, params(), &s), "slot {slot}");
         }
 
-        // shard order is part of the statement
-        let mut reordered = base_shards.clone();
+        // tuple order is part of the statement
+        let mut reordered = base_tuples.clone();
         reordered.swap(0, 3);
         assert_ne!(base, poseidon_state_digest(&c, params(), &reordered));
     }

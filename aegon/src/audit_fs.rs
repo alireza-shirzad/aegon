@@ -8,7 +8,7 @@
 //! ## Why this is selectable at all
 //!
 //! Two derivations decide whether an epoch transition is accepted:
-//! the chain scalars `(r_index, r_value)`, and the per-shard Schnorr
+//! the chain scalars `(r_index, r_value)`, and the Schnorr
 //! challenge `e` behind the value-chain blinding-equality proof
 //! (paper §7). Both are SHA256 today, which is the right choice for a
 //! native auditor — it is fast and needs no extra machinery.
@@ -17,10 +17,9 @@
 //! ([`crate::ivc`]) has to *recompute* these challenges in
 //! R1CS, because a server free to pick `r` after seeing the
 //! commitments could satisfy the chain equation with forged
-//! polynomials. At 128 shards, SHA256 there costs on the order of 4M
-//! constraints per epoch — several times the cost of all the elliptic
-//! curve work the audit actually consists of. Poseidon over the
-//! circuit field costs roughly 200k.
+//! polynomials. SHA256 there costs several times more constraints than
+//! all the elliptic-curve work the audit actually consists of; Poseidon
+//! over the circuit field is cheap.
 //!
 //! So the derivations are pluggable. [`AuditFs::Sha256`] is the
 //! default and is byte-for-byte what the system did before; a
@@ -29,11 +28,8 @@
 //!
 //! ## Scope
 //!
-//! Only these two derivations are affected. In particular the SHA256
-//! Merkle leaf/root/path hashing is **unchanged** — it never has to
-//! enter the circuit, because the auditor already holds the epoch's
-//! `per_shard` tuple and recomputes the root natively. Lookup,
-//! consistency and history proofs are untouched.
+//! Only these two derivations are affected. Lookup and consistency
+//! proofs are untouched.
 //!
 //! ## Shape
 //!
@@ -42,8 +38,7 @@
 //! then cascades through every generic impl that touches a config or
 //! a verifier context. Function pointers carry the same
 //! swappability with none of that. The derivations recover whatever
-//! shape they need (`num_vars`, and `n_shards` where it is
-//! meaningful) from the commitments they are handed.
+//! shape they need (`num_vars`) from the commitments they are handed.
 
 use std::fmt;
 
@@ -95,15 +90,20 @@ impl std::str::FromStr for AuditFs {
     }
 }
 
-/// Derive a chain scalar from the previous one and every shard's new
-/// data commitment (in shard-id order).
+/// Domain tag of the index chain's scalar `r_index`.
+pub const CHAIN_INDEX: &[u8] = b"aegon.fs.r_index";
+/// Domain tag of the value chain's scalar `r_value`.
+pub const CHAIN_VALUE: &[u8] = b"aegon.fs.r_value";
+
+/// Derive a chain scalar `r' = H(domain, prev_r, commits…)` from the
+/// previous one and the epoch's new data commitment.
 pub type ChainScalarFn<E, P> = fn(
     &'static [u8],
     <E as Pairing>::ScalarField,
     &[<P as aegon_crypto::pcs::PolynomialCommitmentScheme<E>>::Commitment],
 ) -> <E as Pairing>::ScalarField;
 
-/// Derive the Schnorr challenge for one shard's value-chain
+/// Derive the Schnorr challenge for the value-chain
 /// blinding-equality proof, from the four chain commitments, the
 /// chain scalar, and the prover's Schnorr commitment `R`.
 pub type SigmaChallengeFn<E, P> = fn(
@@ -184,7 +184,7 @@ impl<E: Pairing, P: AegonPcs<E>> AuditFsHooks<E, P> {
         (self.chain_scalar)(domain, prev, commits)
     }
 
-    /// The Schnorr challenge `e` for one shard's blinding-equality proof.
+    /// The Schnorr challenge `e` for the blinding-equality proof.
     pub fn sigma_challenge(
         &self,
         prev_poly: &P::Commitment,
@@ -208,9 +208,7 @@ impl<E: Pairing, P: AegonPcs<E>> Default for AuditFsHooks<E, P> {
 
 // ---------- the SHA256 derivations -------------------------------------
 //
-// Bodies lifted verbatim from `sharded::fs_chain_scalar` and
-// `sigma::fs_challenge` so that `AuditFs::Sha256` is bit-identical to
-// the pre-existing behaviour.
+// `AuditFs::Sha256` is bit-identical to the original derivations.
 
 /// FS-derive a field-element challenge from `(domain, prev, &[commits…])`.
 pub fn sha256_chain_scalar<E: Pairing, P: AegonPcs<E>>(

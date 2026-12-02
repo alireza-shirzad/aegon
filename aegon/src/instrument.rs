@@ -3,11 +3,10 @@
 // This source code is licensed under the MIT license found in the
 // LICENSE file in the root directory of this source tree.
 
-//! Runtime RSS instrumentation for diagnosing shard memory spikes.
+//! Runtime RSS instrumentation for diagnosing memory spikes.
 //!
 //! Cheap when disabled (one relaxed atomic load). Enable via
-//! `set_rss_log(true)` once at startup (`aegon_shard_server`'s
-//! `--log-rss` flag). When enabled, each call reads `/proc/self/status`
+//! `set_rss_log(true)` once at startup. When enabled, each call reads `/proc/self/status`
 //! and prints `VmRSS` in GiB alongside a caller-supplied stage label.
 
 use std::sync::atomic::{AtomicBool, Ordering};

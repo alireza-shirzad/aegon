@@ -8,8 +8,8 @@
 //! Compiled only with the `tracing_instrument` feature. The bins call
 //! [`init_tree_subscriber`] once at startup; it picks up `RUST_LOG`
 //! when set, otherwise defaults to `aegon=debug,aegon_crypto::pcs::kzhk=info` so every
-//! span we annotated (`Aegon::PublishPhase1`, `KZH::FMAState`,
-//! `ShardedAegon::*`, etc.) actually emits.
+//! span we annotated (`Aegon::CommitData`, `KZH::FMAState`, etc.)
+//! actually emits.
 
 use tracing_subscriber::fmt::format::FmtSpan;
 use tracing_subscriber::layer::SubscriberExt;
@@ -27,7 +27,7 @@ use tracing_subscriber::EnvFilter;
 /// Override via `RUST_LOG=...` to see them.
 ///
 /// `FmtSpan::CLOSE` is the bit that produces lines like:
-///   `INFO close time.busy=12.3ms time.idle=2.1ms: ShardedAegon::RunPhase1`
+///   `INFO close time.busy=12.3ms time.idle=2.1ms: Aegon::AdvanceEpoch`
 /// at each span exit. We previously used `tracing-tree`, but its close
 /// hook turned out to be no-op'd in our version unless extra options
 /// were toggled in just the right combination.

@@ -3,35 +3,31 @@
 // This source code is licensed under the MIT license found in the
 // LICENSE file in the root directory of this source tree.
 
-//! Masking-server transport for ZK opening packages.
+//! Masking packages for zero-knowledge (value-side) openings.
 //!
-//! The shard server's hiding (value-side) openings require an
-//! opening-point-agnostic *masking package* (`KZHKMaskingPackage`) per
-//! opening. Sampling + committing one on the shard's critical path
-//! adds Pedersen-MSM work to every lookup; the masking server lifts
-//! that work out of the request path by keeping a hot, pre-built
-//! queue of packages and handing them out to shards on demand. Two
-//! concurrent workers:
+//! Every hiding opening consumes one opening-point-agnostic *masking
+//! package* (`KZHKMaskingPackage`). Building one is a Pedersen MSM, so a
+//! dictionary can take that work off its lookup path:
 //!
-//! * **Producer** — N background tasks call
-//!   [`P::generate_masking_package`] in a loop, each push blocking on
-//!   the shared bounded channel. Throughput auto-scales: when shards
-//!   stop drawing, producers idle on `send`; when shards drain,
-//!   producers fill at line rate.
-//! * **Responder** — the gRPC server handler pops one package per
-//!   `GetMaskingPackage` call and ships it on the wire. Each package
-//!   is consumed exactly once.
+//! * [`MaskingPool`]: in-process background producers (the default).
+//! * [`MaskingServer`]: a standalone server that pre-builds packages and
+//!   hands them out over gRPC. It never sees the opening point, the
+//!   polynomial, or any dictionary secret.
+//! * [`MaskingSet`]: masking servers **on demand**. A dictionary holds a
+//!   set it can grow and shrink at runtime, draws packages from the
+//!   members round-robin, drops a member that keeps failing, and
+//!   generates packages inline when the set is empty. A masking server
+//!   can serve any number of dictionaries built from the same SRS.
+//! * [`MaskingControl`](proto::masking_control_server::MaskingControl):
+//!   the gRPC service a dictionary hosts so masking servers (or an
+//!   operator) can attach and detach at runtime ([`serve_control`],
+//!   [`attach`], [`detach`], [`list`]).
 //!
-//! The masking server never sees the opening point, the polynomial,
-//! the polynomial's commitment, or any shard secret — every package
-//! is opening-point-agnostic by construction. The server's only
-//! configuration is `(prover_param, num_vars)` plus queue size.
-//!
-//! Wire encoding is `serialize_uncompressed` end-to-end to match the
-//! shard/coordinator transports — the package is consumed
-//! immediately, so deserialise speed dominates wire size.
+//! Wire encoding is `serialize_uncompressed`: a package is consumed
+//! immediately, so deserialisation speed matters more than size.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use ark_ec::pairing::Pairing;
@@ -44,16 +40,21 @@ use super::error::AegonError;
 use super::types::AegonPcs;
 
 // Generated tonic code for `aegon.masking.v1`.
-// Generated code carries no rustdoc; the crate-level `warn(missing_docs)`
+// Generated code carries no rustdoc; the crate-level `deny(missing_docs)`
 // cannot be satisfied for types we do not author.
 #[allow(missing_docs)]
 pub mod proto {
     tonic::include_proto!("aegon.masking.v1");
 }
 
+use proto::masking_control_client::MaskingControlClient;
+use proto::masking_control_server::{MaskingControl, MaskingControlServer};
 use proto::masking_service_client::MaskingServiceClient;
 use proto::masking_service_server::{MaskingService, MaskingServiceServer};
-use proto::{MaskingPackageRequest, MaskingPackageResponse};
+use proto::{
+    ControlRequest, ControlResponse, InfoRequest, InfoResponse, ListRequest, MaskingPackageRequest,
+    MaskingPackageResponse,
+};
 
 // ---------- wire encoding helpers --------------------------------------
 
@@ -77,24 +78,29 @@ fn status_to_err(s: Status) -> AegonError {
     AegonError::Config(format!("masking grpc: {} ({})", s.message(), s.code()))
 }
 
-// Match the shard/coordinator services — 1 GiB caps for both
-// directions. Masking packages are smaller (KZH-k sparse `r` with
-// ~`k * N^{1/k}` non-zero coefficients) but the same cap removes
-// any ambient size pressure as `num_vars` grows.
+// Packages are KZH-k sparse vectors with ~`k · N^{1/k}` non-zero
+// coefficients; a generous cap removes size pressure as `num_vars` grows.
 const MAX_MSG_BYTES: usize = 8 * 1024 * 1024 * 1024;
+
+/// How long a dictionary waits for one package from a masking server
+/// before counting the attempt as a failure.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Consecutive failures after which a [`MaskingSet`] drops a member.
+const MAX_CONSECUTIVE_FAILURES: u32 = 3;
 
 // ---------- masking server --------------------------------------------
 
-/// Server-side adapter. Holds a producer queue + a tonic
-/// `MaskingService` handler. Build via [`Self::new`] and bind via
-/// [`Self::serve`].
+/// Server side: a producer queue plus the `MaskingService` handler.
+/// Build with [`Self::new`], bind with [`Self::serve`].
 pub struct MaskingServer<E, P>
 where
     E: Pairing,
     P: AegonPcs<E>,
 {
     rx: Arc<tokio::sync::Mutex<mpsc::Receiver<P::MaskingPackage>>>,
-    expected_num_vars: u32,
+    num_vars: u32,
+    srs_id: String,
 }
 
 impl<E, P> MaskingServer<E, P>
@@ -105,20 +111,17 @@ where
     P::MaskingPackage: CanonicalSerialize + Send + Sync + 'static,
     E::ScalarField: Send + Sync + 'static,
 {
-    /// Spawn `producer_count` background producer tasks against
-    /// `prover_param`/`num_vars` and start a bounded queue of
-    /// `queue_size` pre-built packages. Returns a configured server
-    /// that you can `serve(...)` on a `SocketAddr`.
+    /// Start `producer_count` producers building packages for `num_vars`
+    /// against `prover_param` into a bounded queue of `queue_size`.
+    /// `srs_id` ([`crate::srs::srs_id`] of the matching verifier key) is
+    /// reported to dictionaries so they can refuse a mismatched server.
     ///
-    /// Producers run on `tokio::task::spawn_blocking` because
-    /// [`P::generate_masking_package`] does Pedersen-MSM work and
-    /// would otherwise block the runtime's reactor threads. Each
-    /// producer holds an `Arc<ProverParam>` clone — the param itself
-    /// is large (gigabytes of `H_1` for KZH-k at `log_capacity=29`),
-    /// so we hand out arc-clones rather than deep copies.
+    /// Producers run on `spawn_blocking`: building a package is an MSM.
+    /// Must be called within a tokio runtime.
     pub fn new(
         prover_param: Arc<P::ProverParam>,
         num_vars: usize,
+        srs_id: String,
         queue_size: usize,
         producer_count: usize,
     ) -> Self {
@@ -147,12 +150,9 @@ where
                             continue;
                         }
                     };
-                    // Back-pressure: this `send` waits when the queue is
-                    // full, so producers idle naturally if consumers
-                    // aren't draining. A closed channel means the server
-                    // is shutting down — bail.
+                    // Waits while the queue is full; a closed channel
+                    // means the server is shutting down.
                     if tx.send(pkg).await.is_err() {
-                        eprintln!("masking producer {worker}: queue closed, exiting");
                         return;
                     }
                 }
@@ -160,15 +160,14 @@ where
         }
         Self {
             rx: Arc::new(tokio::sync::Mutex::new(rx)),
-            expected_num_vars: num_vars as u32,
+            num_vars: num_vars as u32,
+            srs_id,
         }
     }
 
-    /// Bind and serve plaintext gRPC on `addr` until the runtime is
-    /// shut down. The masking server is intentionally intra-cluster
-    /// only — TLS would just add latency on a path that already
-    /// trusts its callers (the shards) by virtue of running inside
-    /// the same VPC.
+    /// Serve plaintext gRPC on `addr` until the runtime shuts down.
+    /// Masking servers are meant for a private network: the callers are
+    /// the operator's own dictionary servers.
     pub async fn serve(self, addr: std::net::SocketAddr) -> Result<(), tonic::transport::Error> {
         let svc = MaskingServiceServer::new(self)
             .max_decoding_message_size(MAX_MSG_BYTES)
@@ -190,18 +189,12 @@ where
         req: Request<MaskingPackageRequest>,
     ) -> Result<Response<MaskingPackageResponse>, Status> {
         let req = req.into_inner();
-        if req.num_vars != self.expected_num_vars {
+        if req.num_vars != self.num_vars {
             return Err(Status::failed_precondition(format!(
                 "masking server serves num_vars={} but client requested {}",
-                self.expected_num_vars, req.num_vars
+                self.num_vars, req.num_vars
             )));
         }
-        // The handler holds the receiver across this `recv` — only
-        // one in-flight pop at a time. With a single-receiver mpsc
-        // this is the natural fit; if we ever want N-way concurrent
-        // pops we'd switch to `tokio::sync::broadcast` or N shadow
-        // queues, but the producer queue is the bottleneck either
-        // way.
         let pkg = {
             let mut rx = self.rx.lock().await;
             rx.recv()
@@ -213,42 +206,46 @@ where
             package_uncompressed: bytes,
         }))
     }
+
+    async fn info(&self, _: Request<InfoRequest>) -> Result<Response<InfoResponse>, Status> {
+        Ok(Response::new(InfoResponse {
+            num_vars: self.num_vars,
+            srs_id: self.srs_id.clone(),
+        }))
+    }
 }
 
 // ---------- masking client --------------------------------------------
 
-/// Client-side adapter. Each shard holds one [`MaskingClient`] for
-/// the cluster's masking server.
+/// A connection to one [`MaskingServer`].
 ///
-/// The client owns a dedicated worker thread that runs its own tokio
-/// runtime; all RPCs flow through a sync `std::sync::mpsc` request
-/// channel + per-call `std::sync::mpsc` response channel. `fetch_package`
-/// never calls `block_on`, so it is safe to invoke from **any** caller
-/// thread — rayon workers, tokio runtime workers, tokio blocking pool,
-/// or plain std threads. (A naive `self.rt.block_on(...)` would panic
-/// with "Cannot start a runtime from within a runtime" when the
-/// shard's gRPC handlers — which run on the shard's main tokio
-/// runtime — call into the value-side opening path.)
+/// The client owns a worker thread with its own tokio runtime, and
+/// callers talk to it over std channels, so [`Self::fetch_package`] is
+/// safe from any thread: rayon workers, tokio workers or the blocking
+/// pool. (A `block_on` here would panic inside a runtime.)
 pub struct MaskingClient<E, P>
 where
     E: Pairing,
     P: AegonPcs<E>,
 {
-    tx: std::sync::mpsc::Sender<FetchRequest>,
+    endpoint: String,
+    tx: std::sync::mpsc::Sender<ClientRequest>,
     _worker: Arc<MaskingWorker>,
     _e: std::marker::PhantomData<(E, P)>,
 }
 
-type FetchResponse = Result<Vec<u8>, AegonError>;
-
-struct FetchRequest {
-    num_vars: u32,
-    resp: std::sync::mpsc::SyncSender<FetchResponse>,
+enum ClientRequest {
+    Fetch {
+        num_vars: u32,
+        resp: std::sync::mpsc::SyncSender<Result<Vec<u8>, AegonError>>,
+    },
+    Info {
+        resp: std::sync::mpsc::SyncSender<Result<InfoResponse, AegonError>>,
+    },
 }
 
-/// Joinable handle for the worker thread + its runtime. The runtime
-/// is shut down when the worker is dropped (which happens when the
-/// last `MaskingClient` clone is dropped).
+/// Joins the worker thread once the last client clone is dropped (which
+/// closes the request channel and stops the worker).
 struct MaskingWorker {
     handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -256,9 +253,6 @@ struct MaskingWorker {
 impl Drop for MaskingWorker {
     fn drop(&mut self) {
         if let Some(h) = self.handle.take() {
-            // The worker exits once the request channel is closed
-            // (sender drops trigger recv() to return Err). Join with a
-            // short window so we don't hang shutdown.
             let _ = h.join();
         }
     }
@@ -270,12 +264,13 @@ where
     P: AegonPcs<E>,
     P::MaskingPackage: CanonicalDeserialize,
 {
-    /// Connect to a masking server at `endpoint` (e.g. `"http://10.0.0.5:5505"`).
+    /// Connect to a masking server at `endpoint` (e.g.
+    /// `"http://10.0.0.5:50061"`). Blocks until connected.
     pub fn connect(endpoint: impl Into<String>) -> Result<Self, AegonError> {
         let endpoint: String = endpoint.into();
-        let (req_tx, req_rx) = std::sync::mpsc::channel::<FetchRequest>();
+        let (req_tx, req_rx) = std::sync::mpsc::channel::<ClientRequest>();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), AegonError>>(1);
-        let endpoint_for_worker = endpoint.clone();
+        let ep_worker = endpoint.clone();
 
         let handle = std::thread::Builder::new()
             .name("aegon-masking-client".into())
@@ -293,15 +288,12 @@ where
                         return;
                     }
                 };
-                // Connect synchronously, once. After this, we never
-                // call block_on again — incoming requests are dispatched
-                // via rt.spawn(...) so this worker thread is free to
-                // park on the std::mpsc::Receiver between requests.
                 let client = match rt.block_on(async {
-                    let ep = tonic::transport::Endpoint::from_shared(endpoint_for_worker.clone())
-                        .map_err(|e| AegonError::Config(format!("masking endpoint: {e}")))?;
+                    let ep = tonic::transport::Endpoint::from_shared(ep_worker.clone())
+                        .map_err(|e| AegonError::Config(format!("masking endpoint: {e}")))?
+                        .connect_timeout(FETCH_TIMEOUT);
                     let ch = ep.connect().await.map_err(|e| {
-                        AegonError::Config(format!("masking connect '{endpoint_for_worker}': {e}"))
+                        AegonError::Config(format!("masking connect '{ep_worker}': {e}"))
                     })?;
                     Ok::<_, AegonError>(
                         MaskingServiceClient::new(ch)
@@ -315,32 +307,40 @@ where
                         return;
                     }
                 };
-
                 if ready_tx.send(Ok(())).is_err() {
                     return;
                 }
                 drop(ready_tx);
 
-                // Pump the sync request channel from this std thread
-                // (no tokio context → recv won't panic). Each request
-                // is dispatched as an async task on `rt`; the task
-                // awaits the RPC and sync-sends the response back to
-                // the caller. Multiple in-flight requests run
-                // concurrently on the runtime's worker.
+                // Each request runs as its own task, so fetches overlap.
                 while let Ok(req) = req_rx.recv() {
                     let mut client = client.clone();
                     rt.spawn(async move {
-                        let result = client
-                            .get_masking_package(Request::new(MaskingPackageRequest {
-                                num_vars: req.num_vars,
-                            }))
-                            .await
-                            .map_err(status_to_err)
-                            .map(|r| r.into_inner().package_uncompressed);
-                        let _ = req.resp.send(result);
+                        let timed_out = || AegonError::Config("masking request timed out".into());
+                        match req {
+                            ClientRequest::Fetch { num_vars, resp } => {
+                                let call = client.get_masking_package(Request::new(
+                                    MaskingPackageRequest { num_vars },
+                                ));
+                                let result = match tokio::time::timeout(FETCH_TIMEOUT, call).await {
+                                    Ok(r) => r
+                                        .map_err(status_to_err)
+                                        .map(|r| r.into_inner().package_uncompressed),
+                                    Err(_) => Err(timed_out()),
+                                };
+                                let _ = resp.send(result);
+                            }
+                            ClientRequest::Info { resp } => {
+                                let call = client.info(Request::new(InfoRequest {}));
+                                let result = match tokio::time::timeout(FETCH_TIMEOUT, call).await {
+                                    Ok(r) => r.map_err(status_to_err).map(|r| r.into_inner()),
+                                    Err(_) => Err(timed_out()),
+                                };
+                                let _ = resp.send(result);
+                            }
+                        }
                     });
                 }
-                // Sender dropped → shutdown. Drop rt to stop the runtime.
                 drop(rt);
             })
             .map_err(|e| AegonError::Config(format!("spawn masking worker: {e}")))?;
@@ -354,8 +354,8 @@ where
                 ))
             }
         }
-
         Ok(Self {
+            endpoint,
             tx: req_tx,
             _worker: Arc::new(MaskingWorker {
                 handle: Some(handle),
@@ -364,23 +364,36 @@ where
         })
     }
 
-    /// Fetch one pre-built masking package for `num_vars` from the
-    /// server. Safe to call from any thread — including tokio runtime
-    /// workers, tokio blocking pool, and rayon workers — because the
-    /// underlying RPC runs on the dedicated worker thread, never on
-    /// the caller's thread.
+    /// The endpoint this client is connected to.
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    /// Fetch one pre-built package for a `num_vars`-variable opening.
     pub fn fetch_package(&self, num_vars: usize) -> Result<P::MaskingPackage, AegonError> {
-        let (resp_tx, resp_rx) = std::sync::mpsc::sync_channel::<FetchResponse>(1);
+        let (resp, rx) = std::sync::mpsc::sync_channel(1);
         self.tx
-            .send(FetchRequest {
+            .send(ClientRequest::Fetch {
                 num_vars: num_vars as u32,
-                resp: resp_tx,
+                resp,
             })
             .map_err(|_| AegonError::Config("masking worker has stopped".into()))?;
-        let bytes = resp_rx
+        let bytes = rx
             .recv()
             .map_err(|_| AegonError::Config("masking response channel dropped".into()))??;
         decode::<P::MaskingPackage>(&bytes)
+    }
+
+    /// The server's `(num_vars, srs_id)`.
+    pub fn info(&self) -> Result<(usize, String), AegonError> {
+        let (resp, rx) = std::sync::mpsc::sync_channel(1);
+        self.tx
+            .send(ClientRequest::Info { resp })
+            .map_err(|_| AegonError::Config("masking worker has stopped".into()))?;
+        let info = rx
+            .recv()
+            .map_err(|_| AegonError::Config("masking response channel dropped".into()))??;
+        Ok((info.num_vars as usize, info.srs_id))
     }
 }
 
@@ -391,6 +404,7 @@ where
 {
     fn clone(&self) -> Self {
         Self {
+            endpoint: self.endpoint.clone(),
             tx: self.tx.clone(),
             _worker: Arc::clone(&self._worker),
             _e: std::marker::PhantomData,
@@ -399,27 +413,15 @@ where
 }
 
 // ---------- MaskingSource trait ---------------------------------------
-//
-// Unified interface over (a) the remote gRPC client used by cluster
-// shards and (b) the in-process pool used by tests / single-shard
-// in-process bench binaries. Aegon stores `Arc<dyn MaskingSource>`
-// and asks the source for a package on every value-side opening.
 
-/// A source of pre-built [`P::MaskingPackage`]s. Implementations:
-/// - [`MaskingClient`]: fetches one package per RPC from a remote
-///   masking server (cluster path).
-/// - [`MaskingPool`]: pops one package from an in-process queue
-///   filled by background producer threads (tests + small-regime
-///   in-process bench path).
+/// A source of [`P::MaskingPackage`]s. [`Aegon`](crate::Aegon) asks its
+/// source for one package per value-side opening.
 pub trait MaskingSource<E, P>: Send + Sync
 where
     E: Pairing,
     P: AegonPcs<E>,
 {
-    /// Fetch one masking package. `num_vars` must match the
-    /// `log_capacity` the source was built for; mismatched values are
-    /// rejected by remote servers and ignored by the local pool (which
-    /// is sized at construction time).
+    /// Fetch one masking package for a `num_vars`-variable opening.
     fn fetch_package(&self, num_vars: usize) -> Result<P::MaskingPackage, AegonError>;
 }
 
@@ -434,96 +436,305 @@ where
     }
 }
 
-// ---------- MaskingClientPool (round-robin over many servers) ---------
-//
-// One shard backed by a single remote masking server caps at that
-// server's per-package generation rate (~120 pkg/s for nv=27/k=9,
-// ~185 pkg/s for nv=22/k=7). The small/medium regimes use only 1-2
-// shards, so per-shard masking assignment can't spread load across
-// more than 1-2 servers, which means provisioning extra masking VMs
-// is wasted unless we round-robin requests across them at the shard.
-//
-// `MaskingClientPool` wraps `Vec<MaskingClient>` and a shared atomic
-// cursor: every `fetch_package` increments the cursor and dispatches
-// to `clients[cursor % N]`. Concurrent calls race on the cursor (this
-// is fine — `Ordering::Relaxed` is enough because we only care that
-// the increment is atomic, not its global ordering). Under a uniform
-// arrival rate this gives even load across all N servers; under a
-// burst it still spreads cleanly because every individual fetch picks
-// the next slot.
-/// A round-robin pool of [`MaskingClient`]s.
+// ---------- MaskingSet (on-demand masking servers) ---------------------
+
+struct Member<E: Pairing, P: AegonPcs<E>> {
+    client: MaskingClient<E, P>,
+    failures: AtomicU32,
+}
+
+/// Counters of where a [`MaskingSet`]'s packages came from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MaskingStats {
+    /// Packages served by masking servers.
+    pub remote: u64,
+    /// Packages generated inline (no masking server attached, or none
+    /// answered).
+    pub inline: u64,
+}
+
+/// Masking servers on demand: a set of remote masking servers that can be
+/// attached and detached while the dictionary is serving.
 ///
-/// Each `fetch_package` call takes the next server in sequence, so a
-/// shard's masking throughput scales with the size of the pool rather
-/// than with any single server.
-pub struct MaskingClientPool<E, P>
+/// * Packages are drawn from the members round-robin.
+/// * A member that fails [`MAX_CONSECUTIVE_FAILURES`] times in a row (for
+///   example because its machine was removed) is dropped.
+/// * With no member, or when every member fails, the package is generated
+///   inline on the caller's thread: lookups still succeed, they just pay
+///   the masking cost themselves.
+/// * [`Self::attach`] checks the server's `num_vars` and SRS id first, so a
+///   server built for another SRS is refused rather than producing
+///   openings that do not verify.
+pub struct MaskingSet<E, P>
 where
     E: Pairing,
     P: AegonPcs<E>,
 {
-    clients: Vec<MaskingClient<E, P>>,
-    cursor: Arc<std::sync::atomic::AtomicUsize>,
+    members: RwLock<Vec<Arc<Member<E, P>>>>,
+    cursor: AtomicUsize,
+    prover_param: Arc<P::ProverParam>,
+    num_vars: usize,
+    srs_id: String,
+    remote: AtomicU64,
+    inline: AtomicU64,
 }
 
-impl<E, P> MaskingClientPool<E, P>
+impl<E, P> MaskingSet<E, P>
 where
     E: Pairing,
     P: AegonPcs<E>,
     P::MaskingPackage: CanonicalDeserialize,
 {
-    /// Connect to every endpoint in `endpoints` and wrap the resulting
-    /// clients in a round-robin pool. Returns an error if any
-    /// individual connection fails (we don't degrade silently — the
-    /// caller asked for N servers).
-    pub fn connect_all(endpoints: &[String]) -> Result<Self, AegonError> {
-        if endpoints.is_empty() {
-            return Err(AegonError::Config(
-                "MaskingClientPool::connect_all: endpoints is empty".into(),
-            ));
-        }
-        let mut clients = Vec::with_capacity(endpoints.len());
-        for ep in endpoints {
-            clients.push(MaskingClient::<E, P>::connect(ep.clone())?);
-        }
-        Ok(Self {
-            clients,
-            cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        })
-    }
-
-    /// Fetch one precomputed masking package for a `num_vars`-variable
-    /// opening, from the next server in the rotation.
-    pub fn fetch_package(&self, num_vars: usize) -> Result<P::MaskingPackage, AegonError> {
-        let i = self
-            .cursor
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            % self.clients.len();
-        self.clients[i].fetch_package(num_vars)
-    }
-}
-
-impl<E, P> Clone for MaskingClientPool<E, P>
-where
-    E: Pairing,
-    P: AegonPcs<E>,
-{
-    fn clone(&self) -> Self {
+    /// An empty set for a dictionary with `num_vars` variables whose
+    /// verifier key has id `srs_id` ([`crate::srs::srs_id`]).
+    /// `prover_param` is used for inline generation.
+    pub fn new(prover_param: Arc<P::ProverParam>, num_vars: usize, srs_id: String) -> Self {
         Self {
-            clients: self.clients.clone(),
-            cursor: Arc::clone(&self.cursor),
+            members: RwLock::new(Vec::new()),
+            cursor: AtomicUsize::new(0),
+            prover_param,
+            num_vars,
+            srs_id,
+            remote: AtomicU64::new(0),
+            inline: AtomicU64::new(0),
         }
+    }
+
+    /// Connect to the masking server at `endpoint` and add it, after
+    /// checking it serves this dictionary's `num_vars` and SRS. Attaching
+    /// an endpoint that is already a member is a no-op. Blocks while
+    /// connecting; call from a blocking context.
+    pub fn attach(&self, endpoint: &str) -> Result<(), AegonError> {
+        if self.endpoints().iter().any(|e| e == endpoint) {
+            return Ok(());
+        }
+        let client = MaskingClient::<E, P>::connect(endpoint)?;
+        let (num_vars, srs_id) = client.info()?;
+        if num_vars != self.num_vars || srs_id != self.srs_id {
+            return Err(AegonError::Config(format!(
+                "masking server {endpoint} serves num_vars={num_vars} srs={srs_id}, \
+                 this dictionary needs num_vars={} srs={}",
+                self.num_vars, self.srs_id
+            )));
+        }
+        let mut members = self.members.write().expect("masking set poisoned");
+        if !members.iter().any(|m| m.client.endpoint() == endpoint) {
+            members.push(Arc::new(Member {
+                client,
+                failures: AtomicU32::new(0),
+            }));
+        }
+        Ok(())
+    }
+
+    /// Remove `endpoint`. Returns whether it was a member. Packages already
+    /// being fetched from it complete normally.
+    pub fn detach(&self, endpoint: &str) -> bool {
+        let mut members = self.members.write().expect("masking set poisoned");
+        let before = members.len();
+        members.retain(|m| m.client.endpoint() != endpoint);
+        members.len() != before
+    }
+
+    /// The current members' endpoints.
+    pub fn endpoints(&self) -> Vec<String> {
+        self.members
+            .read()
+            .expect("masking set poisoned")
+            .iter()
+            .map(|m| m.client.endpoint().to_string())
+            .collect()
+    }
+
+    /// Where packages have come from so far.
+    pub fn stats(&self) -> MaskingStats {
+        MaskingStats {
+            remote: self.remote.load(Ordering::Relaxed),
+            inline: self.inline.load(Ordering::Relaxed),
+        }
+    }
+
+    /// One package: from the next member that answers, else inline.
+    pub fn fetch_package(&self, num_vars: usize) -> Result<P::MaskingPackage, AegonError> {
+        let members: Vec<Arc<Member<E, P>>> =
+            self.members.read().expect("masking set poisoned").clone();
+        for _ in 0..members.len() {
+            let i = self.cursor.fetch_add(1, Ordering::Relaxed) % members.len();
+            let m = &members[i];
+            match m.client.fetch_package(num_vars) {
+                Ok(pkg) => {
+                    m.failures.store(0, Ordering::Relaxed);
+                    self.remote.fetch_add(1, Ordering::Relaxed);
+                    return Ok(pkg);
+                }
+                Err(e) => {
+                    let n = m.failures.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n >= MAX_CONSECUTIVE_FAILURES && self.detach(m.client.endpoint()) {
+                        eprintln!(
+                            "masking: dropped {} after {n} consecutive failures ({e})",
+                            m.client.endpoint()
+                        );
+                    }
+                }
+            }
+        }
+        self.inline.fetch_add(1, Ordering::Relaxed);
+        <P as aegon_crypto::pcs::PolynomialCommitmentScheme<E>>::generate_masking_package(
+            self.prover_param.as_ref(),
+            num_vars,
+        )
+        .map_err(AegonError::from)
     }
 }
 
-impl<E, P> MaskingSource<E, P> for MaskingClientPool<E, P>
+impl<E, P> MaskingSource<E, P> for MaskingSet<E, P>
 where
     E: Pairing + Send + Sync,
     P: AegonPcs<E> + Send + Sync,
+    P::ProverParam: Send + Sync,
     P::MaskingPackage: CanonicalDeserialize,
 {
     fn fetch_package(&self, num_vars: usize) -> Result<P::MaskingPackage, AegonError> {
-        MaskingClientPool::fetch_package(self, num_vars)
+        MaskingSet::fetch_package(self, num_vars)
     }
+}
+
+// ---------- MaskingControl: attach / detach at runtime ------------------
+
+struct ControlService<E: Pairing, P: AegonPcs<E>> {
+    set: Arc<MaskingSet<E, P>>,
+}
+
+impl<E: Pairing, P: AegonPcs<E>> ControlService<E, P>
+where
+    P::MaskingPackage: CanonicalDeserialize,
+{
+    fn response(&self) -> ControlResponse {
+        let stats = self.set.stats();
+        ControlResponse {
+            endpoints: self.set.endpoints(),
+            remote_packages: stats.remote,
+            inline_packages: stats.inline,
+        }
+    }
+}
+
+#[tonic::async_trait]
+impl<E, P> MaskingControl for ControlService<E, P>
+where
+    E: Pairing + Send + Sync + 'static,
+    P: AegonPcs<E> + Send + Sync + 'static,
+    P::ProverParam: Send + Sync,
+    P::MaskingPackage: CanonicalDeserialize,
+{
+    async fn attach(
+        &self,
+        req: Request<ControlRequest>,
+    ) -> Result<Response<ControlResponse>, Status> {
+        let endpoint = req.into_inner().endpoint;
+        let set = Arc::clone(&self.set);
+        tokio::task::spawn_blocking(move || set.attach(&endpoint))
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?
+            .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        Ok(Response::new(self.response()))
+    }
+
+    async fn detach(
+        &self,
+        req: Request<ControlRequest>,
+    ) -> Result<Response<ControlResponse>, Status> {
+        self.set.detach(&req.into_inner().endpoint);
+        Ok(Response::new(self.response()))
+    }
+
+    async fn list(&self, _: Request<ListRequest>) -> Result<Response<ControlResponse>, Status> {
+        Ok(Response::new(self.response()))
+    }
+}
+
+/// Serve the `MaskingControl` service for `set` on `addr`, so masking
+/// servers can be attached and detached while the dictionary runs.
+pub async fn serve_control<E, P>(
+    set: Arc<MaskingSet<E, P>>,
+    addr: std::net::SocketAddr,
+) -> Result<(), tonic::transport::Error>
+where
+    E: Pairing + Send + Sync + 'static,
+    P: AegonPcs<E> + Send + Sync + 'static,
+    P::ProverParam: Send + Sync,
+    P::MaskingPackage: CanonicalDeserialize,
+{
+    Server::builder()
+        .add_service(MaskingControlServer::new(ControlService { set }))
+        .serve(addr)
+        .await
+}
+
+async fn control_client(
+    control: &str,
+) -> Result<MaskingControlClient<tonic::transport::Channel>, AegonError> {
+    MaskingControlClient::connect(control.to_string())
+        .await
+        .map_err(|e| AegonError::Config(format!("masking control connect '{control}': {e}")))
+}
+
+/// A dictionary's masking servers and package counters, as reported by
+/// its control service.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ControlState {
+    /// Attached masking servers.
+    pub endpoints: Vec<String>,
+    /// Where its packages have come from.
+    pub stats: MaskingStats,
+}
+
+impl From<ControlResponse> for ControlState {
+    fn from(r: ControlResponse) -> Self {
+        Self {
+            endpoints: r.endpoints,
+            stats: MaskingStats {
+                remote: r.remote_packages,
+                inline: r.inline_packages,
+            },
+        }
+    }
+}
+
+/// Ask the dictionary whose control service is at `control` to attach the
+/// masking server at `masking`.
+pub async fn attach(control: &str, masking: &str) -> Result<ControlState, AegonError> {
+    let r = control_client(control)
+        .await?
+        .attach(ControlRequest {
+            endpoint: masking.to_string(),
+        })
+        .await
+        .map_err(status_to_err)?;
+    Ok(r.into_inner().into())
+}
+
+/// Ask the dictionary whose control service is at `control` to detach the
+/// masking server at `masking`.
+pub async fn detach(control: &str, masking: &str) -> Result<ControlState, AegonError> {
+    let r = control_client(control)
+        .await?
+        .detach(ControlRequest {
+            endpoint: masking.to_string(),
+        })
+        .await
+        .map_err(status_to_err)?;
+    Ok(r.into_inner().into())
+}
+
+/// The masking servers attached to the dictionary at `control`.
+pub async fn list(control: &str) -> Result<ControlState, AegonError> {
+    let r = control_client(control)
+        .await?
+        .list(ListRequest {})
+        .await
+        .map_err(status_to_err)?;
+    Ok(r.into_inner().into())
 }
 
 // ---------- MaskingPool (in-process source) ---------------------------
@@ -533,10 +744,7 @@ where
 /// transport entirely — `fetch_package` does a sync `recv()` on a
 /// `std::sync::mpsc` channel filled by background producer threads.
 ///
-/// Use this when Aegon runs in the same process as its callers
-/// (tests, small-regime in-process bench binaries, dev tools). Cluster
-/// shards use [`MaskingClient`] against the dedicated masking VM
-/// instead.
+/// [`Aegon`](crate::Aegon) installs one by default in hiding mode.
 pub struct MaskingPool<E, P>
 where
     E: Pairing,

@@ -23,16 +23,10 @@
 
 pub mod audit;
 pub mod audit_fs;
-/// Partitioning the shard set into independent Fiat-Shamir chains.
-pub mod chain_groups;
 pub mod config;
 pub mod consistency;
-pub mod coordinator_grpc;
-pub mod db;
-pub mod distributed_srs;
 /// The engine's error type.
 pub mod error;
-pub(crate) mod fs;
 pub mod hash;
 pub mod instrument;
 /// IVC (Nova) auditing — fold the per-epoch invariance check into a
@@ -42,9 +36,9 @@ pub mod ivc;
 pub mod masking;
 pub mod presets;
 pub mod server;
-pub mod shard_grpc;
-pub mod sharded;
 pub mod sigma;
+/// Reading and writing a serialized SRS.
+pub mod srs;
 #[cfg(feature = "tracing_instrument")]
 pub mod tracing_init;
 /// Shared wire and state types (labels, values, epoch commitments).
@@ -55,13 +49,10 @@ pub mod vkd;
 
 pub use audit::verify_invariance;
 pub use audit_fs::{AuditFs, AuditFsHooks};
-pub use chain_groups::GroupPlan;
 pub use config::{
-    shard_log_capacity_for_two_layer, shard_log_capacity_from_true, true_log_capacity_from_shard,
     AegonConfig, VerifierContext, LOG2_OVER_PROVISIONING_FACTOR, OVER_PROVISIONING_FACTOR,
 };
 pub use consistency::verify_consistency;
-pub use db::DbSource;
 pub use error::AegonError;
 pub use hash::{
     EcVrfHash, HashSuite, Sha256Hash, VrfProver, VrfVerifier, VrfVerifyError, BENCH_VRF_SEED,
@@ -69,22 +60,8 @@ pub use hash::{
 };
 pub use presets::optimal_kzh_k;
 pub use server::Aegon;
-pub use sharded::{
-    build_merkle_path, build_merkle_root_and_paths, merkle_root, probe_at,
-    rederive_sharded_fs_scalars, verify_lookup_history, verify_lookup_label_history,
-    verify_lookup_label_two_layer, verify_lookup_value, verify_merkle_path,
-    verify_sharded_consistency_two_layer, verify_sharded_invariance,
-    verify_sharded_lookup_two_layer, EpochDigest, FreshnessAttestation, FreshnessAttestationLabel,
-    LabelSlot, LiveProbeOpening, ShardRoutingProbe, ShardSlotProbe, ShardSlotRandPair,
-    ShardTransport, ShardedAegon, ShardedAegonConfig, ShardedAegonConfigBuilder,
-    ShardedConsistencyProofTwoLayer, ShardedEpochCommitment, ShardedLabelHistory,
-    ShardedLabelProofTwoLayer, ShardedLookupProofTwoLayer, ShardedValueHistory, ShardedValueProof,
-    ShardedVerifierContext, SrsSource, StoredLabelPlacement, StoredProbeOpening,
-    StoredValueHistoryEntry, VerifiedLookupHistory, VerifiedLookupLabelHistory, HISTORY_WINDOW,
-};
 pub use sigma::BlindingEqProof;
 pub use types::{
-    AegonPcs, AuditState, ConsistencyProof, EpochCommitment, HistoryOpeningEntry, HistoryOpenings,
-    Label, LookupProof, RandPair, ShardedAuditState, Value, ValueChangeEntry,
+    AegonPcs, AuditState, ConsistencyProof, EpochCommitment, Label, LookupProof, RandPair, Value,
 };
 pub use verify::verify_lookup;

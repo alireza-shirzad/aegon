@@ -14,28 +14,28 @@
 //! ```
 //!
 //! `state_digest` is [`poseidon_state_digest`] over the epoch's
-//! per-shard commitment tuple. It is the hinge of the whole design:
+//! per-tuple commitment tuple. It is the hinge of the whole design:
 //! it lets a verifier holding the *concrete* commitments for some
 //! epoch decide whether the recursive proof is talking about that
-//! epoch, without the circuit ever seeing a Merkle root.
+//! epoch.
 //!
 //! One step proves the transition `n -> n+1`:
 //!
-//! 1. `Poseidon(prev.per_shard) == z_in.state_digest`. Without this
+//! 1. `Poseidon(prev.per_tuple) == z_in.state_digest`. Without this
 //!    the prover could feed in a `prev` unrelated to the history it
 //!    has been folding, and the chain would prove nothing.
 //! 2. Re-derive `r_index'` and `r_value'` by Fiat–Shamir over *all*
-//!    shards' new data commitments, chained from `z_in.r_*`. This is
+//!    tuples' new data commitments, chained from `z_in.r_*`. This is
 //!    the step that makes the proof meaningful: a server that could
 //!    choose `r` after seeing the commitments could satisfy the chain
 //!    equation with forged polynomials.
-//! 3. Per shard: the index-chain group equality, and the value-chain
+//! 3. Per tuple: the index-chain group equality, and the value-chain
 //!    residue plus its Schnorr blinding-equality proof (paper §7).
-//! 4. `z_out = [ epoch+1, r_index', r_value', Poseidon(next.per_shard) ]`.
+//! 4. `z_out = [ epoch+1, r_index', r_value', Poseidon(next.per_tuple) ]`.
 //!
 //! ## Cost
 //!
-//! Per shard: three 128-bit variable-base scalar multiplications
+//! Per tuple: three 128-bit variable-base scalar multiplications
 //! (`r_index'·Δ`, `r_value'·Δ`, `e·D`) and one full-width one
 //! (`s·h`), plus a handful of complete additions and one Poseidon
 //! permutation for `e`. Everything is native field arithmetic — see
@@ -43,7 +43,7 @@
 //!
 //! ## Edge cases that are *not* edge cases here
 //!
-//! * **A shard with no updates.** Then `Δ = O`, the identity. This is
+//! * **A tuple with no updates.** Then `Δ = O`, the identity. This is
 //!   the common case, not a corner case, and Nova's `scalar_mul`
 //!   handles an identity base correctly: the incomplete-addition
 //!   witness path guards its divisions, and the final result is
@@ -72,7 +72,7 @@ use nova_snark::{
 };
 
 use super::bridge::{ark_g1_to_coords, CircuitField, PointCoords, PointEngine};
-use super::fs_poseidon::{domain, FsParams, ShardCommitments, CHALLENGE_BITS, DIGEST_BITS};
+use super::fs_poseidon::{domain, EpochPoints, FsParams, CHALLENGE_BITS, DIGEST_BITS};
 
 /// Bit width of a Schnorr response `s`. Full `Fr` width — unlike the
 /// Fiat–Shamir challenges, `s` is a prover-supplied field element and
@@ -92,16 +92,16 @@ pub use super::fs_poseidon::SigmaWitness;
 /// Everything one folding step needs beyond the public state.
 ///
 /// All of it is already public in
-/// [`ShardedEpochCommitment`](crate::ShardedEpochCommitment) —
+/// [`EpochCommitment`](crate::EpochCommitment) —
 /// including the Schnorr proofs — so producing this witness requires
 /// no server secrets. It is a *circuit* witness, not a secret.
 #[derive(Clone, Debug)]
 pub struct AuditStepWitness {
-    /// Epoch `n` per-shard commitments, in shard-id order.
-    pub prev: Vec<ShardCommitments>,
-    /// Epoch `n+1` per-shard commitments, in shard-id order.
-    pub next: Vec<ShardCommitments>,
-    /// One value-chain Schnorr proof per shard.
+    /// Epoch `n` per-tuple commitments, in tuple order.
+    pub prev: Vec<EpochPoints>,
+    /// Epoch `n+1` per-tuple commitments, in tuple order.
+    pub next: Vec<EpochPoints>,
+    /// One value-chain Schnorr proof per tuple.
     pub sigma: Vec<SigmaWitness>,
 }
 
@@ -109,19 +109,19 @@ impl AuditStepWitness {
     /// A shape-only placeholder. Used when synthesizing the circuit
     /// for `PublicParams::setup`, where no real witness exists yet.
     /// The R1CS shape does not depend on the values, only on
-    /// `n_shards`, so this produces exactly the circuit that the real
+    /// `width`, so this produces exactly the circuit that the real
     /// witness will later satisfy.
-    pub fn placeholder(n_shards: usize) -> Self {
-        let ident = ShardCommitments {
+    pub fn placeholder(width: usize) -> Self {
+        let ident = EpochPoints {
             index: ArkG1Affine::identity(),
             value: ArkG1Affine::identity(),
             rand_index: ArkG1Affine::identity(),
             rand_value: ArkG1Affine::identity(),
         };
         Self {
-            prev: vec![ident; n_shards],
-            next: vec![ident; n_shards],
-            sigma: vec![SigmaWitness::default(); n_shards],
+            prev: vec![ident; width],
+            next: vec![ident; width],
+            sigma: vec![SigmaWitness::default(); width],
         }
     }
 }
@@ -256,7 +256,7 @@ impl StepCircuit<CircuitField> for AuditStepCircuit {
         cs: &mut CS,
         z: &[AllocatedNum<CircuitField>],
     ) -> Result<Vec<AllocatedNum<CircuitField>>, SynthesisError> {
-        let n = self.params.n_shards;
+        let n = self.params.width;
         let w = self
             .witness
             .clone()
@@ -274,17 +274,17 @@ impl StepCircuit<CircuitField> for AuditStepCircuit {
             &CircuitField::from(self.params.num_vars as u64),
         )?;
         let ns_c = alloc_constant(
-            cs.namespace(|| "const n_shards"),
+            cs.namespace(|| "const width"),
             &CircuitField::from(n as u64),
         )?;
 
         // ---- allocate the epoch's commitments ----------------------
-        let alloc_shards =
+        let alloc_tuples =
             |cs: &mut CS,
              tag: &str,
-             shards: &[ShardCommitments]|
+             tuples: &[EpochPoints]|
              -> Result<Vec<[AllocatedPoint<PointEngine>; 4]>, SynthesisError> {
-                shards
+                tuples
                     .iter()
                     .enumerate()
                     .map(|(j, s)| {
@@ -293,7 +293,7 @@ impl StepCircuit<CircuitField> for AuditStepCircuit {
                         let mut out = Vec::with_capacity(4);
                         for (p, name) in pts.iter().zip(names) {
                             out.push(alloc_point(
-                                cs.namespace(|| format!("{tag} shard {j} {name}")),
+                                cs.namespace(|| format!("{tag} tuple {j} {name}")),
                                 ark_g1_to_coords(p),
                             )?);
                         }
@@ -306,8 +306,8 @@ impl StepCircuit<CircuitField> for AuditStepCircuit {
                     })
                     .collect()
             };
-        let prev = alloc_shards(cs, "prev", &w.prev)?;
-        let next = alloc_shards(cs, "next", &w.next)?;
+        let prev = alloc_tuples(cs, "prev", &w.prev)?;
+        let next = alloc_tuples(cs, "next", &w.next)?;
 
         // ---- (1) prev must match the folded state digest -----------
         let prev_digest = {
@@ -319,8 +319,8 @@ impl StepCircuit<CircuitField> for AuditStepCircuit {
             ro.absorb(&d);
             ro.absorb(&nv_c);
             ro.absorb(&ns_c);
-            for shard in &prev {
-                for p in shard.iter() {
+            for tuple in &prev {
+                for p in tuple.iter() {
                     absorb_point(&mut ro, p);
                 }
             }
@@ -335,7 +335,7 @@ impl StepCircuit<CircuitField> for AuditStepCircuit {
         );
 
         // ---- (2) re-derive the chain scalars -----------------------
-        // Absorbs every shard's NEW data commitment, in shard-id
+        // Absorbs every tuple's NEW data commitment, in tuple-id
         // order, chained from the previous epoch's scalar. This is
         // what pins `r` to the commitments instead of letting the
         // server choose it.
@@ -357,8 +357,8 @@ impl StepCircuit<CircuitField> for AuditStepCircuit {
             ro.absorb(&nv_c);
             ro.absorb(&ns_c);
             ro.absorb(prev_r);
-            for shard in &next {
-                absorb_point(&mut ro, &shard[slot]);
+            for tuple in &next {
+                absorb_point(&mut ro, &tuple[slot]);
             }
             let bits = ro.squeeze(
                 cs.namespace(|| format!("squeeze {tag}")),
@@ -383,7 +383,7 @@ impl StepCircuit<CircuitField> for AuditStepCircuit {
             )?
         };
 
-        // ---- (3) per-shard chain checks ----------------------------
+        // ---- (3) per-tuple chain checks ----------------------------
         for j in 0..n {
             let (p_index, p_value, p_rand_index, p_rand_value) =
                 (&prev[j][0], &prev[j][1], &prev[j][2], &prev[j][3]);
@@ -445,9 +445,9 @@ impl StepCircuit<CircuitField> for AuditStepCircuit {
                     cs.namespace(|| format!("s{j} const dom sigma")),
                     &CircuitField::from(domain::SIGMA_CHALLENGE),
                 )?;
-                // Per-shard transcript: binds the polynomial width
-                // but not the shard count — `r_value` already binds
-                // every shard. Matches `poseidon_sigma_challenge`.
+                // Per-tuple transcript: binds the polynomial width
+                // but not the tuple count — `r_value` already binds
+                // every tuple. Matches `poseidon_sigma_challenge`.
                 ro.absorb(&d);
                 ro.absorb(&nv_c);
                 for p in [p_value, n_value, p_rand_value, n_rand_value] {
@@ -484,8 +484,8 @@ impl StepCircuit<CircuitField> for AuditStepCircuit {
             ro.absorb(&d);
             ro.absorb(&nv_c);
             ro.absorb(&ns_c);
-            for shard in &next {
-                for p in shard.iter() {
+            for tuple in &next {
+                for p in tuple.iter() {
                     absorb_point(&mut ro, p);
                 }
             }
@@ -544,7 +544,7 @@ mod tests {
 
     fn z_in_for(
         p: FsParams,
-        prev: &[ShardCommitments],
+        prev: &[EpochPoints],
         ri: ArkFr,
         rv: ArkFr,
         epoch: u64,
@@ -567,7 +567,7 @@ mod tests {
         let mut r = rng(0xA1);
         let p = params(2);
         let h = test_h();
-        let prev = genesis(p.n_shards);
+        let prev = genesis(p.width);
         let zero = ArkFr::from(0u64);
         let t = honest_transition(p, h, &prev, zero, zero, &mut r, true);
 
@@ -590,15 +590,11 @@ mod tests {
             out[Z_DIGEST],
             poseidon_state_digest(&ro_constants(), p, &t.next)
         );
-        println!(
-            "n_shards={} constraints={}",
-            p.n_shards,
-            cs.num_constraints()
-        );
+        println!("width={} constraints={}", p.width, cs.num_constraints());
     }
 
-    /// A shard with no updates makes every delta the identity. This
-    /// is the *common* case in production (most shards see no
+    /// A tuple with no updates makes every delta the identity. This
+    /// is the *common* case in production (most tuples see no
     /// activity in a given epoch), so it must be satisfiable, not
     /// merely non-crashing.
     #[test]
@@ -606,7 +602,7 @@ mod tests {
         let mut r = rng(0xA2);
         let p = params(2);
         let h = test_h();
-        let prev = random_epoch(p.n_shards, &mut r);
+        let prev = random_epoch(p.width, &mut r);
         let (ri, rv) = (ArkFr::from(5u64), ArkFr::from(6u64));
         let t = honest_transition(p, h, &prev, ri, rv, &mut r, false);
         let w = AuditStepWitness {
@@ -629,7 +625,7 @@ mod tests {
         let mut r = rng(0xA3);
         let p = params(1);
         let h = test_h();
-        let prev = genesis(p.n_shards);
+        let prev = genesis(p.width);
         let zero = ArkFr::from(0u64);
         let t = honest_transition(p, h, &prev, zero, zero, &mut r, false);
         let w = AuditStepWitness {
@@ -655,7 +651,7 @@ mod tests {
         let mut r = rng(0xB0);
         let p = params(2);
         let h = test_h();
-        let prev = random_epoch(p.n_shards, &mut r);
+        let prev = random_epoch(p.width, &mut r);
         let (ri, rv) = (ArkFr::from(11u64), ArkFr::from(12u64));
         let t = honest_transition(p, h, &prev, ri, rv, &mut r, true);
         let mut w = AuditStepWitness {
@@ -720,14 +716,14 @@ mod tests {
         }));
     }
 
-    /// Shard order is part of the statement: swapping two shards'
+    /// Tuple order is part of the statement: swapping two tuples'
     /// commitments must not verify.
     #[test]
-    fn rejects_swapped_shards() {
+    fn rejects_swapped_tuples() {
         assert!(!tampered(|w, _r| w.next.swap(0, 1)));
     }
 
-    /// Constraint count should scale linearly in the shard count and
+    /// Constraint count should scale linearly in the tuple count and
     /// stay in the range the design targets. Guards against a
     /// refactor accidentally introducing non-native arithmetic, which
     /// would blow this up by orders of magnitude.
@@ -749,13 +745,13 @@ mod tests {
             let (cs, _) = synth(p, h, w, z_in_for(p, &t.prev, zero, zero, 0));
             assert!(cs.is_satisfied());
             counts.push(cs.num_constraints());
-            println!("n_shards={n} constraints={}", cs.num_constraints());
+            println!("width={n} constraints={}", cs.num_constraints());
         }
-        let per_shard = (counts[2] - counts[1]) / 2;
-        println!("marginal constraints/shard = {per_shard}");
+        let per_tuple = (counts[2] - counts[1]) / 2;
+        println!("marginal constraints/tuple = {per_tuple}");
         assert!(
-            (5_000..40_000).contains(&per_shard),
-            "per-shard cost {per_shard} outside the expected native-arithmetic range; \
+            (5_000..40_000).contains(&per_tuple),
+            "per-tuple cost {per_tuple} outside the expected native-arithmetic range; \
              a non-native fallback may have crept in"
         );
     }

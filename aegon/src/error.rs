@@ -7,7 +7,7 @@ use thiserror::Error;
 
 /// Everything that can go wrong inside the Aegon engine.
 ///
-/// Server, shard, and verifier paths all funnel into this one type;
+/// Server and verifier paths all funnel into this one type;
 /// the `Display` text on each variant is what surfaces over gRPC.
 #[derive(Debug, Error)]
 pub enum AegonError {

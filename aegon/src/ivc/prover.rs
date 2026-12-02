@@ -9,9 +9,9 @@
 //! ## Who runs this
 //!
 //! Anyone. Every input the folding step consumes — the four
-//! commitments per shard *and* each shard's Schnorr blinding-equality
+//! commitments per tuple *and* each tuple's Schnorr blinding-equality
 //! proof — is already published in
-//! [`ShardedEpochCommitment`](crate::ShardedEpochCommitment).
+//! [`EpochCommitment`](crate::EpochCommitment).
 //! No server secret is involved, so the IVC prover is a detached
 //! process tailing the bulletin board, not a privileged component of
 //! the key server. A deployment can run it itself as a convenience,
@@ -53,7 +53,7 @@ pub enum TerminalSnark {
 
 use super::bridge::CircuitField;
 use super::circuit::{AuditStepCircuit, AuditStepWitness, SigmaWitness, ARITY};
-use super::fs_poseidon::{ro_constants, FsParams, ShardCommitments};
+use super::fs_poseidon::{ro_constants, EpochPoints, FsParams};
 use crate::error::AegonError;
 
 /// Primary Nova engine. Grumpkin, so the step circuit's field is
@@ -109,9 +109,9 @@ impl IvcAuditParams {
         h: ArkG1Affine,
         terminal: TerminalSnark,
     ) -> Result<Self, AegonError> {
-        if fs_params.n_shards == 0 {
+        if fs_params.width == 0 {
             return Err(AegonError::Config(
-                "IVC audit setup requires at least one shard".into(),
+                "IVC audit setup requires at least one tuple".into(),
             ));
         }
         let ro_consts = ro_constants();
@@ -183,22 +183,19 @@ pub struct IvcAuditProver {
     /// Commitments of the epoch the chain currently ends at. Kept so
     /// callers only supply the *new* epoch and cannot accidentally
     /// fold a discontinuous pair.
-    current: Vec<ShardCommitments>,
+    current: Vec<EpochPoints>,
     steps: usize,
 }
 
 impl IvcAuditProver {
     /// Start a chain at the genesis epoch.
     ///
-    /// `genesis` is epoch 0's per-shard commitments — under
+    /// `genesis` is epoch 0's per-tuple commitments — under
     /// `Server.Init` these are commitments to zero polynomials, i.e.
     /// the identity. The initial state is
     /// `z0 = [0, 0, 0, Poseidon(genesis)]`; a verifier reconstructs
     /// the same `z0` from the same public genesis commitments.
-    pub fn new(
-        params: Arc<IvcAuditParams>,
-        genesis: &[ShardCommitments],
-    ) -> Result<Self, AegonError> {
+    pub fn new(params: Arc<IvcAuditParams>, genesis: &[EpochPoints]) -> Result<Self, AegonError> {
         let z0 = super::verifier::initial_state(&params, genesis)?;
         Ok(Self {
             params,
@@ -211,19 +208,19 @@ impl IvcAuditProver {
 
     /// Fold one epoch transition into the proof.
     ///
-    /// `next` and `sigma` are the newly published epoch's per-shard
+    /// `next` and `sigma` are the newly published epoch's per-tuple
     /// commitments and value-chain Schnorr proofs. The previous epoch
     /// is whatever the chain currently ends at, so consecutive calls
     /// cannot skip an epoch.
     pub fn fold_epoch(
         &mut self,
-        next: &[ShardCommitments],
+        next: &[EpochPoints],
         sigma: &[SigmaWitness],
     ) -> Result<(), AegonError> {
-        let n = self.params.fs_params.n_shards;
+        let n = self.params.fs_params.width;
         if next.len() != n || sigma.len() != n {
             return Err(AegonError::Ivc(format!(
-                "expected {n} shards and {n} sigma proofs, got {} and {}",
+                "expected {n} tuples and {n} sigma proofs, got {} and {}",
                 next.len(),
                 sigma.len()
             )));
@@ -285,7 +282,7 @@ impl IvcAuditProver {
     }
 
     /// Commitments of the epoch the chain currently ends at.
-    pub fn current_epoch_commitments(&self) -> &[ShardCommitments] {
+    pub fn current_epoch_commitments(&self) -> &[EpochPoints] {
         &self.current
     }
 

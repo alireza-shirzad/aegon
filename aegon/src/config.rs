@@ -29,35 +29,15 @@ use ark_ec::pairing::Pairing;
 
 use super::types::AegonPcs;
 
-/// Over-provisioning factor `α`: the ratio between the underlying
-/// polynomial's hypercube size (`2^shard_log_capacity`) and the
-/// dictionary's *true* user-facing capacity. With `α = 4`, a shard's
-/// polynomial holds 4× as many slots as the dictionary will ever
-/// store entries (load factor ≤ 0.25) — open-addressing probe lengths
-/// stay short at peak fill, which keeps the per-publish KZH-k opening
-/// count bounded.
-///
-/// Standing regime sizes (all use 4× over-provisioning):
-///
-/// | regime | true dict   | total dict (= true × 4) | n_shards | per-shard log cap |
-/// |--------|-------------|-------------------------|----------|-------------------|
-/// | small  | 2²⁰ entries | 2²² slots               | 1        | 22                |
-/// | medium | 2²⁶ entries | 2²⁸ slots               | 2        | 27                |
-/// | large  | 2³² entries | 2³⁴ slots               | 128      | 27                |
-///
-/// In the two-layer routing model, `H_shard` spreads the total
-/// `OVER_PROVISIONING_FACTOR × 2^true_log_capacity` slots across
-/// `2^log_n_shards` shards, so each shard's polynomial has
-/// `log_n_shards` fewer variables than the single-shard equivalent.
-/// See [`shard_log_capacity_for_two_layer`] for the multi-shard form.
-///
-/// All sizing computations in the benches and the cluster scripts go
-/// through this constant (or [`LOG2_OVER_PROVISIONING_FACTOR`]) so a
-/// single edit retunes the whole system.
+/// Over-provisioning factor `α`: the ratio between the polynomial's
+/// hypercube size (`2^log_capacity`) and the dictionary's *true*
+/// user-facing capacity. With `α = 4` the polynomial holds 4× as many
+/// slots as the dictionary will ever store (load factor ≤ 0.25), so
+/// open-addressing probe walks stay short at peak fill.
 pub const OVER_PROVISIONING_FACTOR: usize = 4;
 
 /// `log2(OVER_PROVISIONING_FACTOR)`. Defined separately as a
-/// compile-time constant so we can do `shard_log_capacity =
+/// compile-time constant so we can do `log_capacity =
 /// true_log_capacity + LOG2_OVER_PROVISIONING_FACTOR` without runtime
 /// `ilog2` calls. The `const _:` assertion below keeps the two in
 /// sync at compile time.
@@ -69,66 +49,6 @@ const _: () = {
         "LOG2_OVER_PROVISIONING_FACTOR must equal log2(OVER_PROVISIONING_FACTOR)"
     );
 };
-
-/// Convert a dictionary's *true* (user-facing) log capacity to the
-/// corresponding *shard* (over-provisioned, hypercube) log capacity:
-/// `shard_log_capacity = true_log_capacity + LOG2_OVER_PROVISIONING_FACTOR`.
-pub const fn shard_log_capacity_from_true(true_log_capacity: usize) -> usize {
-    true_log_capacity + LOG2_OVER_PROVISIONING_FACTOR
-}
-
-/// Inverse of [`shard_log_capacity_from_true`]: derive the user-facing
-/// log capacity from the over-provisioned shard hypercube size.
-/// Saturates at 0 (a shard with `shard_log_capacity <
-/// LOG2_OVER_PROVISIONING_FACTOR` is degenerate but we don't panic).
-pub const fn true_log_capacity_from_shard(shard_log_capacity: usize) -> usize {
-    shard_log_capacity.saturating_sub(LOG2_OVER_PROVISIONING_FACTOR)
-}
-
-/// Two-layer sizing rule: pick `shard_log_capacity` given the
-/// dictionary's *true* log capacity and the number of shards
-/// (`log_n_shards = log₂(N_shards)`).
-///
-/// ```text
-/// shard_log_capacity = true_log_capacity + LOG2_OVER_PROVISIONING_FACTOR − log_n_shards
-///                    = true_log_capacity + 2 − log_n_shards               // at OPF = 4
-/// ```
-///
-/// This is the natural multi-shard extension of
-/// [`shard_log_capacity_from_true`]: total polynomial slots stay at
-/// `OVER_PROVISIONING_FACTOR × 2^true_log_capacity` (load factor
-/// `1/OVER_PROVISIONING_FACTOR`), but the slots are spread across
-/// `2^log_n_shards` shards instead of concentrated in one. Each
-/// shard's polynomial therefore has `log_n_shards` fewer variables,
-/// which is the only way to keep per-shard SRS and per-publish commit
-/// work bounded as N grows.
-///
-/// Saturates at 1 — a `log_n_shards` larger than `true_log_capacity +
-/// LOG2_OVER_PROVISIONING_FACTOR` would produce a degenerate
-/// zero-variable shard polynomial; the builder rejects that anyway
-/// (`shard_log_capacity ≥ 1`).
-///
-/// # Examples
-///
-/// Standing regimes (all OPF = 4):
-///
-/// ```text
-/// shard_log_capacity_for_two_layer(20, 0) = 20 + 2 − 0 = 22   // small   (1 shard)
-/// shard_log_capacity_for_two_layer(26, 1) = 26 + 2 − 1 = 27   // medium  (2 shards)
-/// shard_log_capacity_for_two_layer(32, 7) = 32 + 2 − 7 = 27   // large   (128 shards)
-/// ```
-pub const fn shard_log_capacity_for_two_layer(
-    true_log_capacity: usize,
-    log_n_shards: usize,
-) -> usize {
-    let total = true_log_capacity + LOG2_OVER_PROVISIONING_FACTOR;
-    let v = total.saturating_sub(log_n_shards);
-    if v == 0 {
-        1
-    } else {
-        v
-    }
-}
 
 /// Server-side configuration. Built once, consumed by `Aegon::setup`
 /// and `Aegon::init`.
@@ -219,7 +139,7 @@ impl<E: Pairing, P: AegonPcs<E>> AegonConfig<E, P> {
 /// `Aegon::verifier_context()`.
 #[derive(Debug)]
 pub struct VerifierContext<E: Pairing, P: AegonPcs<E>> {
-    /// Log2 of this shard's slot count. Must match the server's.
+    /// Log2 of the dictionary's slot count. Must match the server's.
     pub log_capacity: usize,
     /// The PCS verifier key, trimmed to `log_capacity`.
     pub verifier_param: P::VerifierParam,

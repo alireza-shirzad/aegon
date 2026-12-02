@@ -11,7 +11,7 @@
 //! That *every* epoch transition from genesis to the epoch described
 //! by `current` satisfied Aegon's invariance relation — the index
 //! chain exactly, and the value chain up to a blinding shift
-//! certified by each shard's Schnorr proof — with Fiat–Shamir
+//! certified by each tuple's Schnorr proof — with Fiat–Shamir
 //! challenges the server could not have chosen after the fact.
 //!
 //! The cost is independent of how many epochs elapsed. That is the
@@ -19,26 +19,20 @@
 //! be current. It is the "fast-forwarding via recursive proofs"
 //! scenario of the paper's §3, and it removes the standing
 //! requirement to be online every epoch that
-//! [`verify_sharded_invariance`](crate::verify_sharded_invariance)
-//! imposes.
+//! [`verify_invariance`](crate::verify_invariance) imposes.
 //!
-//! ## Why the SHA256 Merkle root never enters the circuit
+//! ## What anchors the proof to an epoch
 //!
 //! The recursive proof on its own is about a *digest*, not about any
-//! particular epoch. Step 3 below is what anchors it: the auditor
-//! already downloads the epoch's `per_shard` tuple (the ~30 KB object
-//! it downloads today), recomputes the Poseidon state digest over it,
-//! and checks that against the proof's output. Because it holds the
-//! same tuple, it can equally recompute the published SHA256 Merkle
-//! root natively — exactly as it does today, with the bulletin-board
-//! format unchanged. So SHA256, which would have dominated the
-//! circuit, stays entirely outside it.
+//! particular epoch. Step 3 below is what anchors it: the auditor holds
+//! the epoch's published commitments, recomputes the Poseidon state
+//! digest over them, and checks that against the proof's output.
 
 use nova_snark::traits::Engine;
 
 use super::bridge::CircuitField;
 use super::circuit::ARITY;
-use super::fs_poseidon::{poseidon_state_digest, ShardCommitments};
+use super::fs_poseidon::{poseidon_state_digest, EpochPoints};
 use super::prover::{AuditProof, CompressedAuditProof, CompressedVerifierKey, IvcAuditParams, E1};
 use crate::error::AegonError;
 
@@ -49,12 +43,12 @@ use crate::error::AegonError;
 /// commitments, so neither has to be trusted about it.
 pub fn initial_state(
     params: &IvcAuditParams,
-    genesis: &[ShardCommitments],
+    genesis: &[EpochPoints],
 ) -> Result<Vec<CircuitField>, AegonError> {
-    let n = params.fs_params().n_shards;
+    let n = params.fs_params().width;
     if genesis.len() != n {
         return Err(AegonError::Ivc(format!(
-            "genesis commitments cover {} shards, parameters expect {n}",
+            "genesis commitments cover {} tuples, parameters expect {n}",
             genesis.len()
         )));
     }
@@ -82,19 +76,17 @@ pub struct VerifiedAudit {
 /// 2. Check the folded epoch counter equals `num_steps` — so the
 ///    proof cannot claim more history than it folded.
 /// 3. Check the folded state digest equals the Poseidon digest of the
-///    `current` per-shard commitments the auditor holds. Without this
+///    `current` per-tuple commitments the auditor holds. Without this
 ///    the proof would be about an unspecified state.
 ///
 /// The caller is responsible for step 4: confirming `current` is
-/// genuinely what the bulletin board published for that epoch, by
-/// recomputing the SHA256 Merkle root over the same tuple. See
-/// [`verify_against_merkle_root`] for the combined check.
+/// genuinely what was published for that epoch.
 pub fn verify_ivc_audit(
     params: &IvcAuditParams,
     proof: &AuditProof,
     num_steps: usize,
     z0: &[CircuitField],
-    current: &[ShardCommitments],
+    current: &[EpochPoints],
 ) -> Result<VerifiedAudit, AegonError> {
     if z0.len() != ARITY {
         return Err(AegonError::Ivc(format!(
@@ -107,10 +99,10 @@ pub fn verify_ivc_audit(
             "a recursive audit proof must cover at least one epoch transition".into(),
         ));
     }
-    let n = params.fs_params().n_shards;
+    let n = params.fs_params().width;
     if current.len() != n {
         return Err(AegonError::Ivc(format!(
-            "current commitments cover {} shards, parameters expect {n}",
+            "current commitments cover {} tuples, parameters expect {n}",
             current.len()
         )));
     }
@@ -149,7 +141,7 @@ pub fn verify_compressed_ivc_audit(
     proof: &CompressedAuditProof,
     num_steps: usize,
     z0: &[CircuitField],
-    current: &[ShardCommitments],
+    current: &[EpochPoints],
 ) -> Result<VerifiedAudit, AegonError> {
     if num_steps == 0 {
         return Err(AegonError::Ivc(
@@ -173,33 +165,4 @@ pub fn verify_compressed_ivc_audit(
     Ok(VerifiedAudit {
         epochs: num_steps as u64,
     })
-}
-
-/// [`verify_ivc_audit`] plus the bulletin-board binding.
-///
-/// `merkle_root_of` recomputes the SHA256 root over the same
-/// `current` tuple — in practice
-/// [`merkle_root`](crate::merkle_root) — and `published` is
-/// the root the bulletin board carries for that epoch. Passing the
-/// recomputation as a closure keeps this module free of the PCS
-/// generics that `merkle_root` carries.
-pub fn verify_against_merkle_root<F>(
-    params: &IvcAuditParams,
-    proof: &AuditProof,
-    num_steps: usize,
-    z0: &[CircuitField],
-    current: &[ShardCommitments],
-    published: [u8; 32],
-    merkle_root_of: F,
-) -> Result<VerifiedAudit, AegonError>
-where
-    F: FnOnce() -> [u8; 32],
-{
-    let verified = verify_ivc_audit(params, proof, num_steps, z0, current)?;
-    if merkle_root_of() != published {
-        return Err(AegonError::Verification(
-            "IVC audit: supplied epoch commitments do not reconstruct the published Merkle root",
-        ));
-    }
-    Ok(verified)
 }

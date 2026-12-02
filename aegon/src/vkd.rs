@@ -1,5 +1,4 @@
-//! One Aegon dictionary ([`Aegon`], not [`crate::sharded::ShardedAegon`])
-//! behind the [`vkd`] traits (feature `vkd`), over BN254 and KZH-k as in the
+//! One Aegon dictionary ([`Aegon`]) behind the [`vkd`] traits (feature `vkd`), over BN254 and KZH-k as in the
 //! paper.
 //!
 //! - Lookup: Aegon's lookup proof. Aegon proofs do not carry the value, so
