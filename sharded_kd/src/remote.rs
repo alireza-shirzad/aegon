@@ -1,7 +1,7 @@
 //! Running a shard on another machine.
 //!
-//! [`serve`] exposes any [`KeyDirectory`] over TCP; [`RemoteShard`] is a
-//! [`KeyDirectory`] that forwards to it. Messages are length-prefixed frames
+//! [`serve`] exposes any [`VkdServer`] over TCP; [`RemoteShard`] is a
+//! [`VkdServer`] that forwards to it. Messages are length-prefixed frames
 //! of the scheme's [`Wire`] encodings, so the bytes on the wire are exactly
 //! the proof sizes the benchmarks report. Each response carries the time the
 //! server spent computing it, so callers can separate proving from network.
@@ -15,8 +15,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 use tokio::sync::{Mutex, Semaphore};
 
-use crate::wire::{Reader, Writer};
-use crate::{KdError, KdScheme, KeyDirectory, Label, Result, Value, Wire};
+use crate::{Label, Result, Value, VkdError, VkdScheme, VkdServer, Wire};
+use vkd::wire::{Reader, Writer};
 
 const OP_COMMITMENT: u8 = 0;
 const OP_PUBLISH: u8 = 1;
@@ -47,10 +47,10 @@ async fn read_frame(s: &mut TcpStream) -> std::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-async fn handle<D: KeyDirectory>(dir: &D, req: &[u8]) -> Result<Vec<u8>> {
+async fn handle<D: VkdServer>(dir: &D, req: &[u8]) -> Result<Vec<u8>> {
     let (&op, body) = req
         .split_first()
-        .ok_or_else(|| KdError::Decode("empty request".into()))?;
+        .ok_or_else(|| VkdError::Decode("empty request".into()))?;
     let mut r = Reader(body);
     let out = match op {
         OP_COMMITMENT => dir.commitment().await?.to_wire(),
@@ -66,16 +66,16 @@ async fn handle<D: KeyDirectory>(dir: &D, req: &[u8]) -> Result<Vec<u8>> {
         OP_LOOKUP => dir.lookup(r.bytes()?).await?.to_wire(),
         OP_HISTORY => {
             let label = r.bytes()?.to_vec();
-            let params = <D::Scheme as KdScheme>::HistoryParams::from_wire(r.bytes()?)?;
+            let params = <D::Scheme as VkdScheme>::HistoryParams::from_wire(r.bytes()?)?;
             dir.history(&label, &params).await?.to_wire()
         }
         OP_AUDIT => dir.audit(r.u64()?).await?.to_wire(),
-        _ => return Err(KdError::Decode(format!("unknown op {op}"))),
+        _ => return Err(VkdError::Decode(format!("unknown op {op}"))),
     };
     Ok(out)
 }
 
-async fn serve_conn<D: KeyDirectory>(dir: Arc<D>, mut s: TcpStream) -> std::io::Result<()> {
+async fn serve_conn<D: VkdServer>(dir: Arc<D>, mut s: TcpStream) -> std::io::Result<()> {
     loop {
         let req = match read_frame(&mut s).await {
             Ok(r) => r,
@@ -98,7 +98,7 @@ async fn serve_conn<D: KeyDirectory>(dir: Arc<D>, mut s: TcpStream) -> std::io::
 /// handled on its own task; requests on one connection are sequential.
 /// Accept errors (e.g. a connection reset during the handshake, or running
 /// out of file descriptors) are logged and do not stop the server.
-pub async fn serve<D: KeyDirectory>(dir: Arc<D>, listener: TcpListener) -> std::io::Result<()> {
+pub async fn serve<D: VkdServer>(dir: Arc<D>, listener: TcpListener) -> std::io::Result<()> {
     loop {
         let s = match listener.accept().await {
             Ok((s, _)) => s,
@@ -126,7 +126,7 @@ pub async fn serve<D: KeyDirectory>(dir: Arc<D>, listener: TcpListener) -> std::
 /// pool, so a later request reconnects. Requests have no timeout: a shard
 /// that stops responding stalls its callers, which benchmarks detect by
 /// watching progress rather than by failing a request.
-pub struct RemoteShard<S: KdScheme> {
+pub struct RemoteShard<S: VkdScheme> {
     addr: String,
     pp: S::PublicParams,
     idle: Mutex<Vec<TcpStream>>,
@@ -135,7 +135,7 @@ pub struct RemoteShard<S: KdScheme> {
     last_response_bytes: AtomicU64,
 }
 
-impl<S: KdScheme> RemoteShard<S> {
+impl<S: VkdScheme> RemoteShard<S> {
     /// A client for the shard at `addr`, using at most `max_conns`
     /// simultaneous connections. `pp` are the shard's public parameters,
     /// which the caller obtains out of band (e.g. the published VRF key).
@@ -162,7 +162,7 @@ impl<S: KdScheme> RemoteShard<S> {
     }
 
     async fn call(&self, req: Vec<u8>) -> Result<Vec<u8>> {
-        let io = |e: std::io::Error| KdError::Directory(format!("shard {}: {e}", self.addr));
+        let io = |e: std::io::Error| VkdError::Directory(format!("shard {}: {e}", self.addr));
         let _permit = self.permits.acquire().await.expect("semaphore closed");
         let pooled = self.idle.lock().await.pop();
         let mut conn = match pooled {
@@ -185,7 +185,7 @@ impl<S: KdScheme> RemoteShard<S> {
         if status == 0 {
             Ok(payload.to_vec())
         } else {
-            Err(KdError::Directory(format!(
+            Err(VkdError::Directory(format!(
                 "shard {}: {}",
                 self.addr,
                 String::from_utf8_lossy(payload)
@@ -199,7 +199,7 @@ fn op(op: u8) -> Writer {
 }
 
 #[async_trait]
-impl<S: KdScheme> KeyDirectory for RemoteShard<S> {
+impl<S: VkdScheme> VkdServer for RemoteShard<S> {
     type Scheme = S;
 
     fn public_params(&self) -> S::PublicParams {

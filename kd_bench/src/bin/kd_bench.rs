@@ -17,12 +17,12 @@ use kd_bench::{akd_vrf_public_key, open_mysql_shard, MySqlAkdShard, MySqlArgs};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use serde_json::json;
-use sharded_kd::adapters::akd::{AkdCommitment, AkdScheme};
 use sharded_kd::remote::RemoteShard;
 use sharded_kd::{
-    EcVrfRouter, KdScheme, KeyDirectory, MerkleVc, ShardedAuditor, ShardedDirectory, ShardedParams,
+    EcVrfRouter, MerkleVc, ShardedAuditor, ShardedDirectory, ShardedParams, VkdScheme, VkdServer,
     Wire,
 };
+use vkd::akd::{AkdCommitment, AkdScheme};
 
 type Sharded = ShardedDirectory<RemoteShard<AkdScheme>, EcVrfRouter, MerkleVc>;
 
@@ -194,7 +194,6 @@ impl Target {
             }
         }
     }
-
 
     async fn lookup_sample(&self, sample_idx: usize, label_idx: u64) -> LookupSample {
         let label = label_of(label_idx);

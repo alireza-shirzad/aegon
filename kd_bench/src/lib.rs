@@ -14,12 +14,12 @@ use std::time::Duration;
 
 use akd::ecvrf::{HardCodedAkdVRF, VRFKeyStorage};
 use akd::storage::manager::StorageManager;
-use sharded_kd::adapters::akd::AkdShard;
+use vkd::akd::AkdDirectory;
 
 pub use mysql::AsyncMySqlDatabase;
 
 /// An AKD shard over MySQL with AKD's fixed test VRF key.
-pub type MySqlAkdShard = AkdShard<AsyncMySqlDatabase, HardCodedAkdVRF>;
+pub type MySqlAkdShard = AkdDirectory<AsyncMySqlDatabase, HardCodedAkdVRF>;
 
 /// MySQL connection settings.
 #[derive(clap::Args, Clone, Debug)]
@@ -80,7 +80,7 @@ pub async fn open_mysql_shard(m: &MySqlArgs) -> MySqlAkdShard {
         None,
         Some(Duration::from_secs(15)),
     );
-    AkdShard::new(storage, HardCodedAkdVRF {})
+    AkdDirectory::new(storage, HardCodedAkdVRF {})
         .await
         .expect("open AKD directory")
 }

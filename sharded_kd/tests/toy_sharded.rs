@@ -3,8 +3,8 @@
 
 use sharded_kd::toy::{ToyDirectory, ToyScheme};
 use sharded_kd::{
-    EcVrfRouter, KdScheme, MerkleVc, ShardedAuditor, ShardedDirectory, ShardedLookupProof,
-    TopCommitment, Wire,
+    EcVrfRouter, MerkleVc, ShardedAuditor, ShardedDirectory, ShardedLookupProof, TopCommitment,
+    VkdScheme, Wire,
 };
 
 type Dir = ShardedDirectory<ToyDirectory, EcVrfRouter, MerkleVc>;

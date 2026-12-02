@@ -2,7 +2,7 @@
 
 use sha2::{Digest, Sha256};
 
-use crate::{KdError, Result, Wire};
+use crate::{Result, VkdError, Wire};
 
 /// A position-binding vector commitment.
 ///
@@ -62,7 +62,7 @@ impl Wire for MerklePath {
     }
     fn from_wire(bytes: &[u8]) -> Result<Self> {
         if !bytes.len().is_multiple_of(32) {
-            return Err(KdError::Decode(
+            return Err(VkdError::Decode(
                 "Merkle path length not a multiple of 32".into(),
             ));
         }

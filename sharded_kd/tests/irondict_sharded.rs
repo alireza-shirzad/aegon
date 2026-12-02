@@ -4,11 +4,11 @@
 
 use std::sync::Arc;
 
-use sharded_kd::adapters::irondict::{IronScheme, IronShard};
+use iron_key::vkd::{IronScheme, IronVkd};
 use sharded_kd::remote::{serve, RemoteShard};
 use sharded_kd::{
-    EcVrfRouter, KdScheme, KeyDirectory, MerkleVc, ShardedAuditProof, ShardedAuditor,
-    ShardedDirectory, Wire,
+    EcVrfRouter, MerkleVc, ShardedAuditProof, ShardedAuditor, ShardedDirectory, VkdScheme,
+    VkdServer, Wire,
 };
 
 const LOG_CAPACITY: usize = 8;
@@ -23,7 +23,7 @@ fn value(i: u32, v: u32) -> Vec<u8> {
 
 /// Registers labels, updates some, and checks lookups, history (unchanged
 /// passes, changed fails) and every epoch's audit.
-async fn exercise<D: KeyDirectory<Scheme = IronScheme>>(shards: Vec<D>) {
+async fn exercise<D: VkdServer<Scheme = IronScheme>>(shards: Vec<D>) {
     let dir = ShardedDirectory::new(shards, EcVrfRouter::insecure_fixed(), MerkleVc)
         .await
         .unwrap();
@@ -88,9 +88,9 @@ async fn exercise<D: KeyDirectory<Scheme = IronScheme>>(shards: Vec<D>) {
 #[tokio::test(flavor = "multi_thread")]
 async fn sharded_irondict_in_process() {
     for (n, zk) in [(1usize, false), (2, true), (4, true)] {
-        let pp = IronShard::insecure_params(LOG_CAPACITY, zk, 42).unwrap();
+        let pp = IronVkd::insecure_params(LOG_CAPACITY, zk, 42).unwrap();
         let shards = (0..n)
-            .map(|_| IronShard::new(Arc::clone(&pp), 8).unwrap())
+            .map(|_| IronVkd::new(Arc::clone(&pp), 8).unwrap())
             .collect();
         exercise(shards).await;
     }
@@ -98,10 +98,10 @@ async fn sharded_irondict_in_process() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sharded_irondict_remote() {
-    let pp = IronShard::insecure_params(LOG_CAPACITY, true, 7).unwrap();
+    let pp = IronVkd::insecure_params(LOG_CAPACITY, true, 7).unwrap();
     let mut shards = Vec::new();
     for _ in 0..2 {
-        let shard = Arc::new(IronShard::new(Arc::clone(&pp), 8).unwrap());
+        let shard = Arc::new(IronVkd::new(Arc::clone(&pp), 8).unwrap());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(serve(shard, listener));

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use sharded_kd::remote::{serve, RemoteShard};
 use sharded_kd::toy::{ToyDirectory, ToyScheme};
-use sharded_kd::{EcVrfRouter, KeyDirectory, MerkleVc, ShardedAuditor, ShardedDirectory};
+use sharded_kd::{EcVrfRouter, MerkleVc, ShardedAuditor, ShardedDirectory, VkdServer};
 use tokio::net::TcpListener;
 
 fn label(i: u32) -> Vec<u8> {

@@ -12,8 +12,8 @@ use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
-use crate::wire::{Reader, Writer};
-use crate::{KdError, KdScheme, KeyDirectory, Label, Result, Value, Wire};
+use crate::{Label, Result, Value, VkdError, VkdScheme, VkdServer, Wire};
+use vkd::wire::{Reader, Writer};
 
 type Map = BTreeMap<Label, Value>;
 
@@ -150,12 +150,12 @@ fn check(c: &ToyCommitment, s: &Snapshot) -> Result<()> {
     if digest(&s.0) == c.digest {
         Ok(())
     } else {
-        Err(KdError::verify("snapshot does not match commitment"))
+        Err(VkdError::verify("snapshot does not match commitment"))
     }
 }
 
 #[async_trait]
-impl KdScheme for ToyScheme {
+impl VkdScheme for ToyScheme {
     type Commitment = ToyCommitment;
     type PublicParams = ();
     type LookupProof = Snapshot;
@@ -177,7 +177,7 @@ impl KdScheme for ToyScheme {
         check(c, p)?;
         p.0.get(label)
             .cloned()
-            .ok_or_else(|| KdError::verify("label absent"))
+            .ok_or_else(|| VkdError::verify("label absent"))
     }
 
     fn history_epochs(p: &ToyHistoryProof, current: u64) -> Vec<u64> {
@@ -197,7 +197,7 @@ impl KdScheme for ToyScheme {
     ) -> Result<()> {
         let now = cs.last().unwrap();
         if p.since != *since || (p.then.is_none() && *since != now.epoch) {
-            return Err(KdError::verify(
+            return Err(VkdError::verify(
                 "history proof does not answer the requested query",
             ));
         }
@@ -206,11 +206,11 @@ impl KdScheme for ToyScheme {
             .now
             .0
             .get(label)
-            .ok_or_else(|| KdError::verify("label absent now"))?;
+            .ok_or_else(|| VkdError::verify("label absent now"))?;
         if let Some(then) = &p.then {
             check(&cs[0], then)?;
             if then.0.get(label) != Some(v_now) {
-                return Err(KdError::verify("value changed since start epoch"));
+                return Err(VkdError::verify("value changed since start epoch"));
             }
         }
         Ok(())
@@ -224,14 +224,14 @@ impl KdScheme for ToyScheme {
         p: &ToyAuditProof,
     ) -> Result<()> {
         if *state != prev.digest {
-            return Err(KdError::verify(
+            return Err(VkdError::verify(
                 "auditor state does not match previous commitment",
             ));
         }
         check(prev, &p.prev)?;
         check(next, &p.next)?;
         if !p.prev.0.keys().all(|k| p.next.0.contains_key(k)) {
-            return Err(KdError::verify("a label was deleted"));
+            return Err(VkdError::verify("a label was deleted"));
         }
         *state = next.digest;
         Ok(())
@@ -254,7 +254,7 @@ impl ToyDirectory {
 }
 
 #[async_trait]
-impl KeyDirectory for ToyDirectory {
+impl VkdServer for ToyDirectory {
     type Scheme = ToyScheme;
 
     fn public_params(&self) {}
@@ -291,7 +291,7 @@ impl KeyDirectory for ToyDirectory {
         } else {
             Some(Snapshot(
                 e.get(*since as usize)
-                    .ok_or_else(|| KdError::NotFound(format!("epoch {since}")))?
+                    .ok_or_else(|| VkdError::NotFound(format!("epoch {since}")))?
                     .clone(),
             ))
         };
@@ -307,7 +307,7 @@ impl KeyDirectory for ToyDirectory {
         let get = |i: u64| {
             e.get(i as usize)
                 .cloned()
-                .ok_or_else(|| KdError::NotFound(format!("epoch {i}")))
+                .ok_or_else(|| VkdError::NotFound(format!("epoch {i}")))
         };
         Ok(ToyAuditProof {
             prev: Snapshot(get(prev_epoch)?),

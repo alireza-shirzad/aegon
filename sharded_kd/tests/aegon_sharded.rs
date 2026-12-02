@@ -1,9 +1,9 @@
 //! Generic sharding over single Aegon dictionaries (small capacity).
 #![cfg(feature = "aegon")]
 
-use sharded_kd::adapters::aegon::{AegonScheme, AegonShard};
+use aegon::vkd::{AegonScheme, AegonVkd};
 use sharded_kd::{
-    EcVrfRouter, KdScheme, MerkleVc, ShardedAuditProof, ShardedAuditor, ShardedDirectory, Wire,
+    EcVrfRouter, MerkleVc, ShardedAuditProof, ShardedAuditor, ShardedDirectory, VkdScheme, Wire,
 };
 
 const LOG_CAPACITY: usize = 6;
@@ -22,7 +22,7 @@ async fn sharded_aegon_end_to_end() {
     for n in [1usize, 2] {
         // Same seed => same SRS => one set of public parameters.
         let shards = (0..n)
-            .map(|_| AegonShard::insecure_setup(LOG_CAPACITY, KZH_K, false, 42).unwrap())
+            .map(|_| AegonVkd::insecure_setup(LOG_CAPACITY, KZH_K, false, 42).unwrap())
             .collect();
         let dir = ShardedDirectory::new(shards, EcVrfRouter::insecure_fixed(), MerkleVc)
             .await

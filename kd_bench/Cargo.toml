@@ -9,8 +9,11 @@ rust-version = "1.88.0"
 publish = false
 
 [dependencies]
-sharded_kd = { path = "../sharded_kd", features = ["akd"] }
-# Same akd build as sharded_kd's adapter (and the original AKD benchmark).
+sharded_kd = { path = "../sharded_kd" }
+# The common VKD interface, with its AKD adapter. https://github.com/alireza-shirzad/vkd,
+# checked out next to this repository.
+vkd = { path = "../../vkd", features = ["akd"] }
+# Same akd build as vkd's AKD adapter (and the original AKD benchmark).
 akd = { version = "0.13.0", features = ["whatsapp_v1", "serde_serialization"] }
 async-trait = "0.1"
 clap = { version = "4", features = ["derive"] }

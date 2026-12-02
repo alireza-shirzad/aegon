@@ -2,7 +2,7 @@
 
 use aegon_crypto::ecvrf::{Output, Proof, VRFExpandedPrivateKey, VRFPrivateKey, VRFPublicKey};
 
-use crate::{KdError, Result, Wire};
+use crate::{Result, VkdError, Wire};
 
 /// Decides which shard a label lives in, with a proof a client can check.
 ///
@@ -56,7 +56,7 @@ impl EcVrfRouter {
     /// Builds a router from a 32-byte secret key.
     pub fn from_secret(sk: &[u8; 32]) -> Result<Self> {
         let sk =
-            VRFPrivateKey::try_from(&sk[..]).map_err(|e| KdError::Invalid(format!("{e:?}")))?;
+            VRFPrivateKey::try_from(&sk[..]).map_err(|e| VkdError::Invalid(format!("{e:?}")))?;
         Ok(Self {
             esk: VRFExpandedPrivateKey::from(&sk),
             pk: VRFPublicKey::from(&sk),
@@ -79,7 +79,7 @@ impl Wire for EcVrfProof {
     }
     fn from_wire(bytes: &[u8]) -> Result<Self> {
         Ok(EcVrfProof(bytes.try_into().map_err(|_| {
-            KdError::Decode("ECVRF proof must be 80 bytes".into())
+            VkdError::Decode("ECVRF proof must be 80 bytes".into())
         })?))
     }
 }

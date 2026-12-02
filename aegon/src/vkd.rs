@@ -1,23 +1,20 @@
-//! A single Aegon dictionary (`aegon::server::Aegon`, not `ShardedAegon`)
-//! as a shard, over BN254 and KZH-k as in the paper.
+//! One Aegon dictionary ([`Aegon`], not [`crate::sharded::ShardedAegon`])
+//! behind the [`vkd`] traits (feature `vkd`), over BN254 and KZH-k as in the
+//! paper.
 //!
 //! - Lookup: Aegon's lookup proof. Aegon proofs do not carry the value, so
-//!   the shard keeps label→value alongside, as Aegon's data tier does.
+//!   [`AegonVkd`] keeps label→value alongside, as Aegon's data tier does.
 //! - History: Aegon's consistency proof ("unchanged since epoch `s0`"),
 //!   together with a current lookup proof. The verifier takes the probe
 //!   counter `ctr0` from the verified lookup instead of trusting the server.
 //! - Audit: `verify_invariance`. It needs only the two commitments, so the
 //!   audit proof is empty; the auditor carries Aegon's Fiat-Shamir chain.
-//!
-//! Generic sharding replaces Aegon's own cross-shard machinery (shared
-//! Fiat-Shamir scalar, cross-shard open addressing). Each shard here runs its
-//! own chain, so an auditor does η independent invariance checks.
 
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
 
-use aegon::{
+use crate::{
     presets, verify_consistency, verify_invariance, verify_lookup, Aegon, AuditState,
     ConsistencyProof, EpochCommitment, HashSuite, LookupProof, Sha256Hash, VerifierContext,
 };
@@ -28,8 +25,8 @@ use async_trait::async_trait;
 use rand_chacha::rand_core::SeedableRng;
 use rand_chacha::ChaCha20Rng;
 
-use crate::wire::{Reader, Writer};
-use crate::{KdError, KdScheme, KeyDirectory, Label, Result, Value, Wire};
+use vkd::wire::{Reader, Writer};
+use vkd::{Label, Result, Value, VkdError, VkdScheme, VkdServer, Wire};
 
 /// The polynomial commitment scheme (KZH-k over BN254).
 pub type Pcs = KZHK<Bn254>;
@@ -44,11 +41,11 @@ fn ark_wire<T: CanonicalSerialize>(t: &T) -> Vec<u8> {
 }
 
 fn ark_read<T: CanonicalDeserialize>(b: &[u8]) -> Result<T> {
-    T::deserialize_compressed(b).map_err(|e| KdError::Decode(e.to_string()))
+    T::deserialize_compressed(b).map_err(|e| VkdError::Decode(e.to_string()))
 }
 
-fn dir_err(e: impl std::fmt::Display) -> KdError {
-    KdError::Directory(e.to_string())
+fn dir_err(e: impl std::fmt::Display) -> VkdError {
+    VkdError::Directory(e.to_string())
 }
 
 impl Wire for AegonCommitment {
@@ -126,7 +123,7 @@ impl Wire for AegonHistoryProof {
 pub struct AegonScheme<H = Sha256Hash>(PhantomData<fn() -> H>);
 
 #[async_trait]
-impl<H: HashSuite<Fr> + Send + Sync + 'static> KdScheme for AegonScheme<H> {
+impl<H: HashSuite<Fr> + Send + Sync + 'static> VkdScheme for AegonScheme<H> {
     type Commitment = AegonCommitment;
     type PublicParams = VerifierContext<Bn254, Pcs>;
     type LookupProof = AegonLookupProof;
@@ -154,7 +151,7 @@ impl<H: HashSuite<Fr> + Send + Sync + 'static> KdScheme for AegonScheme<H> {
         if verify_lookup::<Bn254, Pcs, H>(ctx, c, &label, &p.value, &p.proof).map_err(dir_err)? {
             Ok(p.value.clone())
         } else {
-            Err(KdError::verify("Aegon lookup"))
+            Err(VkdError::verify("Aegon lookup"))
         }
     }
 
@@ -173,11 +170,11 @@ impl<H: HashSuite<Fr> + Send + Sync + 'static> KdScheme for AegonScheme<H> {
         s0: &u64,
         p: &AegonHistoryProof,
     ) -> Result<()> {
-        let now = cs.last().ok_or_else(|| KdError::verify("no commitment"))?;
+        let now = cs.last().ok_or_else(|| VkdError::verify("no commitment"))?;
         // The proof must cover the requested start epoch; omitting the
         // consistency proof is only allowed when that start is now.
         if p.s0 != *s0 || (p.consistency.is_none() && *s0 != now.epoch) {
-            return Err(KdError::verify(
+            return Err(VkdError::verify(
                 "history proof does not answer the requested query",
             ));
         }
@@ -186,7 +183,7 @@ impl<H: HashSuite<Fr> + Send + Sync + 'static> KdScheme for AegonScheme<H> {
             return Ok(());
         };
         if cs.len() != 2 || cs[0].epoch != p.s0 {
-            return Err(KdError::verify(
+            return Err(VkdError::verify(
                 "consistency proof needs the commitment at s0",
             ));
         }
@@ -202,7 +199,7 @@ impl<H: HashSuite<Fr> + Send + Sync + 'static> KdScheme for AegonScheme<H> {
         if ok {
             Ok(())
         } else {
-            Err(KdError::verify("value changed since s0"))
+            Err(VkdError::verify("value changed since s0"))
         }
     }
 
@@ -216,21 +213,21 @@ impl<H: HashSuite<Fr> + Send + Sync + 'static> KdScheme for AegonScheme<H> {
         if verify_invariance::<Bn254, Pcs>(ctx, state, prev, next).map_err(dir_err)? {
             Ok(())
         } else {
-            Err(KdError::verify("Aegon invariance"))
+            Err(VkdError::verify("Aegon invariance"))
         }
     }
 }
 
-/// One Aegon dictionary.
-pub struct AegonShard<H: HashSuite<Fr> = Sha256Hash> {
+/// One Aegon dictionary behind [`VkdServer`].
+pub struct AegonVkd<H: HashSuite<Fr> = Sha256Hash> {
     aegon: Arc<Mutex<Aegon<Bn254, Pcs, H>>>,
     values: Arc<Mutex<HashMap<Label, Value>>>,
     ctx: VerifierContext<Bn254, Pcs>,
 }
 
-impl<H: HashSuite<Fr> + Send + Sync + 'static> AegonShard<H> {
-    /// Wraps an existing dictionary. Every shard of a sharded directory must
-    /// use the same SRS, so build them from the same setup.
+impl<H: HashSuite<Fr> + Send + Sync + 'static> AegonVkd<H> {
+    /// Wraps an existing dictionary. Directories that must share public
+    /// parameters must be built from the same setup.
     pub fn from_aegon(mut aegon: Aegon<Bn254, Pcs, H>) -> Self {
         // Consistency proofs open past epochs' polynomials.
         aegon.set_retain_epoch_polys(true);
@@ -243,8 +240,8 @@ impl<H: HashSuite<Fr> + Send + Sync + 'static> AegonShard<H> {
     }
 
     /// Test setup with `2^log_capacity` slots and the paper's KZH-k preset.
-    /// The SRS is derived from `seed`, so shards built with the same seed
-    /// share it. Not a trusted setup.
+    /// The SRS is derived from `seed`, so directories built with the same
+    /// seed share it. Not a trusted setup.
     pub fn insecure_setup(
         log_capacity: usize,
         kzh_k: usize,
@@ -267,7 +264,7 @@ impl<H: HashSuite<Fr> + Send + Sync + 'static> AegonShard<H> {
         let aegon = Arc::clone(&self.aegon);
         tokio::task::spawn_blocking(move || f(&mut aegon.lock().expect("Aegon mutex poisoned")))
             .await
-            .map_err(|e| KdError::Directory(format!("Aegon task failed: {e}")))?
+            .map_err(|e| VkdError::Directory(format!("Aegon task failed: {e}")))?
     }
 
     fn value_of(&self, label: &[u8]) -> Result<Value> {
@@ -276,7 +273,7 @@ impl<H: HashSuite<Fr> + Send + Sync + 'static> AegonShard<H> {
             .unwrap()
             .get(label)
             .cloned()
-            .ok_or_else(|| KdError::NotFound("label".into()))
+            .ok_or_else(|| VkdError::NotFound("label".into()))
     }
 
     async fn lookup_inner(&self, label: &[u8]) -> Result<AegonLookupProof> {
@@ -290,7 +287,7 @@ impl<H: HashSuite<Fr> + Send + Sync + 'static> AegonShard<H> {
 }
 
 #[async_trait]
-impl<H: HashSuite<Fr> + Send + Sync + 'static> KeyDirectory for AegonShard<H>
+impl<H: HashSuite<Fr> + Send + Sync + 'static> VkdServer for AegonVkd<H>
 where
     Aegon<Bn254, Pcs, H>: Send,
 {
@@ -341,7 +338,7 @@ where
         if prev_epoch < have {
             Ok(())
         } else {
-            Err(KdError::NotFound(format!("epoch {}", prev_epoch + 1)))
+            Err(VkdError::NotFound(format!("epoch {}", prev_epoch + 1)))
         }
     }
 }

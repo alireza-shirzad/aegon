@@ -6,16 +6,16 @@ use std::time::Instant;
 
 use tokio::sync::RwLock;
 
-use crate::wire::{Reader, Writer};
 use crate::{
-    KdError, KdScheme, KeyDirectory, Label, Result, ShardRouter, Value, VectorCommitment, Wire,
+    Label, Result, ShardRouter, Value, VectorCommitment, VkdError, VkdScheme, VkdServer, Wire,
 };
+use vkd::wire::{Reader, Writer};
 
-type Commitment<D> = <<D as KeyDirectory>::Scheme as KdScheme>::Commitment;
+type Commitment<D> = <<D as VkdServer>::Scheme as VkdScheme>::Commitment;
 
 /// The VC leaf for shard `j`: binds the shard index to its commitment (which
 /// carries the shard's epoch), so shards cannot be swapped or replayed.
-pub fn leaf_bytes<S: KdScheme>(shard: u32, c: &S::Commitment) -> Vec<u8> {
+pub fn leaf_bytes<S: VkdScheme>(shard: u32, c: &S::Commitment) -> Vec<u8> {
     let mut w = Writer::new();
     w.bytes(b"sharded_kd.leaf.v1")
         .u32(shard)
@@ -23,7 +23,7 @@ pub fn leaf_bytes<S: KdScheme>(shard: u32, c: &S::Commitment) -> Vec<u8> {
     w.0
 }
 
-fn leaves<S: KdScheme>(cs: &[S::Commitment]) -> Vec<Vec<u8>> {
+fn leaves<S: VkdScheme>(cs: &[S::Commitment]) -> Vec<Vec<u8>> {
     cs.iter()
         .enumerate()
         .map(|(j, c)| leaf_bytes::<S>(j as u32, c))
@@ -57,7 +57,7 @@ pub fn top_digest<V: VectorCommitment>(epoch: u64, vc: &V::Commitment) -> [u8; 3
 }
 
 /// Everything a client or auditor needs to verify sharded proofs.
-pub struct ShardedParams<S: KdScheme, R: ShardRouter, V: VectorCommitment> {
+pub struct ShardedParams<S: VkdScheme, R: ShardRouter, V: VectorCommitment> {
     /// Public parameters of the inner scheme (shared by all shards).
     pub inner: S::PublicParams,
     /// Routing VRF key.
@@ -68,7 +68,7 @@ pub struct ShardedParams<S: KdScheme, R: ShardRouter, V: VectorCommitment> {
     pub log_n_shards: u32,
 }
 
-impl<S: KdScheme, R: ShardRouter, V: VectorCommitment> Clone for ShardedParams<S, R, V> {
+impl<S: VkdScheme, R: ShardRouter, V: VectorCommitment> Clone for ShardedParams<S, R, V> {
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
@@ -81,7 +81,7 @@ impl<S: KdScheme, R: ShardRouter, V: VectorCommitment> Clone for ShardedParams<S
 
 /// A shard's commitment at some global epoch, opened against that epoch's
 /// top commitment.
-pub struct ShardOpening<S: KdScheme, V: VectorCommitment> {
+pub struct ShardOpening<S: VkdScheme, V: VectorCommitment> {
     /// The global epoch whose [`TopCommitment`] this opens against.
     pub global_epoch: u64,
     /// That epoch's vector commitment (checked against the posted digest).
@@ -92,7 +92,7 @@ pub struct ShardOpening<S: KdScheme, V: VectorCommitment> {
     pub opening: V::Opening,
 }
 
-impl<S: KdScheme, V: VectorCommitment> Clone for ShardOpening<S, V> {
+impl<S: VkdScheme, V: VectorCommitment> Clone for ShardOpening<S, V> {
     fn clone(&self) -> Self {
         Self {
             global_epoch: self.global_epoch,
@@ -104,7 +104,7 @@ impl<S: KdScheme, V: VectorCommitment> Clone for ShardOpening<S, V> {
 }
 
 /// Proof of a label's current value in the sharded directory.
-pub struct ShardedLookupProof<S: KdScheme, R: ShardRouter, V: VectorCommitment> {
+pub struct ShardedLookupProof<S: VkdScheme, R: ShardRouter, V: VectorCommitment> {
     /// The label's shard.
     pub shard: u32,
     /// Routing proof.
@@ -116,20 +116,20 @@ pub struct ShardedLookupProof<S: KdScheme, R: ShardRouter, V: VectorCommitment> 
 }
 
 /// Proof of a history query in the sharded directory.
-pub struct ShardedHistoryProof<S: KdScheme, R: ShardRouter, V: VectorCommitment> {
+pub struct ShardedHistoryProof<S: VkdScheme, R: ShardRouter, V: VectorCommitment> {
     /// The label's shard.
     pub shard: u32,
     /// Routing proof.
     pub route: R::Proof,
     /// The shard's commitments at each epoch the inner proof needs
-    /// ([`KdScheme::history_epochs`]), oldest first; the last is current.
+    /// ([`VkdScheme::history_epochs`]), oldest first; the last is current.
     pub at: Vec<ShardOpening<S, V>>,
     /// The shard's own history proof.
     pub inner: S::HistoryProof,
 }
 
 /// Proof that global epoch `epoch` validly follows `epoch - 1`.
-pub struct ShardedAuditProof<S: KdScheme> {
+pub struct ShardedAuditProof<S: VkdScheme> {
     /// The new global epoch.
     pub epoch: u64,
     /// Every shard's commitment at the new epoch.
@@ -140,13 +140,13 @@ pub struct ShardedAuditProof<S: KdScheme> {
 
 // ------------------------------------------------------------------ server
 
-struct EpochState<S: KdScheme, V: VectorCommitment> {
+struct EpochState<S: VkdScheme, V: VectorCommitment> {
     commitments: Vec<S::Commitment>,
     vc: V::Commitment,
     data: V::ProverData,
 }
 
-struct State<S: KdScheme, V: VectorCommitment> {
+struct State<S: VkdScheme, V: VectorCommitment> {
     /// Indexed by global epoch.
     epochs: Vec<EpochState<S, V>>,
     /// Per shard: shard epoch -> first global epoch at which it is the leaf.
@@ -170,7 +170,7 @@ pub struct PublishReport {
 ///
 /// Publishes take a write lock for their whole duration, so lookups never
 /// observe a half-published epoch.
-pub struct ShardedDirectory<D: KeyDirectory, R: ShardRouter, V: VectorCommitment> {
+pub struct ShardedDirectory<D: VkdServer, R: ShardRouter, V: VectorCommitment> {
     shards: Vec<Arc<D>>,
     router: Arc<R>,
     vc: V,
@@ -179,12 +179,12 @@ pub struct ShardedDirectory<D: KeyDirectory, R: ShardRouter, V: VectorCommitment
     state: RwLock<State<D::Scheme, V>>,
 }
 
-impl<D: KeyDirectory, R: ShardRouter, V: VectorCommitment> ShardedDirectory<D, R, V> {
+impl<D: VkdServer, R: ShardRouter, V: VectorCommitment> ShardedDirectory<D, R, V> {
     /// Wraps `shards` (a power of two, sharing public parameters). Global
     /// epoch 0 commits to their current commitments.
     pub async fn new(shards: Vec<D>, router: R, vc: V) -> Result<Self> {
         if shards.is_empty() || !shards.len().is_power_of_two() {
-            return Err(KdError::Invalid(format!(
+            return Err(VkdError::Invalid(format!(
                 "shard count {} is not a power of two",
                 shards.len()
             )));
@@ -287,7 +287,7 @@ impl<D: KeyDirectory, R: ShardRouter, V: VectorCommitment> ShardedDirectory<D, R
         {
             let mut seen = std::collections::HashSet::with_capacity(updates.len());
             if !updates.iter().all(|(l, _)| seen.insert(l)) {
-                return Err(KdError::Invalid("duplicate label in batch".into()));
+                return Err(VkdError::Invalid("duplicate label in batch".into()));
             }
         }
 
@@ -302,7 +302,7 @@ impl<D: KeyDirectory, R: ShardRouter, V: VectorCommitment> ShardedDirectory<D, R
             (updates, ids)
         })
         .await
-        .map_err(|e| KdError::Directory(format!("routing task failed: {e}")))?;
+        .map_err(|e| VkdError::Directory(format!("routing task failed: {e}")))?;
         let route_ns = t0.elapsed().as_nanos() as u64;
 
         let mut groups: Vec<Vec<(Label, Value)>> = vec![Vec::new(); self.shards.len()];
@@ -330,7 +330,7 @@ impl<D: KeyDirectory, R: ShardRouter, V: VectorCommitment> ShardedDirectory<D, R
         for t in tasks {
             let (j, r, ns) = t
                 .await
-                .map_err(|e| KdError::Directory(format!("shard task failed: {e}")))?;
+                .map_err(|e| VkdError::Directory(format!("shard task failed: {e}")))?;
             shard_ns[j] = Some(ns);
             match r {
                 Ok(c) => {
@@ -339,7 +339,7 @@ impl<D: KeyDirectory, R: ShardRouter, V: VectorCommitment> ShardedDirectory<D, R
                         D::Scheme::commitment_epoch(&c),
                     );
                     if new != old + 1 {
-                        first_err.get_or_insert(KdError::Directory(format!(
+                        first_err.get_or_insert(VkdError::Directory(format!(
                             "shard {j} moved from epoch {old} to {new}, expected {}",
                             old + 1
                         )));
@@ -347,7 +347,7 @@ impl<D: KeyDirectory, R: ShardRouter, V: VectorCommitment> ShardedDirectory<D, R
                     commitments[j] = c;
                 }
                 Err(e) => {
-                    first_err.get_or_insert(KdError::Directory(format!("shard {j}: {e}")));
+                    first_err.get_or_insert(VkdError::Directory(format!("shard {j}: {e}")));
                 }
             }
         }
@@ -410,7 +410,7 @@ impl<D: KeyDirectory, R: ShardRouter, V: VectorCommitment> ShardedDirectory<D, R
     pub async fn history(
         &self,
         label: &[u8],
-        params: &<D::Scheme as KdScheme>::HistoryParams,
+        params: &<D::Scheme as VkdScheme>::HistoryParams,
     ) -> Result<ShardedHistoryProof<D::Scheme, R, V>> {
         let (shard, route) = self.router.route(label, self.log_n);
         let j = shard as usize;
@@ -426,7 +426,7 @@ impl<D: KeyDirectory, R: ShardRouter, V: VectorCommitment> ShardedDirectory<D, R
             } else {
                 *st.shard_epoch_at[j]
                     .get(&e)
-                    .ok_or_else(|| KdError::NotFound(format!("shard {j} epoch {e}")))?
+                    .ok_or_else(|| VkdError::NotFound(format!("shard {j} epoch {e}")))?
             };
             let es = &st.epochs[g as usize];
             at.push(ShardOpening {
@@ -451,7 +451,7 @@ impl<D: KeyDirectory, R: ShardRouter, V: VectorCommitment> ShardedDirectory<D, R
             st.epochs.get(prev_epoch as usize),
             st.epochs.get(prev_epoch as usize + 1),
         ) else {
-            return Err(KdError::NotFound(format!(
+            return Err(VkdError::NotFound(format!(
                 "global epochs {prev_epoch}..={}",
                 prev_epoch + 1
             )));
@@ -471,7 +471,7 @@ impl<D: KeyDirectory, R: ShardRouter, V: VectorCommitment> ShardedDirectory<D, R
         for t in tasks {
             let (j, r) = t
                 .await
-                .map_err(|e| KdError::Directory(format!("audit task failed: {e}")))?;
+                .map_err(|e| VkdError::Directory(format!("audit task failed: {e}")))?;
             inner.push((j, r?));
         }
         Ok(ShardedAuditProof {
@@ -484,7 +484,7 @@ impl<D: KeyDirectory, R: ShardRouter, V: VectorCommitment> ShardedDirectory<D, R
 
 // ------------------------------------------------------------------ verifiers
 
-impl<S: KdScheme, R: ShardRouter, V: VectorCommitment> ShardedParams<S, R, V> {
+impl<S: VkdScheme, R: ShardRouter, V: VectorCommitment> ShardedParams<S, R, V> {
     fn n(&self) -> usize {
         1usize << self.log_n_shards
     }
@@ -495,7 +495,7 @@ impl<S: KdScheme, R: ShardRouter, V: VectorCommitment> ShardedParams<S, R, V> {
         {
             Ok(())
         } else {
-            Err(KdError::verify("routing proof"))
+            Err(VkdError::verify("routing proof"))
         }
     }
 
@@ -506,13 +506,13 @@ impl<S: KdScheme, R: ShardRouter, V: VectorCommitment> ShardedParams<S, R, V> {
         at: &ShardOpening<S, V>,
     ) -> Result<()> {
         if at.global_epoch != top.epoch {
-            return Err(KdError::verify(format!(
+            return Err(VkdError::verify(format!(
                 "opening is for global epoch {}, expected {}",
                 at.global_epoch, top.epoch
             )));
         }
         if top_digest::<V>(top.epoch, &at.vc_root) != top.digest {
-            return Err(KdError::verify(
+            return Err(VkdError::verify(
                 "vector commitment does not match the posted digest",
             ));
         }
@@ -523,7 +523,7 @@ impl<S: KdScheme, R: ShardRouter, V: VectorCommitment> ShardedParams<S, R, V> {
         {
             Ok(())
         } else {
-            Err(KdError::verify("vector commitment opening"))
+            Err(VkdError::verify("vector commitment opening"))
         }
     }
 
@@ -555,9 +555,9 @@ impl<S: KdScheme, R: ShardRouter, V: VectorCommitment> ShardedParams<S, R, V> {
         let last = proof
             .at
             .last()
-            .ok_or_else(|| KdError::verify("no shard openings"))?;
+            .ok_or_else(|| VkdError::verify("no shard openings"))?;
         if last.global_epoch != current.epoch {
-            return Err(KdError::verify("last opening is not at the current epoch"));
+            return Err(VkdError::verify("last opening is not at the current epoch"));
         }
         let needed = S::history_epochs(&proof.inner, S::commitment_epoch(&last.commitment));
         let got: Vec<u64> = proof
@@ -566,7 +566,7 @@ impl<S: KdScheme, R: ShardRouter, V: VectorCommitment> ShardedParams<S, R, V> {
             .map(|a| S::commitment_epoch(&a.commitment))
             .collect();
         if needed != got {
-            return Err(KdError::verify(format!(
+            return Err(VkdError::verify(format!(
                 "history needs shard epochs {needed:?}, proof has {got:?}"
             )));
         }
@@ -575,7 +575,7 @@ impl<S: KdScheme, R: ShardRouter, V: VectorCommitment> ShardedParams<S, R, V> {
                 *current
             } else {
                 board(at.global_epoch).ok_or_else(|| {
-                    KdError::verify(format!("no top commitment for epoch {}", at.global_epoch))
+                    VkdError::verify(format!("no top commitment for epoch {}", at.global_epoch))
                 })?
             };
             self.check_opening(&top, proof.shard, at)?;
@@ -587,17 +587,17 @@ impl<S: KdScheme, R: ShardRouter, V: VectorCommitment> ShardedParams<S, R, V> {
 }
 
 /// An auditor that follows the sharded directory epoch by epoch.
-pub struct ShardedAuditor<S: KdScheme, R: ShardRouter, V: VectorCommitment> {
+pub struct ShardedAuditor<S: VkdScheme, R: ShardRouter, V: VectorCommitment> {
     params: ShardedParams<S, R, V>,
     epoch: u64,
     commitments: Vec<S::Commitment>,
     states: Vec<S::AuditorState>,
 }
 
-impl<S: KdScheme, R: ShardRouter, V: VectorCommitment> ShardedAuditor<S, R, V> {
+impl<S: VkdScheme, R: ShardRouter, V: VectorCommitment> ShardedAuditor<S, R, V> {
     /// Starts from a top commitment and the shard commitments it commits to.
     ///
-    /// Each shard's auditor state comes from [`KdScheme::new_auditor_state`].
+    /// Each shard's auditor state comes from [`VkdScheme::new_auditor_state`].
     /// For stateless audits (AKD) any epoch is a valid start. For schemes
     /// whose audit carries a chain (Aegon), start where the chain starts
     /// (global epoch 0), or the first verification will fail.
@@ -607,11 +607,11 @@ impl<S: KdScheme, R: ShardRouter, V: VectorCommitment> ShardedAuditor<S, R, V> {
         commitments: Vec<S::Commitment>,
     ) -> Result<Self> {
         if commitments.len() != params.n() {
-            return Err(KdError::verify("wrong number of shard commitments"));
+            return Err(VkdError::verify("wrong number of shard commitments"));
         }
         let vc = params.vc.commit(&leaves::<S>(&commitments)).0;
         if top_digest::<V>(start.epoch, &vc) != start.digest {
-            return Err(KdError::verify(
+            return Err(VkdError::verify(
                 "shard commitments do not match the top commitment",
             ));
         }
@@ -639,7 +639,7 @@ impl<S: KdScheme, R: ShardRouter, V: VectorCommitment> ShardedAuditor<S, R, V> {
         proof: &ShardedAuditProof<S>,
     ) -> Result<()> {
         if next.epoch != self.epoch + 1 || proof.epoch != next.epoch {
-            return Err(KdError::verify(format!(
+            return Err(VkdError::verify(format!(
                 "expected epoch {}, got top {} / proof {}",
                 self.epoch + 1,
                 next.epoch,
@@ -647,16 +647,16 @@ impl<S: KdScheme, R: ShardRouter, V: VectorCommitment> ShardedAuditor<S, R, V> {
             )));
         }
         if proof.commitments.len() != self.params.n() {
-            return Err(KdError::verify("wrong number of shard commitments"));
+            return Err(VkdError::verify("wrong number of shard commitments"));
         }
         let vc = self.params.vc.commit(&leaves::<S>(&proof.commitments)).0;
         if top_digest::<V>(next.epoch, &vc) != next.digest {
-            return Err(KdError::verify(
+            return Err(VkdError::verify(
                 "shard commitments do not match the top commitment",
             ));
         }
         if !proof.inner.windows(2).all(|w| w[0].0 < w[1].0) {
-            return Err(KdError::verify("inner audit proofs not sorted by shard"));
+            return Err(VkdError::verify("inner audit proofs not sorted by shard"));
         }
         let mut inner = proof.inner.iter().peekable();
         let mut states = self.states.clone();
@@ -665,23 +665,23 @@ impl<S: KdScheme, R: ShardRouter, V: VectorCommitment> ShardedAuditor<S, R, V> {
             let p = inner.next_if(|(k, _)| *k as usize == j).map(|(_, p)| p);
             if old.to_wire() == new.to_wire() {
                 if p.is_some() {
-                    return Err(KdError::verify(format!(
+                    return Err(VkdError::verify(format!(
                         "audit proof for unchanged shard {j}"
                     )));
                 }
                 continue;
             }
             if S::commitment_epoch(new) != S::commitment_epoch(old) + 1 {
-                return Err(KdError::verify(format!("shard {j} skipped an epoch")));
+                return Err(VkdError::verify(format!("shard {j} skipped an epoch")));
             }
             let p =
-                p.ok_or_else(|| KdError::verify(format!("missing audit proof for shard {j}")))?;
+                p.ok_or_else(|| VkdError::verify(format!("missing audit proof for shard {j}")))?;
             S::verify_audit(&self.params.inner, &mut states[j], old, new, p)
                 .await
-                .map_err(|e| KdError::verify(format!("shard {j}: {e}")))?;
+                .map_err(|e| VkdError::verify(format!("shard {j}: {e}")))?;
         }
         if inner.next().is_some() {
-            return Err(KdError::verify(
+            return Err(VkdError::verify(
                 "audit proof for a shard index out of range",
             ));
         }
@@ -694,7 +694,7 @@ impl<S: KdScheme, R: ShardRouter, V: VectorCommitment> ShardedAuditor<S, R, V> {
 
 // ------------------------------------------------------------------ encodings
 
-impl<S: KdScheme, R: ShardRouter, V: VectorCommitment> ShardedLookupProof<S, R, V> {
+impl<S: VkdScheme, R: ShardRouter, V: VectorCommitment> ShardedLookupProof<S, R, V> {
     /// Bytes added by sharding on top of the inner proof (routing proof,
     /// shard commitment, VC opening, framing).
     pub fn overhead_bytes(&self) -> usize {
@@ -702,21 +702,21 @@ impl<S: KdScheme, R: ShardRouter, V: VectorCommitment> ShardedLookupProof<S, R, 
     }
 }
 
-impl<S: KdScheme, R: ShardRouter, V: VectorCommitment> ShardedHistoryProof<S, R, V> {
+impl<S: VkdScheme, R: ShardRouter, V: VectorCommitment> ShardedHistoryProof<S, R, V> {
     /// Bytes added by sharding on top of the inner proof.
     pub fn overhead_bytes(&self) -> usize {
         self.to_wire().len() - self.inner.to_wire().len()
     }
 }
 
-fn write_opening<S: KdScheme, V: VectorCommitment>(w: &mut Writer, at: &ShardOpening<S, V>) {
+fn write_opening<S: VkdScheme, V: VectorCommitment>(w: &mut Writer, at: &ShardOpening<S, V>) {
     w.u64(at.global_epoch)
         .bytes(&at.vc_root.to_wire())
         .bytes(&at.commitment.to_wire())
         .bytes(&at.opening.to_wire());
 }
 
-fn read_opening<S: KdScheme, V: VectorCommitment>(
+fn read_opening<S: VkdScheme, V: VectorCommitment>(
     r: &mut Reader<'_>,
 ) -> Result<ShardOpening<S, V>> {
     Ok(ShardOpening {
@@ -727,7 +727,7 @@ fn read_opening<S: KdScheme, V: VectorCommitment>(
     })
 }
 
-impl<S: KdScheme, R: ShardRouter, V: VectorCommitment> Wire for ShardedLookupProof<S, R, V> {
+impl<S: VkdScheme, R: ShardRouter, V: VectorCommitment> Wire for ShardedLookupProof<S, R, V> {
     fn to_wire(&self) -> Vec<u8> {
         let mut w = Writer::new();
         w.u32(self.shard).bytes(&self.route.to_wire());
@@ -751,7 +751,7 @@ impl<S: KdScheme, R: ShardRouter, V: VectorCommitment> Wire for ShardedLookupPro
     }
 }
 
-impl<S: KdScheme, R: ShardRouter, V: VectorCommitment> Wire for ShardedHistoryProof<S, R, V> {
+impl<S: VkdScheme, R: ShardRouter, V: VectorCommitment> Wire for ShardedHistoryProof<S, R, V> {
     fn to_wire(&self) -> Vec<u8> {
         let mut w = Writer::new();
         w.u32(self.shard)
@@ -782,7 +782,7 @@ impl<S: KdScheme, R: ShardRouter, V: VectorCommitment> Wire for ShardedHistoryPr
     }
 }
 
-impl<S: KdScheme> Wire for ShardedAuditProof<S> {
+impl<S: VkdScheme> Wire for ShardedAuditProof<S> {
     fn to_wire(&self) -> Vec<u8> {
         let mut w = Writer::new();
         w.u64(self.epoch).u32(self.commitments.len() as u32);

@@ -2,10 +2,10 @@
 #![cfg(feature = "akd")]
 
 use akd::HistoryParams;
-use sharded_kd::adapters::akd::{AkdScheme, AkdShard};
 use sharded_kd::{
     EcVrfRouter, MerkleVc, ShardedAuditProof, ShardedAuditor, ShardedDirectory, Wire,
 };
+use vkd::akd::{AkdDirectory, AkdScheme};
 
 fn label(i: u32) -> Vec<u8> {
     format!("user-{i:020}").into_bytes()
@@ -20,7 +20,7 @@ async fn sharded_akd_end_to_end() {
     for n in [1usize, 2, 4] {
         let mut shards = Vec::new();
         for _ in 0..n {
-            shards.push(AkdShard::in_memory().await.unwrap());
+            shards.push(AkdDirectory::in_memory().await.unwrap());
         }
         let dir = ShardedDirectory::new(shards, EcVrfRouter::insecure_fixed(), MerkleVc)
             .await

@@ -24,17 +24,28 @@ which shards received updates (not which labels).
 
 ## Pieces
 
+The directory interface is the [`vkd`](https://github.com/alireza-shirzad/vkd)
+crate (`VkdServer`, `VkdScheme`, `Wire`). Each directory implements it in its
+own crate; this crate knows none of them.
+
 | Module | What |
 | :--- | :--- |
-| `traits` | `KdScheme` (verifiers, proof types, auditor state) and `KeyDirectory` (async server side) |
 | `router` | `ShardRouter`; `EcVrfRouter` (ECVRF over edwards25519) |
 | `vc` | `VectorCommitment`; `MerkleVc` (SHA-256) |
 | `sharded` | `ShardedDirectory`, `ShardedParams` (client verifiers), `ShardedAuditor` |
-| `remote` | `serve` a shard over TCP; `RemoteShard` client |
+| `remote` | `serve` any `VkdServer` over TCP; `RemoteShard` client |
 | `toy` | a naive directory for testing the transform |
-| `adapters::akd` (feature `akd`) | `AkdShard`: an unmodified `akd::Directory` over any storage |
-| `adapters::aegon` (feature `aegon`) | `AegonShard`: one `aegon::server::Aegon` (BN254, KZH-k) |
-| `adapters::irondict` (feature `irondict`) | `IronShard`: one IronDict dictionary (BN254, KZH-k); needs the `sharded-kd` branch of irondict checked out at `../irondict` |
+
+Directories that implement `vkd`:
+
+| Directory | Where |
+| :--- | :--- |
+| AKD (WhatsApp) | `vkd::akd::AkdDirectory` (feature `akd` of `vkd`; AKD is third-party) |
+| Aegon, one dictionary | `aegon::vkd::AegonVkd` (feature `vkd` of `aegon`) |
+| IronDict | `iron_key::vkd::IronVkd` (feature `vkd` of `iron-key`, `vkd` branch of irondict) |
+
+`vkd` and irondict are expected next to this repository (`../vkd`,
+`../irondict`).
 
 ## Example
 

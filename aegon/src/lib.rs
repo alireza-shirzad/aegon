@@ -50,6 +50,8 @@ pub mod tracing_init;
 /// Shared wire and state types (labels, values, epoch commitments).
 pub mod types;
 pub mod verify;
+#[cfg(feature = "vkd")]
+pub mod vkd;
 
 pub use audit::verify_invariance;
 pub use audit_fs::{AuditFs, AuditFsHooks};

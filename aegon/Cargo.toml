@@ -34,6 +34,9 @@ mimalloc_alloc = []
 # default. The native Poseidon transcript is always compiled in; only
 # the folding circuit and prover sit behind this feature.
 ivc_audit = ["dep:bincode"]
+# Implement the common VKD interface (`vkd` crate) for one `Aegon`
+# dictionary; see `src/vkd.rs`.
+vkd = ["dep:vkd", "dep:async-trait"]
 # Storage backends for `DbSource::Redis` / `DbSource::Rocks`.
 redis = ["dep:redis"]
 rocksdb = ["dep:rocksdb"]
@@ -85,6 +88,10 @@ ff = { version = "0.13" }
 # nova-snark itself uses.
 bincode = { version = "2", features = ["serde"], optional = true }
 tracing = { version = "0.1.40", optional = true }
+# `vkd` feature. https://github.com/alireza-shirzad/vkd, checked out next to
+# this repository.
+vkd = { path = "../../vkd", optional = true }
+async-trait = { version = "0.1", optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 
 [dev-dependencies]

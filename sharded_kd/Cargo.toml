@@ -9,41 +9,32 @@ rust-version = "1.88.0"
 
 [features]
 default = []
-# Adapters. Each pulls in the corresponding directory implementation.
-akd = ["dep:akd", "dep:akd_core", "dep:bincode", "dep:serde"]
-aegon = ["dep:aegon", "dep:ark-bn254", "dep:ark-serialize", "dep:ark-std", "dep:rand_chacha"]
-irondict = ["dep:iron-key", "dep:ark-bn254", "dep:ark-serialize", "dep:rand_chacha"]
+# The end-to-end tests over real directories. Each pulls in that
+# directory's implementation of the `vkd` traits.
+akd = ["vkd/akd", "dep:akd"]
+aegon = ["dep:aegon", "aegon/vkd", "dep:ark-bn254"]
+irondict = ["dep:iron-key"]
 
 [dependencies]
+# The common VKD interface. https://github.com/alireza-shirzad/vkd, checked
+# out next to this repository.
+vkd = { path = "../../vkd" }
 aegon_crypto = { path = "../aegon_crypto", default-features = false, features = ["std", "merlin"] }
 async-trait = "0.1"
 futures = "0.3"
 rayon = { workspace = true }
 sha2 = { workspace = true }
-thiserror = { workspace = true }
 tokio = { version = "1", features = ["sync", "rt", "rt-multi-thread", "macros", "net", "io-util", "time"] }
 
-# --- akd adapter ---
-# Same feature set as the original AKD benchmark (default + whatsapp_v1 + serde).
+# --- for the tests over real directories (see [features]) ---
 akd = { version = "0.13.0", optional = true, features = ["whatsapp_v1", "serde_serialization"] }
-akd_core = { version = "0.13.0", optional = true, features = ["whatsapp_v1", "serde_serialization"] }
-bincode = { version = "1", optional = true }
-serde = { version = "1", optional = true }
-
-# --- aegon adapter ---
 aegon = { path = "../aegon", optional = true }
 ark-bn254 = { workspace = true, optional = true }
-ark-serialize = { workspace = true, optional = true }
-ark-std = { workspace = true, optional = true }
-rand_chacha = { workspace = true, optional = true }
-
-# --- irondict adapter ---
-# The `sharded-kd` branch of https://github.com/alireza-shirzad/irondict,
-# checked out next to this repository.
-iron-key = { path = "../../irondict/iron-key", optional = true, features = ["parallel"] }
+# The `vkd` branch of https://github.com/alireza-shirzad/irondict, checked
+# out next to this repository.
+iron-key = { path = "../../irondict/iron-key", optional = true, features = ["vkd"] }
 
 [dev-dependencies]
-aegon = { path = "../aegon" }
 tokio = { version = "1", features = ["sync", "rt", "rt-multi-thread", "macros", "net", "io-util", "time"] }
 
 [lints]
