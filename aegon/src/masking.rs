@@ -101,6 +101,8 @@ where
     rx: Arc<tokio::sync::Mutex<mpsc::Receiver<P::MaskingPackage>>>,
     num_vars: u32,
     srs_id: String,
+    /// Packages built and the time spent building them.
+    built: Arc<(AtomicU64, AtomicU64)>,
 }
 
 impl<E, P> MaskingServer<E, P>
@@ -126,20 +128,28 @@ where
         producer_count: usize,
     ) -> Self {
         let (tx, rx) = mpsc::channel::<P::MaskingPackage>(queue_size.max(1));
+        let built = Arc::new((AtomicU64::new(0), AtomicU64::new(0)));
         for worker in 0..producer_count.max(1) {
             let pp = Arc::clone(&prover_param);
             let tx = tx.clone();
+            let built = Arc::clone(&built);
             tokio::spawn(async move {
                 loop {
                     let pp = Arc::clone(&pp);
                     let pkg = match tokio::task::spawn_blocking(move || {
-                        <P as aegon_crypto::pcs::PolynomialCommitmentScheme<E>>::
-                            generate_masking_package(pp.as_ref(), num_vars)
+                        let t = std::time::Instant::now();
+                        let r = <P as aegon_crypto::pcs::PolynomialCommitmentScheme<E>>::
+                            generate_masking_package(pp.as_ref(), num_vars);
+                        (r, t.elapsed().as_nanos() as u64)
                     })
                     .await
                     {
-                        Ok(Ok(pkg)) => pkg,
-                        Ok(Err(e)) => {
+                        Ok((Ok(pkg), ns)) => {
+                            built.0.fetch_add(1, Ordering::Relaxed);
+                            built.1.fetch_add(ns, Ordering::Relaxed);
+                            pkg
+                        }
+                        Ok((Err(e), _)) => {
                             eprintln!("masking producer {worker}: PCS error {e:?}");
                             tokio::time::sleep(Duration::from_millis(250)).await;
                             continue;
@@ -162,6 +172,7 @@ where
             rx: Arc::new(tokio::sync::Mutex::new(rx)),
             num_vars: num_vars as u32,
             srs_id,
+            built,
         }
     }
 
@@ -211,6 +222,8 @@ where
         Ok(Response::new(InfoResponse {
             num_vars: self.num_vars,
             srs_id: self.srs_id.clone(),
+            packages_built: self.built.0.load(Ordering::Relaxed),
+            build_ns: self.built.1.load(Ordering::Relaxed),
         }))
     }
 }
@@ -371,6 +384,14 @@ where
 
     /// Fetch one pre-built package for a `num_vars`-variable opening.
     pub fn fetch_package(&self, num_vars: usize) -> Result<P::MaskingPackage, AegonError> {
+        self.fetch_package_sized(num_vars).map(|(p, _)| p)
+    }
+
+    /// [`Self::fetch_package`], also returning the package's encoded size.
+    pub fn fetch_package_sized(
+        &self,
+        num_vars: usize,
+    ) -> Result<(P::MaskingPackage, usize), AegonError> {
         let (resp, rx) = std::sync::mpsc::sync_channel(1);
         self.tx
             .send(ClientRequest::Fetch {
@@ -381,7 +402,7 @@ where
         let bytes = rx
             .recv()
             .map_err(|_| AegonError::Config("masking response channel dropped".into()))??;
-        decode::<P::MaskingPackage>(&bytes)
+        Ok((decode::<P::MaskingPackage>(&bytes)?, bytes.len()))
     }
 
     /// The server's `(num_vars, srs_id)`.
@@ -394,6 +415,19 @@ where
             .recv()
             .map_err(|_| AegonError::Config("masking response channel dropped".into()))??;
         Ok((info.num_vars as usize, info.srs_id))
+    }
+
+    /// The server's packages built so far and the total time spent
+    /// building them (ns).
+    pub fn build_stats(&self) -> Result<(u64, u64), AegonError> {
+        let (resp, rx) = std::sync::mpsc::sync_channel(1);
+        self.tx
+            .send(ClientRequest::Info { resp })
+            .map_err(|_| AegonError::Config("masking worker has stopped".into()))?;
+        let info = rx
+            .recv()
+            .map_err(|_| AegonError::Config("masking response channel dropped".into()))??;
+        Ok((info.packages_built, info.build_ns))
     }
 }
 
@@ -451,6 +485,12 @@ pub struct MaskingStats {
     /// Packages generated inline (no masking server attached, or none
     /// answered).
     pub inline: u64,
+    /// Total time fetching remote packages, as this dictionary waited (ns).
+    pub remote_fetch_ns: u64,
+    /// Total encoded bytes of remote packages received.
+    pub remote_bytes: u64,
+    /// Total time generating packages inline (ns).
+    pub inline_ns: u64,
 }
 
 /// Masking servers on demand: a set of remote masking servers that can be
@@ -477,6 +517,9 @@ where
     srs_id: String,
     remote: AtomicU64,
     inline: AtomicU64,
+    remote_fetch_ns: AtomicU64,
+    remote_bytes: AtomicU64,
+    inline_ns: AtomicU64,
 }
 
 impl<E, P> MaskingSet<E, P>
@@ -497,6 +540,9 @@ where
             srs_id,
             remote: AtomicU64::new(0),
             inline: AtomicU64::new(0),
+            remote_fetch_ns: AtomicU64::new(0),
+            remote_bytes: AtomicU64::new(0),
+            inline_ns: AtomicU64::new(0),
         }
     }
 
@@ -551,7 +597,22 @@ where
         MaskingStats {
             remote: self.remote.load(Ordering::Relaxed),
             inline: self.inline.load(Ordering::Relaxed),
+            remote_fetch_ns: self.remote_fetch_ns.load(Ordering::Relaxed),
+            remote_bytes: self.remote_bytes.load(Ordering::Relaxed),
+            inline_ns: self.inline_ns.load(Ordering::Relaxed),
         }
+    }
+
+    /// Packages built by the attached masking servers and their total build
+    /// time (ns), summed over members that answer. Blocks on one request
+    /// per member; call between measurements.
+    pub fn member_build_stats(&self) -> (u64, u64) {
+        let members: Vec<Arc<Member<E, P>>> =
+            self.members.read().expect("masking set poisoned").clone();
+        members
+            .iter()
+            .filter_map(|m| m.client.build_stats().ok())
+            .fold((0, 0), |(n, ns), (a, b)| (n + a, ns + b))
     }
 
     /// One package: from the next member that answers, else inline.
@@ -561,10 +622,14 @@ where
         for _ in 0..members.len() {
             let i = self.cursor.fetch_add(1, Ordering::Relaxed) % members.len();
             let m = &members[i];
-            match m.client.fetch_package(num_vars) {
-                Ok(pkg) => {
+            let t = std::time::Instant::now();
+            match m.client.fetch_package_sized(num_vars) {
+                Ok((pkg, len)) => {
                     m.failures.store(0, Ordering::Relaxed);
                     self.remote.fetch_add(1, Ordering::Relaxed);
+                    self.remote_fetch_ns
+                        .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    self.remote_bytes.fetch_add(len as u64, Ordering::Relaxed);
                     return Ok(pkg);
                 }
                 Err(e) => {
@@ -579,11 +644,16 @@ where
             }
         }
         self.inline.fetch_add(1, Ordering::Relaxed);
-        <P as aegon_crypto::pcs::PolynomialCommitmentScheme<E>>::generate_masking_package(
-            self.prover_param.as_ref(),
-            num_vars,
-        )
-        .map_err(AegonError::from)
+        let t = std::time::Instant::now();
+        let pkg =
+            <P as aegon_crypto::pcs::PolynomialCommitmentScheme<E>>::generate_masking_package(
+                self.prover_param.as_ref(),
+                num_vars,
+            )
+            .map_err(AegonError::from);
+        self.inline_ns
+            .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        pkg
     }
 }
 
@@ -696,6 +766,7 @@ impl From<ControlResponse> for ControlState {
             stats: MaskingStats {
                 remote: r.remote_packages,
                 inline: r.inline_packages,
+                ..Default::default()
             },
         }
     }

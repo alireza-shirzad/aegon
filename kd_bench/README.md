@@ -16,11 +16,13 @@ MySQL storage as in WhatsApp's deployment, and IronDict sharded the same way.
     IronDict's client derives the shards' SRS from the same `--iron-seed`.
 
 Aegon: before each level's last preload batch, the labels to be sampled get
-`--history-changes` (default 5) value changes, one publish each
-(`history_changes_publish_ms_total`), so the history query returns the last
-5 changes; the audited epoch is still the last preload batch. A level
-preloaded in one batch is split in two, so there are labels registered
-before its last batch.
+`--history-updates` (default 4) value updates, one publish each
+(`history_updates_publish_ms_total`). With its registration a label then has
+5 changes, what a shard keeps by default (`kd_shard_server
+--history-changes`), so the history query (the last 5) and every depth in
+`--history-depths` are answerable. The audited epoch is still the last
+preload batch. Aegon and IronDict sample labels registered before a level's
+last batch, so a level preloaded in one batch is split in two.
 
 History queries: AKD's complete key history. IronDict's self-audit,
 "unchanged since the shard's previous epoch" (two openings whatever the
@@ -39,6 +41,33 @@ The JSON schema of `bench-results/akd-mysql/*.json` (nothing removed), plus:
 | `shard_overhead_bytes`, `akd_*_proof_bytes` | sharded: bytes added by sharding, and the directory's own proofs (named for AKD; IronDict's for IronDict) |
 | `audit_epoch_updates`, `audit_shards` | size of the audited epoch |
 | `verify_ok`, `audit_verify_ok` | every proof is checked |
+
+### Network, bulletin board and resources
+
+None of these is measured inside a timed operation: byte counters are read
+before and after a publish, commitment sizes after it returns, and shard
+statistics once per level after every timed phase.
+
+| Field | Meaning |
+| :--- | :--- |
+| `publish_bench.batches[].samples_bytes_to_shards`, `samples_bytes_from_shards` | coordinator-shard traffic of each sample publish (frames included) |
+| `publish_bench.batches[].board_top_bytes`, `samples_board_shard_commitments_bytes` | what the epoch posts to the bulletin board: the top commitment (epoch and digest, 40 B) and every shard's commitment; `total_commit_bytes` is their sum (unsharded: AKD's root commitment) |
+| `preload_traffic`, `history_updates_traffic` | the same totals over a level's preload publishes and history-update publishes: `epochs`, `to_shards_bytes`, `from_shards_bytes`, `board_bytes` |
+| `shard_stats[]` | per shard, at the end of the level: `rss_kb`, `peak_rss_kb` of the shard server; AKD: `mysql_bytes` (data and indexes, from `information_schema`, which InnoDB refreshes periodically); Aegon: `history_bytes`, `labels`, `epoch`, and `masking.*` |
+| `masking.remote_packages`, `remote_fetch_ns`, `remote_bytes` | packages from masking servers: count, total wait, total size |
+| `masking.inline_packages`, `inline_ns` | packages the shard built itself: count, total build time |
+| `masking.servers_packages_built`, `servers_build_ns` | what the attached masking servers built in total (a server shared by several shards is reported by each) |
+
+### Aegon history depths
+
+`history_depths.samples[]` has one query per sampled label per depth in
+`--history-depths` (default `1,5,full`): `entries`, `complete`,
+`coordinator_ns`, `shard_server_ns`, `verify_ns`, `bytes`, and the
+breakdown below. `history_depths.summary` gives per depth the number
+verified and the medians. A depth beyond what the shards keep fails with
+"not retained" unless the label's history is shorter; to measure, e.g.,
+depth 10, start the shards with `--history-changes 10` and run with
+`--history-updates 9`.
 
 ### Aegon fast-forward
 

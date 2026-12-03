@@ -7,6 +7,7 @@
 //! sample audits of the last epoch, time publishes at several batch sizes,
 //! then sweep lookup throughput over concurrency.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -159,10 +160,7 @@ fn ff_summary(samples: &[FastForwardSample], cached: bool) -> serde_json::Value 
 
 /// Merges a shard's server-time parts (`label.open_ns` becomes
 /// `label.server_open_ns`) and the client's parts into one map.
-fn breakdown(
-    server: Vec<(String, u64)>,
-    client: Vec<(String, u64)>,
-) -> std::collections::BTreeMap<String, u64> {
+fn breakdown(server: Vec<(String, u64)>, client: Vec<(String, u64)>) -> BTreeMap<String, u64> {
     let server = server.into_iter().map(|(k, v)| match k.rsplit_once('.') {
         Some((path, leaf)) => (format!("{path}.server_{leaf}"), v),
         None => (format!("server_{k}"), v),
@@ -245,11 +243,20 @@ struct Args {
     throughput_lookup_kind: String,
     #[arg(long, default_value_t = 1)]
     prefill_seed: u64,
-    /// Aegon: value changes given to each sampled label before its level's
-    /// last preload batch (one publish per change), so the history query
-    /// (the last 5 changes) returns that many.
-    #[arg(long, default_value_t = 5)]
-    history_changes: u32,
+    /// Aegon: value updates given to each sampled label before its level's
+    /// last preload batch (one publish each). With its registration, a
+    /// label then has this many changes plus one: the default 4 gives 5,
+    /// exactly what a shard keeps by default, so every history query
+    /// (`--history-depths`) is answerable.
+    #[arg(long, default_value_t = 4)]
+    history_updates: u32,
+    /// Aegon: history queries measured per level, as numbers of most recent
+    /// changes, or `full` for the whole history. A depth beyond what the
+    /// shards keep (`kd_shard_server --history-changes`) is answered only if
+    /// the label's history is shorter; otherwise it is recorded as not
+    /// retained.
+    #[arg(long, value_delimiter = ',', default_value = "1,5,full")]
+    history_depths: Vec<String>,
     #[arg(long)]
     output: String,
     /// Unsharded mode: the MySQL to use.
@@ -340,6 +347,37 @@ struct PublishTiming {
     total_ms: f64,
     route_ms: f64,
     max_shard_ms: f64,
+    /// Coordinator-shard traffic of the publish (frames included).
+    to_shards_bytes: u64,
+    from_shards_bytes: u64,
+    /// What the epoch posts to the bulletin board: the top commitment
+    /// (epoch and digest, 40 bytes) and every shard's commitment.
+    board_top_bytes: u64,
+    board_shard_commitments_bytes: u64,
+}
+
+impl PublishTiming {
+    fn board_bytes(&self) -> u64 {
+        self.board_top_bytes + self.board_shard_commitments_bytes
+    }
+}
+
+/// Totals over a level's preload publishes.
+#[derive(Default, serde::Serialize)]
+struct PublishTotals {
+    epochs: u64,
+    to_shards_bytes: u64,
+    from_shards_bytes: u64,
+    board_bytes: u64,
+}
+
+impl PublishTotals {
+    fn add(&mut self, t: &PublishTiming) {
+        self.epochs += 1;
+        self.to_shards_bytes += t.to_shards_bytes;
+        self.from_shards_bytes += t.from_shards_bytes;
+        self.board_bytes += t.board_bytes();
+    }
 }
 
 /// sharded_kd over remote shards of one directory, and the posted top
@@ -442,8 +480,25 @@ impl<S: BenchScheme> ShardedTarget<S> {
             .collect()
     }
 
+    /// Bytes sent to and received from all shards so far.
+    fn traffic(&self) -> (u64, u64) {
+        (0..self.dir.n_shards())
+            .map(|j| self.dir.shard(j).bytes_transferred())
+            .fold((0, 0), |(a, b), (x, y)| (a + x, b + y))
+    }
+
     async fn publish(&mut self, batch: Vec<(Vec<u8>, Vec<u8>)>) -> PublishTiming {
+        let before = self.traffic();
         let (top, r) = self.dir.publish_with_report(batch).await.expect("publish");
+        let after = self.traffic();
+        // Measured after the publish returns, so it adds nothing to its time.
+        let commitments = self
+            .dir
+            .commitments_at(top.epoch)
+            .await
+            .expect("commitments");
+        let board_shard_commitments_bytes =
+            commitments.iter().map(|c| c.to_wire().len() as u64).sum();
         self.board.push(top);
         self.follow(top).await;
         let max_shard = r.shard_ns.iter().max().copied().unwrap_or(0);
@@ -451,7 +506,20 @@ impl<S: BenchScheme> ShardedTarget<S> {
             total_ms: r.total_ns as f64 / 1e6,
             route_ms: r.route_ns as f64 / 1e6,
             max_shard_ms: max_shard as f64 / 1e6,
+            to_shards_bytes: after.0 - before.0,
+            from_shards_bytes: after.1 - before.1,
+            board_top_bytes: 8 + top.digest.len() as u64,
+            board_shard_commitments_bytes,
         }
+    }
+
+    /// Every shard's statistics (process memory, storage, masking).
+    async fn shard_stats(&self) -> Vec<BTreeMap<String, u64>> {
+        let mut out = Vec::new();
+        for j in 0..self.dir.n_shards() {
+            out.push(self.dir.shard(j).server_stats().await.into_iter().collect());
+        }
+        out
     }
 
     /// The history query for `label` (it depends on the label's shard's
@@ -557,6 +625,85 @@ impl<S: BenchScheme> ShardedTarget<S> {
     }
 }
 
+impl ShardedTarget<AegonScheme> {
+    /// One history query of `depth` (a number of most recent changes, or
+    /// `full`) for `label_idx`: coordinator and shard time, client
+    /// verification, bytes, and the cost breakdown.
+    async fn history_depth_sample(&self, label_idx: u64, depth: &str) -> serde_json::Value {
+        let (dir, params) = (&self.dir, &self.params);
+        let label = label_of(label_idx);
+        let n: u64 = match depth {
+            "full" => u64::MAX,
+            d => d.parse().expect("--history-depths: a number or `full`"),
+        };
+        let top = dir.top().await;
+        let t = Instant::now();
+        let h = match dir.history(&label, &n).await {
+            Ok(h) => h,
+            Err(e) => {
+                return json!({ "depth": depth, "label_idx": label_idx, "ok": false,
+                               "error": e.to_string() })
+            }
+        };
+        let coordinator_ns = ns(t);
+        let shard = dir.shard(h.shard as usize);
+        let shard_server_ns = shard.last_server_ns().unwrap_or(0);
+        let server_parts = shard.last_server_breakdown();
+        let board = |e: u64| self.board.get(e as usize).cloned();
+        let t = Instant::now();
+        let ok = params.verify_history(&top, board, &label, &n, &h).is_ok();
+        let verify_ns = ns(t);
+        let breakdown_map = if ok {
+            let cs: Vec<_> = h.at.iter().map(|o| o.commitment.clone()).collect();
+            breakdown(
+                server_parts,
+                AegonScheme::history_client_breakdown(&params.inner, &cs, &label, &h.inner),
+            )
+        } else {
+            BTreeMap::new()
+        };
+        json!({
+            "depth": depth,
+            "label_idx": label_idx,
+            "ok": ok,
+            "entries": h.inner.0.changes.len(),
+            "complete": h.inner.0.complete,
+            "coordinator_ns": coordinator_ns,
+            "shard_server_ns": shard_server_ns,
+            "verify_ns": verify_ns,
+            "bytes": h.to_wire().len(),
+            "inner_bytes": h.inner.to_wire().len(),
+            "breakdown": breakdown_map,
+        })
+    }
+}
+
+/// Per depth: how many queries were answered and verified, and their
+/// median shard time, verify time, bytes and entries.
+fn history_depth_summary(depths: &[String], samples: &[serde_json::Value]) -> serde_json::Value {
+    let per_depth: Vec<serde_json::Value> = depths
+        .iter()
+        .map(|d| {
+            let of: Vec<&serde_json::Value> = samples
+                .iter()
+                .filter(|s| s["depth"] == d.as_str())
+                .collect();
+            let ok: Vec<&&serde_json::Value> = of.iter().filter(|s| s["ok"] == true).collect();
+            let med = |k: &str| pct(ok.iter().filter_map(|s| s[k].as_f64()).collect(), 50.0);
+            json!({
+                "depth": d,
+                "queries": of.len(),
+                "verified": ok.len(),
+                "median_shard_server_ms": med("shard_server_ns") / 1e6,
+                "median_verify_ms": med("verify_ns") / 1e6,
+                "median_bytes": med("bytes"),
+                "median_entries": med("entries"),
+            })
+        })
+        .collect();
+    json!(per_depth)
+}
+
 impl<S: BenchScheme + FastForwardScheme> ShardedTarget<S> {
     /// A client fast-forwards its label's shard to the current epoch.
     async fn fast_forward_sample(&self, sample_idx: usize, label: &[u8]) -> FastForwardSample {
@@ -631,6 +778,23 @@ impl LookupHandle {
 }
 
 impl Target {
+    /// Every shard's statistics; read between measurements. Unsharded:
+    /// this process's memory and the MySQL database size.
+    async fn shard_stats(&self, mysql: &MySqlArgs) -> Vec<BTreeMap<String, u64>> {
+        match self {
+            Self::Unsharded { .. } => {
+                let mut m = BTreeMap::from([("rss_kb".to_string(), rss_kb())]);
+                if let Some(b) = kd_bench::mysql_db_bytes(mysql).await {
+                    m.insert("mysql_bytes".into(), b);
+                }
+                vec![m]
+            }
+            Self::ShardedAkd(t) => t.shard_stats().await,
+            Self::ShardedIron(t) => t.shard_stats().await,
+            Self::ShardedAegon(t) => t.shard_stats().await,
+        }
+    }
+
     fn handle(&self) -> LookupHandle {
         match self {
             Self::Unsharded { shard, .. } => LookupHandle::Unsharded(Arc::clone(shard)),
@@ -657,11 +821,16 @@ impl Target {
                 let t = Instant::now();
                 let c = shard.publish(batch).await.expect("publish");
                 let ms = t.elapsed().as_secs_f64() * 1e3;
+                let board = c.to_wire().len() as u64;
                 *prev = std::mem::replace(cur, c);
                 PublishTiming {
                     total_ms: ms,
                     route_ms: 0.0,
                     max_shard_ms: 0.0, // sharded-only column
+                    to_shards_bytes: 0,
+                    from_shards_bytes: 0,
+                    board_top_bytes: board,
+                    board_shard_commitments_bytes: 0,
                 }
             }
             Self::ShardedAkd(t) => t.publish(batch).await,
@@ -961,8 +1130,8 @@ async fn main() {
     let mut levels = Vec::new();
     // Value versions of the history-change publishes (0 is the preload).
     let mut version = 0u32;
-    let history_changes = if args.dict == Dict::Aegon {
-        args.history_changes
+    let history_updates = if args.dict == Dict::Aegon {
+        args.history_updates
     } else {
         0
     };
@@ -978,16 +1147,21 @@ async fn main() {
         let mut rng = StdRng::seed_from_u64(args.prefill_seed + level as u64);
         let mut sampled: Option<Vec<u64>> = None;
         let mut history_ms = 0f64;
+        let (mut preload_totals, mut history_totals) =
+            (PublishTotals::default(), PublishTotals::default());
         while current < target_count {
             let mut n = (args.publish_batch_size as u64).min(target_count - current);
-            if history_changes > 0 && current + n == target_count {
-                // The last batch. Sample labels registered before it and
-                // change their values, so their history has changes and the
-                // audited epoch is still this batch. A level loaded in one
-                // batch is split in two to have such labels.
-                if current == 0 {
-                    n = (n / 2).max(1);
-                }
+            // Aegon and IronDict sample labels registered before the last
+            // batch (see `pool` below), so a level loaded in one batch is
+            // split in two to have such labels.
+            let samples_prior = matches!(args.dict, Dict::Aegon | Dict::Irondict);
+            if samples_prior && current == 0 && n == target_count && n > 1 {
+                n /= 2;
+            }
+            if history_updates > 0 && current + n == target_count {
+                // The last batch. Aegon: change the sampled labels' values
+                // first, so their history has changes and the audited epoch
+                // is still this batch.
                 if current > 0 {
                     let ids: Vec<u64> = (0..args.samples_per_level)
                         .map(|_| rng.random_range(0..current))
@@ -995,13 +1169,15 @@ async fn main() {
                     let mut unique = ids.clone();
                     unique.sort_unstable();
                     unique.dedup();
-                    for _ in 0..history_changes {
+                    for _ in 0..history_updates {
                         version += 1;
                         let batch = unique.iter().map(|&i| (label_of(i), value_of(i, version)));
-                        history_ms += target.publish(batch.collect()).await.total_ms;
+                        let t = target.publish(batch.collect()).await;
+                        history_ms += t.total_ms;
+                        history_totals.add(&t);
                     }
                     eprintln!(
-                        "  history: {} labels x {history_changes} value changes in {history_ms:.0} ms",
+                        "  history: {} labels x {history_updates} value changes in {history_ms:.0} ms",
                         unique.len()
                     );
                     sampled = Some(ids);
@@ -1012,6 +1188,7 @@ async fn main() {
                 .collect();
             let t = target.publish(batch).await;
             preload_ms += t.total_ms;
+            preload_totals.add(&t);
             current += n;
             last_batch = n;
             eprintln!(
@@ -1047,6 +1224,33 @@ async fn main() {
             pct(lookups.iter().map(|s| s.value_lookup_total_bytes as f64).collect(), 50.0) as u64,
             pct(lookups.iter().map(|s| s.verify_lookup_history_ns as f64 / 1e6).collect(), 50.0),
         );
+
+        // Aegon: history at several depths, on the same labels.
+        let history_depths = match &target {
+            Target::ShardedAegon(t) => {
+                let mut samples = Vec::new();
+                for d in &args.history_depths {
+                    for s in &lookups {
+                        samples.push(t.history_depth_sample(s.label_idx, d).await);
+                    }
+                }
+                let summary = history_depth_summary(&args.history_depths, &samples);
+                for d in summary.as_array().into_iter().flatten() {
+                    eprintln!(
+                        "  history depth {}: {}/{} verified, shard {:.1} ms, verify {:.1} ms, {} B, {} entries",
+                        d["depth"].as_str().unwrap_or("?"),
+                        d["verified"],
+                        d["queries"],
+                        d["median_shard_server_ms"].as_f64().unwrap_or(0.0),
+                        d["median_verify_ms"].as_f64().unwrap_or(0.0),
+                        d["median_bytes"],
+                        d["median_entries"],
+                    );
+                }
+                json!({ "summary": summary, "samples": samples })
+            }
+            _ => serde_json::Value::Null,
+        };
 
         let mut audits = Vec::new();
         for i in 0..args.audit_samples {
@@ -1099,6 +1303,7 @@ async fn main() {
         let mut publish_batches = Vec::new();
         for &bs in &args.publish_batch_sizes {
             let (mut total, mut route, mut shard) = (vec![], vec![], vec![]);
+            let (mut to_shards, mut from_shards, mut board) = (vec![], vec![], vec![]);
             for _ in 0..args.publish_samples_per_batch {
                 let batch = (current..current + bs as u64)
                     .map(|i| (label_of(i), value_of(i, 0)))
@@ -1109,23 +1314,42 @@ async fn main() {
                 total.push(t.total_ms);
                 route.push(t.route_ms);
                 shard.push(t.max_shard_ms);
+                to_shards.push(t.to_shards_bytes);
+                from_shards.push(t.from_shards_bytes);
+                board.push((t.board_top_bytes, t.board_shard_commitments_bytes));
             }
-            let mut b = PublishBatchSample::new(bs, total, 32);
+            let mut b = PublishBatchSample::new(bs, total, board.first().map_or(0, |b| b.0 + b.1));
             b.samples_route_ms = route;
             b.samples_max_shard_ms = shard;
-            eprintln!("  publish batch={bs}: median {:.1} ms", b.median_ms);
+            b.samples_bytes_to_shards = to_shards;
+            b.samples_bytes_from_shards = from_shards;
+            b.board_top_bytes = board.first().map_or(0, |b| b.0);
+            b.samples_board_shard_commitments_bytes = board.iter().map(|b| b.1).collect();
+            eprintln!(
+                "  publish batch={bs}: median {:.1} ms, {} B to shards, {} B from shards, {} B to the board",
+                b.median_ms,
+                b.samples_bytes_to_shards.first().copied().unwrap_or(0),
+                b.samples_bytes_from_shards.first().copied().unwrap_or(0),
+                b.total_commit_bytes
+            );
             publish_batches.push(b);
         }
 
         let conc = throughput_sweep(target.handle(), current.max(1), &args).await;
         let masking = masking_state(&args.masking_controls).await;
+        // Read after every timed phase of the level, so it costs them nothing.
+        let shard_stats = target.shard_stats(&args.mysql).await;
 
         levels.push(json!({
             "preload_count": target_count,
             "current_count_after_topup": current,
             "preload_publish_ms_total": preload_ms as u64,
-            "history_changes_publish_ms_total": history_ms as u64,
+            "history_updates_publish_ms_total": history_ms as u64,
+            "preload_traffic": preload_totals,
+            "history_updates_traffic": history_totals,
+            "history_depths": history_depths,
             "rss_kb": rss_kb(),
+            "shard_stats": shard_stats,
             "lookup": { "sample_count": lookups.len(), "samples": lookups },
             "publish_bench": { "batches": publish_batches },
             "audit": { "samples": audits },
@@ -1205,9 +1429,10 @@ fn write_output(
                                    (labels sampled from before the last preload batch)",
                 Dict::Aegon => "the last 5 value changes (fewer if that is the whole \
                                 history; labels sampled from before the last preload batch, \
-                                each given history_changes value changes before it)",
+                                each given history_updates value updates before it)",
             },
-            "history_changes": if args.dict == Dict::Aegon { args.history_changes } else { 0 },
+            "history_updates": if args.dict == Dict::Aegon { args.history_updates } else { 0 },
+            "history_depths": if args.dict == Dict::Aegon { args.history_depths.clone() } else { vec![] },
         },
         "setup_ms": setup_ms,
         "initial_prefill_ms": 0,

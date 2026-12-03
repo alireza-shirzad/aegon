@@ -179,6 +179,18 @@ pub struct PublishBatchSample {
     pub samples_route_ms: Vec<f64>,
     /// Per-sample slowest shard's server-side publish time.
     pub samples_max_shard_ms: Vec<f64>,
+    /// Coordinator-shard traffic of each sample publish, frames included.
+    #[serde(default)]
+    pub samples_bytes_to_shards: Vec<u64>,
+    #[serde(default)]
+    pub samples_bytes_from_shards: Vec<u64>,
+    /// Posted to the bulletin board per epoch: the top commitment (epoch
+    /// and digest), and every shard's commitment (per sample).
+    /// `total_commit_bytes` is their sum for the first sample.
+    #[serde(default)]
+    pub board_top_bytes: u64,
+    #[serde(default)]
+    pub samples_board_shard_commitments_bytes: Vec<u64>,
 }
 
 impl PublishBatchSample {
@@ -200,6 +212,10 @@ impl PublishBatchSample {
             total_commit_bytes,
             samples_route_ms: vec![],
             samples_max_shard_ms: vec![],
+            samples_bytes_to_shards: vec![],
+            samples_bytes_from_shards: vec![],
+            board_top_bytes: 0,
+            samples_board_shard_commitments_bytes: vec![],
         }
     }
 }

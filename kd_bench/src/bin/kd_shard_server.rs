@@ -108,6 +108,10 @@ async fn main() -> std::io::Result<()> {
                 "kd_shard_server: AKD over MySQL `{}` listening on {}",
                 args.mysql.mysql_db, args.listen
             );
+            let shard = kd_bench::WithMySqlStats {
+                inner: shard,
+                mysql: args.mysql.clone(),
+            };
             sharded_kd::remote::serve(Arc::new(shard), listener).await
         }
         Dict::Irondict => {

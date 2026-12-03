@@ -806,6 +806,37 @@ where
         self.last_breakdown.lock().unwrap().clone()
     }
 
+    /// History store size, label count, and where masking packages came
+    /// from and what they cost (including the attached masking servers'
+    /// build time, one request each).
+    async fn server_stats(&self) -> Vec<(String, u64)> {
+        let (history_bytes, epoch) = {
+            let a = self.aegon.read().unwrap();
+            (a.history_bytes(), a.epoch())
+        };
+        let mut out = vec![
+            ("history_bytes".to_string(), history_bytes),
+            ("labels".into(), self.values.read().unwrap().len() as u64),
+            ("epoch".into(), epoch),
+        ];
+        if let Some(set) = self.masking.clone() {
+            let m = set.stats();
+            let (built, build_ns) = tokio::task::spawn_blocking(move || set.member_build_stats())
+                .await
+                .unwrap_or((0, 0));
+            out.extend([
+                ("masking.remote_packages".to_string(), m.remote),
+                ("masking.remote_fetch_ns".into(), m.remote_fetch_ns),
+                ("masking.remote_bytes".into(), m.remote_bytes),
+                ("masking.inline_packages".into(), m.inline),
+                ("masking.inline_ns".into(), m.inline_ns),
+                ("masking.servers_packages_built".into(), built),
+                ("masking.servers_build_ns".into(), build_ns),
+            ]);
+        }
+        out
+    }
+
     async fn audit(&self, prev_epoch: u64) -> Result<AegonAuditProof> {
         let have = self.blocking(|a| Ok(a.read().unwrap().epoch())).await?;
         if prev_epoch + 1 > have {

@@ -29,6 +29,7 @@ const OP_COMMITMENT: u8 = 0;
 const OP_PUBLISH: u8 = 1;
 const OP_LOOKUP: u8 = 2;
 const OP_HISTORY: u8 = 3;
+const OP_STATS: u8 = 6;
 const OP_AUDIT: u8 = 4;
 const OP_FAST_FORWARD: u8 = 5;
 
@@ -114,6 +115,17 @@ async fn handle<D: VkdServer>(dir: &D, req: &[u8]) -> Result<Vec<u8>> {
             dir.history(&label, &params).await?.to_wire()
         }
         OP_AUDIT => dir.audit(r.u64()?).await?.to_wire(),
+        OP_STATS => {
+            // The server process's memory, then the directory's own stats.
+            let mut stats = process_memory();
+            stats.extend(dir.server_stats().await);
+            let mut w = Writer::new();
+            w.u32(stats.len() as u32);
+            for (name, v) in &stats {
+                w.bytes(name.as_bytes()).u64(*v);
+            }
+            w.0
+        }
         OP_FAST_FORWARD => {
             return Err(VkdError::Invalid(
                 "this directory does not support fast-forward".into(),
@@ -122,6 +134,23 @@ async fn handle<D: VkdServer>(dir: &D, req: &[u8]) -> Result<Vec<u8>> {
         _ => return Err(VkdError::Decode(format!("unknown op {op}"))),
     };
     Ok(out)
+}
+
+/// This process's resident memory now and at its peak, in KiB (Linux).
+fn process_memory() -> Vec<(String, u64)> {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(name))
+            .and_then(|r| r.split_whitespace().next())
+            .and_then(|kb| kb.parse().ok())
+            .unwrap_or(0)
+    };
+    vec![
+        ("rss_kb".into(), field("VmRSS:")),
+        ("peak_rss_kb".into(), field("VmHWM:")),
+    ]
 }
 
 async fn serve_conn<H: Handler>(dir: Arc<H>, mut s: TcpStream) -> std::io::Result<()> {
@@ -210,6 +239,8 @@ pub struct RemoteShard<S: VkdScheme> {
     last_server_ns: AtomicU64,
     last_response_bytes: AtomicU64,
     last_breakdown: std::sync::Mutex<Vec<(String, u64)>>,
+    bytes_sent: AtomicU64,
+    bytes_received: AtomicU64,
 }
 
 impl<S: VkdScheme> RemoteShard<S> {
@@ -229,6 +260,8 @@ impl<S: VkdScheme> RemoteShard<S> {
             last_server_ns: AtomicU64::new(0),
             last_response_bytes: AtomicU64::new(0),
             last_breakdown: Default::default(),
+            bytes_sent: AtomicU64::new(0),
+            bytes_received: AtomicU64::new(0),
         };
         shard.commitment().await?; // fail fast if unreachable
         Ok(shard)
@@ -237,6 +270,15 @@ impl<S: VkdScheme> RemoteShard<S> {
     /// Size of the most recent response on the wire.
     pub fn last_response_bytes(&self) -> u64 {
         self.last_response_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Bytes sent to and received from this shard so far, frames included
+    /// (for per-publish network cost: read before and after).
+    pub fn bytes_transferred(&self) -> (u64, u64) {
+        (
+            self.bytes_sent.load(Ordering::Relaxed),
+            self.bytes_received.load(Ordering::Relaxed),
+        )
     }
 
     async fn call(&self, req: Vec<u8>) -> Result<Vec<u8>> {
@@ -253,6 +295,11 @@ impl<S: VkdScheme> RemoteShard<S> {
         };
         write_frame(&mut conn, &req).await.map_err(io)?;
         let resp = read_frame(&mut conn).await.map_err(io)?;
+        // Frames carry an 8-byte length prefix.
+        self.bytes_sent
+            .fetch_add(req.len() as u64 + 8, Ordering::Relaxed);
+        self.bytes_received
+            .fetch_add(resp.len() as u64 + 8, Ordering::Relaxed);
         self.idle.lock().await.push(conn);
         let mut r = Reader(&resp);
         let status = r.u32()?;
@@ -328,6 +375,27 @@ impl<S: VkdScheme> VkdServer for RemoteShard<S> {
 
     fn last_server_breakdown(&self) -> Vec<(String, u64)> {
         self.last_breakdown.lock().unwrap().clone()
+    }
+
+    /// The remote server's statistics (process memory and the directory's
+    /// own); empty if the shard cannot be reached.
+    async fn server_stats(&self) -> Vec<(String, u64)> {
+        let Ok(resp) = self.call(op(OP_STATS).0).await else {
+            return Vec::new();
+        };
+        let mut r = Reader(&resp);
+        let mut out = Vec::new();
+        let Ok(n) = r.u32() else { return out };
+        for _ in 0..n {
+            let (Ok(name), Ok(v)) = (
+                r.bytes().map(|b| String::from_utf8_lossy(b).into_owned()),
+                r.u64(),
+            ) else {
+                break;
+            };
+            out.push((name, v));
+        }
+        out
     }
 }
 

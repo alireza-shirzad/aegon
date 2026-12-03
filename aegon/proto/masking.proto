@@ -33,6 +33,10 @@ message InfoResponse {
   uint32 num_vars = 1;
   // Hex SHA-256 of the compressed verifier key (`aegon::srs::srs_id`).
   string srs_id = 2;
+  // Packages this server has built so far, and the total time spent
+  // building them (nanoseconds, summed over producers).
+  uint64 packages_built = 3;
+  uint64 build_ns = 4;
 }
 
 // Hosted by a dictionary server: attach and detach masking servers at

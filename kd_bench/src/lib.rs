@@ -95,3 +95,84 @@ pub async fn akd_vrf_public_key() -> Vec<u8> {
         .as_bytes()
         .to_vec()
 }
+
+/// Bytes the MySQL database `m.mysql_db` occupies (data and indexes), from
+/// `information_schema`, which InnoDB updates periodically rather than on
+/// every write. `None` if MySQL cannot be queried.
+pub async fn mysql_db_bytes(m: &MySqlArgs) -> Option<u64> {
+    use mysql_async::prelude::Queryable;
+    let opts = mysql_async::OptsBuilder::default()
+        .ip_or_hostname(m.mysql_host.clone())
+        .tcp_port(m.mysql_port)
+        .user(Some(m.mysql_user.clone()))
+        .pass(Some(m.mysql_password.clone()));
+    let mut conn = mysql_async::Conn::new(opts).await.ok()?;
+    let bytes: Option<u64> = conn
+        .exec_first(
+            "SELECT CAST(COALESCE(SUM(data_length + index_length), 0) AS UNSIGNED) \
+             FROM information_schema.tables WHERE table_schema = ?",
+            (m.mysql_db.clone(),),
+        )
+        .await
+        .ok()
+        .flatten();
+    conn.disconnect().await.ok();
+    bytes
+}
+
+/// A directory served with an extra statistic: the size of its MySQL
+/// database (AKD shards). Everything else is the inner directory's.
+pub struct WithMySqlStats<D> {
+    pub inner: D,
+    pub mysql: MySqlArgs,
+}
+
+#[async_trait::async_trait]
+impl<D: vkd::VkdServer> vkd::VkdServer for WithMySqlStats<D> {
+    type Scheme = D::Scheme;
+
+    fn public_params(&self) -> <D::Scheme as vkd::VkdScheme>::PublicParams {
+        self.inner.public_params()
+    }
+    async fn publish(
+        &self,
+        updates: Vec<(vkd::Label, vkd::Value)>,
+    ) -> vkd::Result<<D::Scheme as vkd::VkdScheme>::Commitment> {
+        self.inner.publish(updates).await
+    }
+    async fn commitment(&self) -> vkd::Result<<D::Scheme as vkd::VkdScheme>::Commitment> {
+        self.inner.commitment().await
+    }
+    async fn lookup(
+        &self,
+        label: &[u8],
+    ) -> vkd::Result<<D::Scheme as vkd::VkdScheme>::LookupProof> {
+        self.inner.lookup(label).await
+    }
+    async fn history(
+        &self,
+        label: &[u8],
+        params: &<D::Scheme as vkd::VkdScheme>::HistoryParams,
+    ) -> vkd::Result<<D::Scheme as vkd::VkdScheme>::HistoryProof> {
+        self.inner.history(label, params).await
+    }
+    async fn audit(
+        &self,
+        prev_epoch: u64,
+    ) -> vkd::Result<<D::Scheme as vkd::VkdScheme>::AuditProof> {
+        self.inner.audit(prev_epoch).await
+    }
+    fn last_server_ns(&self) -> Option<u64> {
+        self.inner.last_server_ns()
+    }
+    fn last_server_breakdown(&self) -> Vec<(String, u64)> {
+        self.inner.last_server_breakdown()
+    }
+    async fn server_stats(&self) -> Vec<(String, u64)> {
+        let mut out = self.inner.server_stats().await;
+        if let Some(b) = mysql_db_bytes(&self.mysql).await {
+            out.push(("mysql_bytes".into(), b));
+        }
+        out
+    }
+}
