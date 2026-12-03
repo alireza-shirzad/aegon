@@ -153,7 +153,7 @@ pub struct VerifierContext<E: Pairing, P: AegonPcs<E>> {
     pub log_capacity: usize,
     /// The PCS verifier key, trimmed to `log_capacity`.
     pub verifier_param: P::VerifierParam,
-    /// The slot-VRF public key: lookup and consistency proofs carry a VRF
+    /// The slot-VRF public key: lookup and history proofs carry a VRF
     /// proof for every probed slot, checked against it.
     pub slot_vrf: VrfVerifier,
     /// Which Fiat-Shamir derivations the audit path uses. Must match

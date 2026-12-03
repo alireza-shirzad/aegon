@@ -21,7 +21,7 @@
 //!
 //! So on the [`AuditFs::Poseidon`](crate::audit_fs::AuditFs)
 //! path these derivations use Poseidon over the circuit field instead.
-//! Lookup and consistency proofs do not change.
+//! Lookup and history proofs do not change.
 //!
 //! ## Why native and in-circuit agree
 //!

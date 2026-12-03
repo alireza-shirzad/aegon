@@ -28,7 +28,7 @@
 //!
 //! ## Scope
 //!
-//! Only these two derivations are affected. Lookup and consistency
+//! Only these two derivations are affected. Lookup and history
 //! proofs are untouched.
 //!
 //! ## Shape

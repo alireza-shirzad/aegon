@@ -2,7 +2,7 @@
 //!
 //! Sound but deliberately naive: proofs carry whole dictionary snapshots.
 //! It is shaped to exercise every path of the transform:
-//! - history proofs span two epochs (like Aegon's consistency proof),
+//! - history proofs span several epochs (like Aegon's history proofs),
 //! - the auditor is stateful (like Aegon's Fiat-Shamir chain),
 //! - audits check append-only growth.
 

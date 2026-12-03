@@ -39,7 +39,7 @@ Concretely, before anyone relies on it:
   changed on a live chain -- a mismatch rejects every epoch. Poseidon is the
   transcript a fast-forward (IVC) auditor can recompute affordably in circuit,
   so a deployment that might ever want that has to start on it. Lookup and
-  consistency proofs are unaffected either way.
+  history proofs are unaffected either way.
 
 ## Reporting a vulnerability
 

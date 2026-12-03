@@ -14,20 +14,25 @@
 //!   `rand_{n+1} = rand_n + r_n · (poly_{n+1} - poly_n)` with `r_n`
 //!   sampled via Fiat-Shamir from the previous chain randomness and the
 //!   new commitment. These power both the per-epoch invariance proof
-//!   the auditor verifies and the per-user consistency proof a client
-//!   verifies for their own slot.
+//!   the auditor verifies and the per-label history a client verifies
+//!   for their own slot.
 //!
 //! Labels are placed by open addressing over the slot VRF
 //! (`H_bits`, [`VrfProver`]): only the server can compute where a label
-//! lands, and lookup and consistency proofs carry a VRF proof for every
+//! lands, and lookup and history proofs carry a VRF proof for every
 //! probed slot.
 //!
-//! For consistency proofs to reach back to a past epoch `s0`, the
-//! server retains `EpochSnapshot`s of the rand polynomials at each
-//! published epoch. v1 retains them indefinitely; the paper's §6.4
-//! caching strategy (cache opening proofs at the time each label
-//! changes, drop poly state for older epochs) is the natural
-//! optimization but does not change any external API.
+//! History (paper §7.2): past polynomials are not kept. Labels are
+//! immutable, so a label changes once, when registered; its value changes
+//! any number of times. When a publish registers a label or changes its
+//! value, the server computes the openings a history proof needs at that
+//! moment (`rand_index` at the label's slot before, and at its probe
+//! points after, the registration; `value`, and `rand_value` before and
+//! after, when the value changes) and stores them per label in a
+//! [`HistoryStore`], keeping the label's last `history_retention`
+//! changes. Value-side openings are stored plain and masked when
+//! served. Per epoch the server keeps only the commitments and the two
+//! value-side hiding scalars.
 
 use std::collections::{BTreeMap, HashMap};
 use std::marker::PhantomData;
@@ -46,8 +51,14 @@ use super::error::AegonError;
 use super::hash::{
     bool_index_to_point, bool_index_to_usize, HashSuite, Sha256Hash, VrfProver, VRF_PROOF_BYTES,
 };
+use super::history_store::{HistoryStore, MemoryHistoryStore};
 use super::instrument::log_rss_ctx;
-use super::types::{AegonPcs, EpochCommitment, Label, LookupProof, RandPair, Value};
+use super::types::{
+    AegonPcs, EpochCommitment, HistoryProof, Label, LookupProof, Opening, Value, ValueChange,
+};
+
+/// Value changes kept per label by default (the paper's window).
+pub const DEFAULT_HISTORY_RETENTION: usize = 5;
 
 /// One slot write in a publish: the label hash for a new placement
 /// (`None` for a value update of an existing label) and the value hash.
@@ -57,40 +68,17 @@ struct SlotWrite<F> {
     h_value: F,
 }
 
-/// Snapshot of the polynomials needed for serving consistency proofs at
-/// epoch `n`. The two data commitments are kept so we can return them in
-/// `EpochCommitment`s; the rand polynomials and their PCS state are kept
-/// so the server can produce opening proofs at arbitrary points later.
-///
-/// The four rand polynomial / state fields are `Option` so a dictionary
-/// that never serves `consistency_proof(label, s0)` can drop them at
-/// publish time via `Aegon::set_history_window`. The
-/// commitments are always kept: `epoch_commitment(epoch)`, which
-/// auditors use, reads only those.
+/// What the server keeps of each published epoch: its commitments, the
+/// sigma proof, and the value-side hiding scalars (needed to mask stored
+/// history openings made at that epoch).
 struct EpochSnapshot<E: Pairing, P: AegonPcs<E>> {
     index_commitment: P::Commitment,
     value_commitment: P::Commitment,
-
-    rand_index_poly: Option<SparseMultilinearExtension<E::ScalarField>>,
     rand_index_commitment: P::Commitment,
-    rand_index_state: Option<P::State>,
-
-    rand_value_poly: Option<SparseMultilinearExtension<E::ScalarField>>,
     rand_value_commitment: P::Commitment,
-    rand_value_state: Option<P::State>,
 
-    /// Per-epoch hiding scalars for the value-side polynomials,
-    /// snapshotted at the END of this publish. Always retained even
-    /// when `rand_*_state` are dropped (the "no-retain-epoch-polys"
-    /// bench mode) because masking a stored history opening at
-    /// lookup time needs `tau_f` for the polynomial at the epoch the
-    /// opening was produced. Only 32 B/scalar (64 B/epoch) so the
-    /// growth is trivial — ~256 KB at 4K epochs even at planetary
-    /// scale.
-    ///
-    /// `None` when the SRS is non-hiding (`is_zk = false`); the
-    /// masking-server protocol short-circuits in that case so we
-    /// never read these.
+    /// Hiding scalars `tau_f` of `value` and `rand_value` at the end of
+    /// this publish. `None` when the SRS is non-hiding.
     value_tau: Option<P::HidingScalar>,
     rand_value_tau: Option<P::HidingScalar>,
 
@@ -102,30 +90,35 @@ struct EpochSnapshot<E: Pairing, P: AegonPcs<E>> {
     audit_value_blinding_proof: Option<crate::sigma::BlindingEqProof<E, P>>,
 }
 
-// Manual Clone — the natural `#[derive(Clone)]` would bound `P: Clone`,
-// which is wrong: we only need the *associated types* we actually
-// store (`P::Commitment`, `P::State`, `P::HidingScalar`) to be Clone.
-impl<E: Pairing, P: AegonPcs<E>> Clone for EpochSnapshot<E, P>
-where
-    P::Commitment: Clone,
-    P::State: Clone,
-    P::HidingScalar: Clone,
-{
-    fn clone(&self) -> Self {
-        Self {
-            index_commitment: self.index_commitment.clone(),
-            value_commitment: self.value_commitment.clone(),
-            rand_index_poly: self.rand_index_poly.clone(),
-            rand_index_commitment: self.rand_index_commitment.clone(),
-            rand_index_state: self.rand_index_state.clone(),
-            rand_value_poly: self.rand_value_poly.clone(),
-            rand_value_commitment: self.rand_value_commitment.clone(),
-            rand_value_state: self.rand_value_state.clone(),
-            value_tau: self.value_tau.clone(),
-            rand_value_tau: self.rand_value_tau.clone(),
-            audit_value_blinding_proof: self.audit_value_blinding_proof.clone(),
-        }
-    }
+/// A label's stored history (paper §7.2), as kept in the
+/// [`HistoryStore`]. Value-side openings are plain.
+#[derive(CanonicalSerialize, CanonicalDeserialize)]
+struct LabelRecord<E: Pairing, P: AegonPcs<E>> {
+    registered: u64,
+    /// `rand_index_{registered-1}` at the label's slot (0).
+    index_before_registration: Opening<E, P>,
+    /// `rand_index_registered` at each probe point `x_0..=x_ctr0`.
+    index_at_registration: Vec<Opening<E, P>>,
+    /// The last `history_retention` value changes, oldest first.
+    changes: Vec<ValueChange<E, P>>,
+    /// Whether older changes were dropped.
+    truncated: bool,
+}
+
+/// Openings taken before a publish's rand update, per written label:
+/// `rand_value` at its slot (if the value changed) and `rand_index` there
+/// (if the label is new).
+type Before<E, P> = (Option<Opening<E, P>>, Option<Opening<E, P>>);
+
+/// One label written by a publish, for its history record.
+struct LabelWrite {
+    label: Label,
+    value: Value,
+    slot_bits: Vec<bool>,
+    /// Probe counter, if the label is new in this publish.
+    registered_ctr: Option<u64>,
+    /// Whether the value at the slot changed.
+    changed: bool,
 }
 
 /// One Aegon dictionary: the polynomials, their commitments, and the
@@ -188,16 +181,14 @@ where
     // Server bookkeeping for fast lookups.
     label_table: HashMap<Label, (Vec<bool>, u64)>,
 
-    // Past epochs we can serve consistency proofs against. Keyed by
-    // epoch number; epoch 0 is the empty initial state.
+    // Commitments and hiding scalars of every published epoch; epoch 0
+    // is the empty initial state.
     epoch_history: BTreeMap<u64, EpochSnapshot<E, P>>,
 
-    // How many of the most recent epochs keep their rand polynomials and
-    // PCS state (what `consistency_proof` opens at `s0`). `None` keeps
-    // every epoch. Older epochs keep only their commitments, so
-    // `epoch_commitment` keeps working but `consistency_proof` from
-    // them returns `InvalidEpoch`.
-    history_window: Option<u64>,
+    // Per-label history records (paper §7.2) and how many value changes
+    // each keeps.
+    history: Box<dyn HistoryStore>,
+    history_retention: usize,
 
     // Set by `commit_data`, consumed by `advance_epoch`, both within
     // one `publish`. `None` when no publish is in flight.
@@ -212,10 +203,9 @@ where
 ///
 /// What's intentionally **not** in the checkpoint:
 /// - `prover_param` / `verifier_param` — deterministic from the SRS.
-/// - `epoch_history` — needed only to serve consistency proofs for
-///   *past* epochs. A restored dictionary serves lookups and audits at
-///   the current epoch but not consistency proofs from before the
-///   restart.
+/// - `epoch_history` and the history store — needed only to serve
+///   history. A restored dictionary serves lookups and audits, and
+///   history for changes made after the restart.
 /// - `pending` — never non-`None` between publishes.
 #[derive(Clone, Debug, CanonicalSerialize, CanonicalDeserialize)]
 pub struct AegonCheckpoint<E: Pairing, P: AegonPcs<E>> {
@@ -281,6 +271,8 @@ struct PendingPublish<E: Pairing, P: AegonPcs<E>> {
     /// avoid cloning the (full-cap) prev state.
     delta_index_state: P::State,
     delta_value_state: P::State,
+    /// The labels written, for their history records.
+    writes: Vec<LabelWrite>,
 }
 
 impl<E, P, H> Aegon<E, P, H>
@@ -421,12 +413,8 @@ where
             EpochSnapshot {
                 index_commitment: index_commitment.clone(),
                 value_commitment: value_commitment.clone(),
-                rand_index_poly: Some(rand_index_poly.clone()),
                 rand_index_commitment: rand_index_commitment.clone(),
-                rand_index_state: Some(rand_index_state.clone()),
-                rand_value_poly: Some(rand_value_poly.clone()),
                 rand_value_commitment: rand_value_commitment.clone(),
-                rand_value_state: Some(rand_value_state.clone()),
                 value_tau: init_value_tau,
                 rand_value_tau: init_rand_value_tau,
                 // Epoch 0 is the empty initial state — there is no
@@ -479,7 +467,8 @@ where
             r_value: E::ScalarField::zero(),
             label_table: HashMap::new(),
             epoch_history,
-            history_window: None,
+            history: Box::new(MemoryHistoryStore::default()),
+            history_retention: DEFAULT_HISTORY_RETENTION,
             pending: None,
             _phantom: PhantomData,
         })
@@ -499,29 +488,22 @@ where
         self.masking_client = Some(source);
     }
 
-    /// Keep the rand polynomials and PCS state of only the `window` most
-    /// recent epochs (the current one included); `None` keeps all of
-    /// them (the default). A consistency proof from `s0` needs `s0`'s.
-    /// Each retained epoch costs a copy of the two rand polynomials and
-    /// their state, so a long-running dictionary should bound this.
-    /// `Some(0)` keeps none, not even the current epoch's copy.
-    pub fn set_history_window(&mut self, window: Option<u64>) {
-        self.history_window = window;
-        self.prune_epoch_history();
+    /// Keep each label's last `changes` value changes (default
+    /// [`DEFAULT_HISTORY_RETENTION`]); at least 1. Applies as labels are
+    /// next written.
+    pub fn set_history_retention(&mut self, changes: usize) {
+        self.history_retention = changes.max(1);
     }
 
-    /// Strip polynomials and state from snapshots outside the window.
-    fn prune_epoch_history(&mut self) {
-        let Some(window) = self.history_window else {
-            return;
-        };
-        let keep_from = (self.epoch + 1).saturating_sub(window);
-        for (_, snap) in self.epoch_history.range_mut(..keep_from) {
-            snap.rand_index_poly = None;
-            snap.rand_index_state = None;
-            snap.rand_value_poly = None;
-            snap.rand_value_state = None;
-        }
+    /// Store history records in `store` instead of memory. Records
+    /// already kept are not moved, so call this before the first publish.
+    pub fn set_history_store(&mut self, store: Box<dyn HistoryStore>) {
+        self.history = store;
+    }
+
+    /// Bytes the history store holds.
+    pub fn history_bytes(&self) -> u64 {
+        self.history.size_bytes()
     }
 
     /// The PCS prover parameters (shared, not copied).
@@ -575,9 +557,9 @@ where
 
     /// Rebuild an `Aegon` from a previously-captured checkpoint plus
     /// the deterministic `(prover_param, verifier_param)` from the SRS.
-    /// `epoch_history` is left containing only the current-epoch
-    /// snapshot — pre-restart consistency proofs are not recoverable
-    /// from this minimal blob.
+    /// `epoch_history` holds only the current epoch and the history
+    /// store starts empty, so history covers changes made after the
+    /// restart (and the store set before the first publish).
     pub fn restore_from_checkpoint(
         prover_param: P::ProverParam,
         verifier_param: P::VerifierParam,
@@ -616,9 +598,8 @@ where
         let rand_index_poly = to_sparse(ckpt.rand_index_poly_evals);
         let rand_value_poly = to_sparse(ckpt.rand_value_poly_evals);
 
-        // Single epoch-history entry for the current epoch. Past
-        // epochs' snapshots are unrecoverable from the checkpoint
-        // alone; they return InvalidEpoch.
+        // Single epoch-history entry for the current epoch; history
+        // records start empty.
         let mut epoch_history = BTreeMap::new();
         let (rest_value_tau, rest_rand_value_tau) =
             extract_value_taus::<E, P>(&prover_param, &ckpt.value_state, &ckpt.rand_value_state);
@@ -627,12 +608,8 @@ where
             EpochSnapshot {
                 index_commitment: ckpt.index_commitment.clone(),
                 value_commitment: ckpt.value_commitment.clone(),
-                rand_index_poly: Some(rand_index_poly.clone()),
                 rand_index_commitment: ckpt.rand_index_commitment.clone(),
-                rand_index_state: Some(ckpt.rand_index_state.clone()),
-                rand_value_poly: Some(rand_value_poly.clone()),
                 rand_value_commitment: ckpt.rand_value_commitment.clone(),
-                rand_value_state: Some(ckpt.rand_value_state.clone()),
                 value_tau: rest_value_tau,
                 rand_value_tau: rest_rand_value_tau,
                 // Restored from a server checkpoint — the original
@@ -692,7 +669,8 @@ where
             r_value: ckpt.r_value,
             label_table,
             epoch_history,
-            history_window: None,
+            history: Box::new(MemoryHistoryStore::default()),
+            history_retention: DEFAULT_HISTORY_RETENTION,
             pending: None,
             _phantom: PhantomData,
         })
@@ -726,12 +704,13 @@ where
         self.value_commitment = value_commitment.clone();
         self.value_state = value_state;
         self.rand_index_commitment = rand_index_commitment.clone();
-        self.rand_index_state = rand_index_state.clone();
+        self.rand_index_state = rand_index_state;
         self.rand_value_commitment = rand_value_commitment.clone();
-        self.rand_value_state = rand_value_state.clone();
+        self.rand_value_state = rand_value_state;
         self.r_index = E::ScalarField::zero();
         self.r_value = E::ScalarField::zero();
         self.label_table.clear();
+        self.history.clear()?;
         self.epoch_history.clear();
         let (reset_value_tau, reset_rand_value_tau) = self.snapshot_value_taus();
         self.epoch_history.insert(
@@ -739,12 +718,8 @@ where
             EpochSnapshot {
                 index_commitment,
                 value_commitment,
-                rand_index_poly: Some(self.rand_index_poly.clone()),
                 rand_index_commitment,
-                rand_index_state: Some(rand_index_state),
-                rand_value_poly: Some(self.rand_value_poly.clone()),
                 rand_value_commitment,
-                rand_value_state: Some(rand_value_state),
                 value_tau: reset_value_tau,
                 rand_value_tau: reset_rand_value_tau,
                 // Reset state — no chain transition exists yet for
@@ -813,10 +788,8 @@ where
     /// `value_poly` and `rand_value_poly`). Returns `(None, None)`
     /// on a non-hiding SRS so callers always get a uniform tuple.
     ///
-    /// These tiny scalars (32 B each) are retained per-epoch even
-    /// when `a history window that excludes it` drops the full state — the
-    /// masking-server protocol at lookup time needs `tau_f` to
-    /// compute `rho_prime = alpha*tau_f + rho`.
+    /// Kept per epoch: masking a stored history opening needs the
+    /// `tau_f` of the polynomial it opened.
     fn snapshot_value_taus(&self) -> (Option<P::HidingScalar>, Option<P::HidingScalar>) {
         if self.prover_param.is_zk() {
             (
@@ -829,9 +802,7 @@ where
     }
 
     /// Look up `tau_f` for `value_poly` at a past (or current) epoch.
-    /// Returns `None` if the epoch is not retained OR the snapshot
-    /// was recorded under a non-hiding SRS. Used by lookup-time
-    /// masking of stored §6.4 openings.
+    /// Returns `None` for an unknown epoch or a non-hiding SRS.
     pub fn value_tau_at_epoch(&self, epoch: u64) -> Option<P::HidingScalar> {
         self.epoch_history.get(&epoch)?.value_tau.clone()
     }
@@ -842,10 +813,8 @@ where
         self.epoch_history.get(&epoch)?.rand_value_tau.clone()
     }
 
-    /// Returns the epoch commitment for a past (or current) epoch, if the
-    /// server has retained it. Useful for plumbing prior commitments into
-    /// `verify_consistency` without forcing the caller to have stashed them
-    /// out-of-band.
+    /// The commitment published at `epoch` (past or current), if any;
+    /// e.g. the commitments [`crate::verify_history`] needs.
     pub fn epoch_commitment(&self, epoch: u64) -> Option<EpochCommitment<E, P>> {
         let snap = self.epoch_history.get(&epoch)?;
         Some(EpochCommitment {
@@ -932,7 +901,9 @@ where
         let mut claimed: std::collections::HashSet<usize> =
             std::collections::HashSet::with_capacity(updates.len());
         let mut batch: Vec<SlotWrite<E::ScalarField>> = Vec::with_capacity(updates.len());
+        let mut writes: Vec<LabelWrite> = Vec::with_capacity(updates.len());
         for ((label, value), walk) in updates.iter().zip(walks) {
+            let new = walk.is_some();
             let (slot_bits, h_label_write) = match walk {
                 // Existing label — slot is fixed, no need to re-write h_label.
                 None => (self.label_table[label].0.clone(), None),
@@ -953,8 +924,16 @@ where
                     (slot_bits, Some(H::h_f(label)))
                 }
             };
-            claimed.insert(bool_index_to_usize(&slot_bits, &self.dims));
+            let idx = bool_index_to_usize(&slot_bits, &self.dims);
+            claimed.insert(idx);
             let h_value = H::h_f(value);
+            writes.push(LabelWrite {
+                label: label.clone(),
+                value: value.clone(),
+                slot_bits: slot_bits.clone(),
+                registered_ctr: new.then(|| self.label_table[label].1),
+                changed: self.value_poly.evaluations.get(&idx) != Some(&h_value),
+            });
             batch.push(SlotWrite {
                 slot_bits,
                 h_label: h_label_write,
@@ -962,7 +941,9 @@ where
             });
         }
 
-        self.commit_writes(&batch)
+        let coms = self.commit_writes(&batch)?;
+        self.pending.as_mut().expect("just set").writes = writes;
+        Ok(coms)
     }
 
     #[cfg_attr(
@@ -1167,6 +1148,7 @@ where
             delta_value_com,
             delta_index_state,
             delta_value_state,
+            writes: Vec::new(),
         });
         log_rss_ctx("phase1.exit", &format!("epoch={}", _rss_epoch));
         if super::instrument::publish_profile_enabled() {
@@ -1205,10 +1187,64 @@ where
             delta_value_com,
             delta_index_state,
             delta_value_state,
+            writes,
         } = self
             .pending
             .take()
             .ok_or_else(|| AegonError::Config("no pending publish".into()))?;
+
+        // History (paper §7.2): before this publish, while the live rand
+        // polynomials still hold it, `rand_value` at each changed slot and
+        // `rand_index` at each newly registered label's slot.
+        let _history_t = std::time::Instant::now();
+        let before: Vec<Before<E, P>> = {
+            use rayon::prelude::*;
+            let (pp, dims) = (self.prover_param.as_ref(), &self.dims);
+            let (rv, rv_com, rv_state) = (
+                &self.rand_value_poly,
+                &self.rand_value_commitment,
+                &self.rand_value_state,
+            );
+            let (ri, ri_com, ri_state) = (
+                &self.rand_index_poly,
+                &self.rand_index_commitment,
+                &self.rand_index_state,
+            );
+            writes
+                .par_iter()
+                .map(|w| {
+                    let value = w
+                        .changed
+                        .then(|| {
+                            open_at_point_non_zk::<E, P>(
+                                pp,
+                                rv,
+                                rv_com,
+                                rv_state,
+                                &w.slot_bits,
+                                dims,
+                            )
+                        })
+                        .transpose()?;
+                    let index = w
+                        .registered_ctr
+                        .is_some()
+                        .then(|| {
+                            open_at_point_non_zk::<E, P>(
+                                pp,
+                                ri,
+                                ri_com,
+                                ri_state,
+                                &w.slot_bits,
+                                dims,
+                            )
+                        })
+                        .transpose()?;
+                    Ok((value, index))
+                })
+                .collect::<Result<_, AegonError>>()?
+        };
+        let _history_before_ms = _history_t.elapsed().as_secs_f64() * 1000.0;
 
         // Update rand polynomials in place: `rand_{n+1} = rand_n + r · ∆`,
         // using the explicit delta polynomials stashed by phase 1 (we
@@ -1358,44 +1394,31 @@ where
         self.r_value = new_r_value;
         self.epoch += 1;
 
-        // Snapshot the rand polynomials and state unless the history
-        // window keeps none; `prune_epoch_history` below drops copies
-        // that fall out of the window.
-        let (
-            snap_rand_index_poly,
-            snap_rand_index_state,
-            snap_rand_value_poly,
-            snap_rand_value_state,
-        ) = if self.history_window != Some(0) {
-            (
-                Some(self.rand_index_poly.clone()),
-                Some(self.rand_index_state.clone()),
-                Some(self.rand_value_poly.clone()),
-                Some(self.rand_value_state.clone()),
-            )
-        } else {
-            (None, None, None, None)
-        };
-        // Always snapshot the new epoch's value-side `tau_f` scalars (two
-        // field elements per epoch), whatever the history window.
         let (publish_value_tau, publish_rand_value_tau) = self.snapshot_value_taus();
         self.epoch_history.insert(
             self.epoch,
             EpochSnapshot {
                 index_commitment: self.index_commitment.clone(),
                 value_commitment: self.value_commitment.clone(),
-                rand_index_poly: snap_rand_index_poly,
                 rand_index_commitment: self.rand_index_commitment.clone(),
-                rand_index_state: snap_rand_index_state,
-                rand_value_poly: snap_rand_value_poly,
                 rand_value_commitment: self.rand_value_commitment.clone(),
-                rand_value_state: snap_rand_value_state,
                 value_tau: publish_value_tau,
                 rand_value_tau: publish_rand_value_tau,
                 audit_value_blinding_proof,
             },
         );
-        self.prune_epoch_history();
+        #[cfg(feature = "tracing_instrument")]
+        drop(_finalize_span);
+
+        let _history_after_t = std::time::Instant::now();
+        self.record_history(writes, before)?;
+        if super::instrument::publish_profile_enabled() {
+            eprintln!(
+                "[pub-profile] phase2.history: {:.3} ms (before {:.3} ms)",
+                _history_after_t.elapsed().as_secs_f64() * 1000.0 + _history_before_ms,
+                _history_before_ms,
+            );
+        }
         log_rss_ctx("phase2.exit", &format!("epoch={}", self.epoch));
         if super::instrument::publish_profile_enabled() {
             eprintln!(
@@ -1426,7 +1449,7 @@ where
     }
 
     /// The probe positions `H_bits(0..=ctr0, label)` with their VRF
-    /// proofs, for lookup and consistency proofs.
+    /// proofs, for lookup proofs.
     fn prove_probes(&self, label: &[u8], ctr0: u64) -> Vec<(Vec<bool>, [u8; VRF_PROOF_BYTES])> {
         (0..=ctr0)
             .map(|ctr| self.slot_vrf.prove_h_bits(ctr, label, self.log_capacity))
@@ -1435,8 +1458,8 @@ where
 
     /// Helper: hiding-open `poly` at `slot_bits` using the masking-
     /// server protocol. Used by every value-side opening that goes to
-    /// users (value-poly lookups + rand_value-poly freshness +
-    /// rand_value-poly consistency openings).
+    /// users (value-poly lookups, and `rand_value` now in history
+    /// proofs).
     ///
     /// If `self.masking_client` is set, fetches a one-shot package
     /// from the masking server. Otherwise (typical for tests) it
@@ -1468,7 +1491,6 @@ where
                 state,
                 slot_bits,
                 &self.dims,
-                transcript_label,
             );
         }
         let point = bool_index_to_point::<E::ScalarField>(slot_bits);
@@ -1520,7 +1542,6 @@ where
             &self.index_state,
             slot_bits,
             &self.dims,
-            b"aegon.index.open",
         )
     }
 
@@ -1540,83 +1561,8 @@ where
         )
     }
 
-    /// Open `rand_index_poly` at `slot_bits` for some retained `epoch`.
-    /// Used by consistency proofs to open both `s0` and the current
-    /// epoch at the same probe point. Label-side opening:
-    /// auto-dispatches on SRS hiding-ness (inline-ZK under hiding).
-    ///
-    /// Returns `AegonError::InvalidEpoch` when `epoch` is unknown OR
-    /// when its snapshot was recorded with `a history window that excludes it`
-    /// (the polys + state were dropped on purpose to save memory).
-    pub fn open_rand_index_at_slot_in_epoch(
-        &self,
-        slot_bits: &[bool],
-        epoch: u64,
-    ) -> Result<(E::ScalarField, P::Proof), AegonError> {
-        let snap = self
-            .epoch_history
-            .get(&epoch)
-            .ok_or(AegonError::InvalidEpoch(epoch))?;
-        let poly = snap
-            .rand_index_poly
-            .as_ref()
-            .ok_or(AegonError::InvalidEpoch(epoch))?;
-        let state = snap
-            .rand_index_state
-            .as_ref()
-            .ok_or(AegonError::InvalidEpoch(epoch))?;
-        // Label-side: plain commit ⇒ plain opening.
-        open_at_point_non_zk::<E, P>(
-            self.prover_param.as_ref(),
-            poly,
-            &snap.rand_index_commitment,
-            state,
-            slot_bits,
-            &self.dims,
-            b"aegon.rand_index.open",
-        )
-    }
-
-    /// Open `rand_value_poly` at `slot_bits` for some retained `epoch`.
-    /// Value-side opening — hiding (ZK) via the masking-server
-    /// protocol.
-    ///
-    /// Returns `AegonError::InvalidEpoch` when `epoch` is unknown OR
-    /// when its snapshot was recorded with `a history window that excludes it`.
-    pub fn open_rand_value_at_slot_in_epoch(
-        &self,
-        slot_bits: &[bool],
-        epoch: u64,
-    ) -> Result<(E::ScalarField, P::Proof), AegonError> {
-        let snap = self
-            .epoch_history
-            .get(&epoch)
-            .ok_or(AegonError::InvalidEpoch(epoch))?;
-        let poly = snap
-            .rand_value_poly
-            .as_ref()
-            .ok_or(AegonError::InvalidEpoch(epoch))?;
-        let state = snap
-            .rand_value_state
-            .as_ref()
-            .ok_or(AegonError::InvalidEpoch(epoch))?;
-        self.open_value_side_at_point(
-            poly,
-            &snap.rand_value_commitment,
-            state,
-            slot_bits,
-            b"aegon.rand_value.open",
-        )
-    }
-
-    /// Open the live `rand_value_poly` at `slot_bits`. Unlike the
-    /// `_in_epoch` variant this does not require the epoch to have
-    /// been retained in `epoch_history` — it opens against the
-    /// currently-running commitment + state, which is always
-    /// available. Used by `lookup_history` to ship the verifier a
-    /// "no change since the latest history entry" attestation.
-    /// Value-side opening — hiding (ZK) via the masking-server
-    /// protocol.
+    /// Open the live `rand_value_poly` at `slot_bits`. Value-side
+    /// opening — hiding (ZK) via the masking-server protocol.
     pub fn open_rand_value_at_slot_current(
         &self,
         slot_bits: &[bool],
@@ -1630,11 +1576,8 @@ where
         )
     }
 
-    /// Open the live `rand_index_poly` at `slot_bits`. Label-side
-    /// mirror of [`open_rand_value_at_slot_current`]. Used by
-    /// `lookup_label_history` to ship the verifier a "no change
-    /// since placement" attestation. Label-side opening: auto-
-    /// dispatches on SRS hiding-ness (inline-ZK under hiding).
+    /// Open the live `rand_index_poly` at `slot_bits` (plain, like
+    /// every label-side opening).
     pub fn open_rand_index_at_slot_current(
         &self,
         slot_bits: &[bool],
@@ -1647,7 +1590,6 @@ where
             &self.rand_index_state,
             slot_bits,
             &self.dims,
-            b"aegon.rand_index.open",
         )
     }
 
@@ -1679,7 +1621,6 @@ where
                 &self.index_state,
                 probe_bits,
                 &self.dims,
-                b"aegon.index.open",
             )?;
             probes.push((evaluation, proof));
         }
@@ -1703,88 +1644,213 @@ where
         })
     }
 
-    /// Build a consistency proof that the user's slot at `label` was
-    /// unchanged between `s0` and the current epoch. The server retains
-    /// snapshots of the rand polynomials at every epoch, so reaching
-    /// back to `s0` is just a map lookup. Returns `Err(InvalidEpoch)` if
-    /// `s0` was not retained, `Err(UnknownLabel)` if the label has never
-    /// been registered.
-    pub fn consistency_proof(
+    /// Writes the history records of one publish (paper §7.2), at the
+    /// new epoch. `before[i]` holds, from before the publish, `rand_value`
+    /// at `writes[i]`'s slot (iff its value changed) and `rand_index` there
+    /// (iff the label is new).
+    fn record_history(
         &self,
-        label: &Label,
-        s0: u64,
-    ) -> Result<super::types::ConsistencyProof<E, P>, AegonError> {
-        let snap_s0 = self
-            .epoch_history
-            .get(&s0)
-            .ok_or(AegonError::InvalidEpoch(s0))?;
-        // Pair-openings reach back to `s0`'s polynomial state — only
-        // available while `s0` is inside the history window.
-        let snap_s0_rand_index_poly = snap_s0
-            .rand_index_poly
-            .as_ref()
-            .ok_or(AegonError::InvalidEpoch(s0))?;
-        let snap_s0_rand_index_state = snap_s0
-            .rand_index_state
-            .as_ref()
-            .ok_or(AegonError::InvalidEpoch(s0))?;
-        let snap_s0_rand_value_poly = snap_s0
-            .rand_value_poly
-            .as_ref()
-            .ok_or(AegonError::InvalidEpoch(s0))?;
-        let snap_s0_rand_value_state = snap_s0
-            .rand_value_state
-            .as_ref()
-            .ok_or(AegonError::InvalidEpoch(s0))?;
-        let (bool_index, ctr0) = self
-            .label_table
-            .get(label)
-            .ok_or_else(|| AegonError::UnknownLabel(label.clone()))?;
-        let ctr0 = *ctr0;
-
-        // Index half: open rand_index at every probe point at both s0
-        // and current. Equality at *every* probe rules out any change to
-        // the user's open-addressing path (paper §6.1).
-        let vrf = self.prove_probes(label, ctr0);
-        let mut index_witnesses = Vec::with_capacity(vrf.len());
-        for (probe_bits, _) in &vrf {
-            let point = bool_index_to_point::<E::ScalarField>(probe_bits);
-
-            // Label-side: plain commit ⇒ plain pair-opening.
-            let pair = open_pair_non_zk::<E, P>(
-                self.prover_param.as_ref(),
-                &point,
-                snap_s0_rand_index_poly,
-                &snap_s0.rand_index_commitment,
-                snap_s0_rand_index_state,
-                &self.rand_index_poly,
-                &self.rand_index_commitment,
-                &self.rand_index_state,
-            )?;
-            index_witnesses.push(pair);
-        }
-
-        // Value half: open rand_value at the user's slot.
-        let value_point = bool_index_to_point::<E::ScalarField>(bool_index);
-        let value_witness = open_pair::<E, P>(
+        writes: Vec<LabelWrite>,
+        before: Vec<Before<E, P>>,
+    ) -> Result<(), AegonError> {
+        use rayon::prelude::*;
+        let (pp, dims, vrf, history) = (
             self.prover_param.as_ref(),
-            &value_point,
-            snap_s0_rand_value_poly,
-            &snap_s0.rand_value_commitment,
-            snap_s0_rand_value_state,
+            &self.dims,
+            &self.slot_vrf,
+            self.history.as_ref(),
+        );
+        let (epoch, log_capacity, retention) =
+            (self.epoch, self.log_capacity, self.history_retention);
+        let rand_index = (
+            &self.rand_index_poly,
+            &self.rand_index_commitment,
+            &self.rand_index_state,
+        );
+        let value = (&self.value_poly, &self.value_commitment, &self.value_state);
+        let rand_value = (
             &self.rand_value_poly,
             &self.rand_value_commitment,
             &self.rand_value_state,
-            b"aegon.rand_value.open",
-        )?;
+        );
+        let records = writes
+            .into_par_iter()
+            .zip(before)
+            .filter(|(w, _)| w.changed || w.registered_ctr.is_some())
+            .map(|(w, (before, index_before))| {
+                let mut record = match (w.registered_ctr, index_before) {
+                    (Some(ctr0), Some(index_before_registration)) => LabelRecord::<E, P> {
+                        registered: epoch,
+                        index_before_registration,
+                        index_at_registration: (0..=ctr0)
+                            .map(|ctr| {
+                                let bits = vrf.evaluate_h_bits(ctr, &w.label, log_capacity);
+                                let (poly, com, state) = rand_index;
+                                open_at_point_non_zk::<E, P>(pp, poly, com, state, &bits, dims)
+                            })
+                            .collect::<Result<_, _>>()?,
+                        changes: Vec::new(),
+                        truncated: false,
+                    },
+                    _ => decode_record(history.get(&w.label)?, &w.label)?,
+                };
+                if let Some(before) = before {
+                    let (poly, com, state) = value;
+                    let (_, value_opening) =
+                        open_at_point_non_zk::<E, P>(pp, poly, com, state, &w.slot_bits, dims)?;
+                    let (poly, com, state) = rand_value;
+                    let after =
+                        open_at_point_non_zk::<E, P>(pp, poly, com, state, &w.slot_bits, dims)?;
+                    record.changes.push(ValueChange {
+                        epoch,
+                        value: w.value,
+                        value_opening,
+                        before,
+                        after,
+                    });
+                    if record.changes.len() > retention {
+                        let drop = record.changes.len() - retention;
+                        record.changes.drain(..drop);
+                        record.truncated = true;
+                    }
+                }
+                let mut bytes = Vec::with_capacity(record.compressed_size());
+                record
+                    .serialize_compressed(&mut bytes)
+                    .map_err(|e| AegonError::Config(format!("history record: {e}")))?;
+                Ok((w.label, bytes))
+            })
+            .collect::<Result<Vec<_>, AegonError>>()?;
+        history.put(records)
+    }
 
-        Ok(super::types::ConsistencyProof {
-            ctr0,
-            index_witnesses,
-            vrf_proofs: vrf.into_iter().map(|(_, p)| p).collect(),
-            value_witness,
+    /// The `n` most recent value changes of `label`, with proof (paper
+    /// §7.2; verify with [`crate::verify_history`]). Fewer come back
+    /// only if they are the label's whole history. Errors with
+    /// [`AegonError::HistoryNotRetained`] if `n` reaches past the
+    /// changes kept.
+    pub fn history(&self, label: &Label, n: usize) -> Result<HistoryProof<E, P>, AegonError> {
+        if n == 0 {
+            return Err(AegonError::Config("history of 0 changes".into()));
+        }
+        let lookup = self.lookup(label)?;
+        let (slot_bits, ctr0) = self.label_table[label].clone();
+        let record = decode_record::<E, P>(self.history.get(label)?, label)?;
+        let kept = record.changes.len();
+        if n > kept && record.truncated {
+            return Err(AegonError::HistoryNotRetained { requested: n, kept });
+        }
+        let complete = n >= kept && !record.truncated;
+
+        let mut changes = record.changes;
+        changes.drain(..kept.saturating_sub(n));
+        for c in &mut changes {
+            c.value_opening = self
+                .mask(
+                    c.epoch,
+                    false,
+                    &slot_bits,
+                    (H::h_f(&c.value), c.value_opening.clone()),
+                )?
+                .1;
+            c.before = self.mask(c.epoch - 1, true, &slot_bits, c.before.clone())?;
+            c.after = self.mask(c.epoch, true, &slot_bits, c.after.clone())?;
+        }
+
+        let index_now = if record.registered < self.epoch {
+            (0..=ctr0)
+                .map(|ctr| {
+                    let bits = self.slot_vrf.evaluate_h_bits(ctr, label, self.log_capacity);
+                    self.open_rand_index_at_slot_current(&bits)
+                })
+                .collect::<Result<_, _>>()?
+        } else {
+            Vec::new()
+        };
+        let last = changes
+            .last()
+            .expect("a registered label has a change")
+            .epoch;
+        let value_now = if last < self.epoch {
+            Some(self.open_rand_value_at_slot_current(&slot_bits)?)
+        } else {
+            None
+        };
+        Ok(HistoryProof {
+            lookup,
+            registered: record.registered,
+            index_before_registration: record.index_before_registration,
+            index_at_registration: record.index_at_registration,
+            index_now,
+            complete,
+            changes,
+            value_now,
         })
     }
+
+    /// Masks a stored plain value-side opening at `slot_bits`, made at
+    /// `epoch` against `rand_value` (`rand`) or `value`, into a hiding
+    /// one. Unchanged on a non-hiding SRS.
+    fn mask(
+        &self,
+        epoch: u64,
+        rand: bool,
+        slot_bits: &[bool],
+        (evaluation, proof): Opening<E, P>,
+    ) -> Result<Opening<E, P>, AegonError> {
+        if !self.prover_param.is_zk() {
+            return Ok((evaluation, proof));
+        }
+        let snap = self
+            .epoch_history
+            .get(&epoch)
+            .ok_or(AegonError::InvalidEpoch(epoch))?;
+        let (com, tau, transcript) = if rand {
+            (
+                &snap.rand_value_commitment,
+                &snap.rand_value_tau,
+                &b"aegon.rand_value.open"[..],
+            )
+        } else {
+            (
+                &snap.value_commitment,
+                &snap.value_tau,
+                &b"aegon.value.open"[..],
+            )
+        };
+        let tau = tau
+            .as_ref()
+            .ok_or_else(|| AegonError::Config("hiding SRS without tau".into()))?;
+        let source = self.masking_client.as_ref().ok_or_else(|| {
+            AegonError::Config("hiding-mode Aegon missing a MaskingSource".into())
+        })?;
+        let package = source
+            .fetch_package(self.log_capacity)
+            .map_err(|e| AegonError::Config(format!("masking fetch: {e}")))?;
+        let mut tr = P::Transcript::new(transcript);
+        let proof = P::remask_with_package(
+            self.prover_param.as_ref(),
+            com,
+            &bool_index_to_point::<E::ScalarField>(slot_bits),
+            &evaluation,
+            proof,
+            tau,
+            &mut tr,
+            &package,
+        )?;
+        Ok((evaluation, proof))
+    }
+}
+
+/// Decodes a stored history record (written by this process, so not
+/// re-validated).
+fn decode_record<E: Pairing, P: AegonPcs<E>>(
+    bytes: Option<Vec<u8>>,
+    label: &[u8],
+) -> Result<LabelRecord<E, P>, AegonError> {
+    let bytes = bytes.ok_or_else(|| AegonError::UnknownLabel(label.to_vec()))?;
+    LabelRecord::deserialize_compressed_unchecked(&bytes[..])
+        .map_err(|e| AegonError::Config(format!("history record: {e}")))
 }
 
 // ---------- helpers --------------------------------------------------
@@ -1830,7 +1896,6 @@ fn open_at_point_non_zk<E, P>(
     state: &P::State,
     slot_bits: &[bool],
     dims: &[usize],
-    _transcript_label: &'static [u8],
 ) -> Result<(E::ScalarField, P::Proof), AegonError>
 where
     E: Pairing,
@@ -1997,90 +2062,6 @@ fn update_rand_with_delta<F: ark_ff::Field>(
             rand.evaluations.insert(*idx, updated);
         }
     }
-}
-
-/// Open a polynomial at `point` against two different epoch states
-/// (`s0` and `s1`). Returns the paired evaluations and proofs the user
-/// later checks for equality.
-fn open_pair<E, P>(
-    pp: &P::ProverParam,
-    point: &Vec<E::ScalarField>,
-    poly_s0: &SparseMultilinearExtension<E::ScalarField>,
-    com_s0: &P::Commitment,
-    state_s0: &P::State,
-    poly_s1: &SparseMultilinearExtension<E::ScalarField>,
-    com_s1: &P::Commitment,
-    state_s1: &P::State,
-    transcript_label: &'static [u8],
-) -> Result<RandPair<E, P>, AegonError>
-where
-    E: Pairing,
-    P: AegonPcs<E>,
-{
-    let mut tr0 = P::Transcript::new(transcript_label);
-    let (proof_s0, eval_s0) = P::open(
-        pp,
-        com_s0,
-        DenseOrSparseMLERef::Sparse(poly_s0),
-        point,
-        state_s0,
-        &mut tr0,
-    )?;
-    let mut tr1 = P::Transcript::new(transcript_label);
-    let (proof_s1, eval_s1) = P::open(
-        pp,
-        com_s1,
-        DenseOrSparseMLERef::Sparse(poly_s1),
-        point,
-        state_s1,
-        &mut tr1,
-    )?;
-    Ok(RandPair {
-        eval_s0,
-        proof_s0,
-        eval_s1,
-        proof_s1,
-    })
-}
-
-/// Label-side variant of [`open_pair`]: always plain (non-ZK)
-/// openings, regardless of SRS hiding-ness. Used for `rand_index`
-/// pair openings in `build_consistency_proof` — label-side commits
-/// are plain, so their openings must be plain too.
-fn open_pair_non_zk<E, P>(
-    pp: &P::ProverParam,
-    point: &Vec<E::ScalarField>,
-    poly_s0: &SparseMultilinearExtension<E::ScalarField>,
-    com_s0: &P::Commitment,
-    state_s0: &P::State,
-    poly_s1: &SparseMultilinearExtension<E::ScalarField>,
-    com_s1: &P::Commitment,
-    state_s1: &P::State,
-) -> Result<RandPair<E, P>, AegonError>
-where
-    E: Pairing,
-    P: AegonPcs<E>,
-{
-    let (proof_s0, eval_s0) = P::open_non_zk(
-        pp,
-        com_s0,
-        DenseOrSparseMLERef::Sparse(poly_s0),
-        point,
-        state_s0,
-    )?;
-    let (proof_s1, eval_s1) = P::open_non_zk(
-        pp,
-        com_s1,
-        DenseOrSparseMLERef::Sparse(poly_s1),
-        point,
-        state_s1,
-    )?;
-    Ok(RandPair {
-        eval_s0,
-        proof_s0,
-        eval_s1,
-        proof_s1,
-    })
 }
 
 // `build_invariance_proof` + `build_chain_witness` used to live here.

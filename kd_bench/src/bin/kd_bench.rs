@@ -84,9 +84,10 @@ impl BenchScheme for IronScheme {
 }
 
 impl BenchScheme for AegonScheme {
-    /// A consistency proof: "unchanged since the shard's previous epoch".
-    fn history_query(shard_epoch: u64) -> u64 {
-        shard_epoch.saturating_sub(1)
+    /// The last value changes, as many as a shard keeps by default (the
+    /// paper's window): the whole history if the label changed less often.
+    fn history_query(_: u64) -> u64 {
+        aegon::vkd::DEFAULT_HISTORY_RETENTION as u64
     }
     fn value_len(p: &aegon::vkd::AegonLookupProof) -> u64 {
         p.value.len() as u64
@@ -94,8 +95,8 @@ impl BenchScheme for AegonScheme {
     fn history_bytes(p: &aegon::vkd::AegonHistoryProof) -> u64 {
         p.to_wire().len() as u64
     }
-    fn history_entries(_: &aegon::vkd::AegonHistoryProof) -> u64 {
-        1
+    fn history_entries(p: &aegon::vkd::AegonHistoryProof) -> u64 {
+        p.0.changes.len() as u64
     }
 }
 

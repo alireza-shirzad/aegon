@@ -16,7 +16,7 @@ recursive (IVC) proof.
 The repository has these crates:
 
 - `aegon`: one Aegon dictionary on one machine — publish, lookups,
-  consistency proofs, per-epoch and IVC audits, and masking servers on
+  value histories, per-epoch and IVC audits, and masking servers on
   demand.
 - `aegon_crypto`: the polynomial commitment scheme and supporting primitives.
 - `sharded_kd`: generic sharding over any dictionary implementing the
@@ -98,7 +98,7 @@ rand_chacha  = "0.3"
 ```
 
 Then run the walkthrough, [one dictionary on one machine](aegon/examples/README.md):
-three epochs in private mode with lookups, a consistency proof, per-epoch
+three epochs in private mode with lookups, a value history, per-epoch
 audits and a fast-forward (IVC) audit.
 
 ---

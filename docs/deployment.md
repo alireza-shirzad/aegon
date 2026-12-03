@@ -71,10 +71,24 @@ identity), so the IVC's initial state follows from the public parameters.
 Without IVC, the audit of an epoch is the per-epoch check, which needs the
 auditor to have followed every epoch since genesis.
 
-## History window
+## History
 
-A consistency proof from epoch `s0` opens the chain polynomials as they were
-at `s0`, so a shard keeps them for the last `--retain` epochs (default 2).
+A history query returns a label's most recent value changes (paper §7.2).
+Labels are immutable, so a label changes once, at registration; the proof
+shows that change (the slot was empty just before) and that nothing on the
+label's probe walk changed since.
+A shard does not keep past polynomials: when it publishes a change it
+computes the openings a history proof needs and stores them with the label,
+keeping the last `--history-changes` changes (default 5, as in the paper).
+A query for more changes than are kept fails, unless the label never
+changed more often.
+
+Records take about 8 KB per label at 2^20 slots (more for larger shards),
+and each change appends a new copy of the label's record. They are in
+memory unless `--history-file <path>` puts them in a file (created empty
+at start; the cluster script does this by default, `HISTORY=file`). The
+file is not compacted, so size the disk for the number of changes a run
+makes.
 
 ## Benchmark cluster on GCE
 

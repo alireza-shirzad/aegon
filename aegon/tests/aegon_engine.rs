@@ -8,7 +8,7 @@
 //! Three layers exercised:
 //!   - Lookup: server.publish + server.lookup + verify_lookup
 //!   - Auditor: verify_invariance over the chain emitted by publish
-//!   - User consistency: server.consistency_proof + verify_consistency
+//!   - History: server.history + verify_history (paper §7.2)
 //!
 //! Configuration is centralised through `AegonConfig` (built via the
 //! KZH-k preset). Everything verifier-side is bundled into the
@@ -17,8 +17,8 @@
 use aegon::presets;
 use aegon::VrfProver;
 use aegon::{
-    verify_consistency, verify_invariance, verify_lookup, Aegon, AegonConfig, AuditState,
-    Sha256Hash, VerifierContext,
+    verify_history, verify_invariance, verify_lookup, Aegon, AegonConfig, AegonError, AuditState,
+    EpochCommitment, HistoryProof, Sha256Hash, VerifierContext,
 };
 use aegon_crypto::pcs::kzhk::KZHK;
 use ark_bn254::Bn254;
@@ -48,6 +48,48 @@ fn fresh_private_aegon() -> AegonKzh {
         &presets::kzh::<Bn254>(LOG_CAPACITY, KZH_K, true, VrfProver::insecure_fixed()),
     )
     .expect("setup")
+}
+
+/// Verifies `proof` against the commitments it names.
+fn check_history(
+    server: &AegonKzh,
+    label: &[u8],
+    n: usize,
+    proof: &HistoryProof<Bn254, Pcs>,
+) -> Result<Vec<(u64, Vec<u8>)>, AegonError> {
+    let commitments: Vec<EpochCommitment<Bn254, Pcs>> = proof
+        .epochs(server.epoch())
+        .into_iter()
+        .map(|e| server.epoch_commitment(e).expect("epoch kept"))
+        .collect();
+    verify_history::<Bn254, Pcs, Sha256Hash>(
+        &server.verifier_context(),
+        &commitments,
+        &label.to_vec(),
+        n,
+        proof,
+    )
+}
+
+fn changes(v: &[(u64, &[u8])]) -> Vec<(u64, Vec<u8>)> {
+    v.iter().map(|(e, b)| (*e, b.to_vec())).collect()
+}
+
+/// alice: a1 at epoch 1, a2 at 3, a3 at 5; other labels and an idle
+/// epoch in between; now is epoch 6.
+fn alice_history(server: &mut AegonKzh) {
+    let a = |v: &[u8]| vec![(b"alice".to_vec(), v.to_vec())];
+    server.publish(&a(b"a1")).expect("e1");
+    server
+        .publish(&[(b"bob".to_vec(), b"b1".to_vec())])
+        .expect("e2");
+    server
+        .publish(&[a(b"a2"), vec![(b"carol".to_vec(), b"c1".to_vec())]].concat())
+        .expect("e3");
+    server.publish(&[]).expect("e4");
+    server.publish(&a(b"a3")).expect("e5");
+    // Rewriting the same value is not a change.
+    server.publish(&a(b"a3")).expect("e6");
 }
 
 // --------------------------------------------------------------------
@@ -230,94 +272,158 @@ fn verify_invariance_rejects_skipped_epoch() {
 }
 
 // --------------------------------------------------------------------
-// User consistency path
+// History (paper §7.2)
 // --------------------------------------------------------------------
 
 #[test]
-fn verify_consistency_accepts_static_value_and_index() {
+fn history_complete() {
     let mut server = fresh_aegon();
+    alice_history(&mut server);
     let label = b"alice".to_vec();
-    let s0_commit = server
-        .publish(&[(label.clone(), b"a1".to_vec())])
-        .expect("e1");
-    let _ = server
-        .publish(&[(b"bob".to_vec(), b"b1".to_vec())])
-        .expect("e2");
-    let s1_commit = server
-        .publish(&[(b"carol".to_vec(), b"c1".to_vec())])
-        .expect("e3");
-
-    let lookup_at_s0_proof = server.lookup(&label).expect("lookup");
-    let expected_ctr0 = lookup_at_s0_proof.ctr0;
-
-    let proof = server
-        .consistency_proof(&label, s0_commit.epoch)
-        .expect("consistency proof");
-
-    let ok = verify_consistency::<Bn254, Pcs, Sha256Hash>(
-        &server.verifier_context(),
-        &s0_commit,
-        &s1_commit,
-        &label,
-        expected_ctr0,
-        &proof,
-    )
-    .expect("verify_consistency");
-    assert!(ok);
+    let proof = server.history(&label, 10).expect("history");
+    assert!(proof.complete);
+    assert!(proof.value_now.is_some());
+    let got = check_history(&server, &label, 10, &proof).expect("verifies");
+    assert_eq!(got, changes(&[(1, b"a1"), (3, b"a2"), (5, b"a3")]));
+    // Asking for exactly all of them is complete too.
+    let proof = server.history(&label, 3).expect("history");
+    assert!(proof.complete);
+    check_history(&server, &label, 3, &proof).expect("verifies");
 }
 
 #[test]
-fn verify_consistency_rejects_changed_value() {
+fn history_most_recent() {
     let mut server = fresh_aegon();
+    alice_history(&mut server);
     let label = b"alice".to_vec();
-    let s0_commit = server
-        .publish(&[(label.clone(), b"a1".to_vec())])
-        .expect("e1");
-    let lookup_at_s0 = server.lookup(&label).expect("lookup s0");
-    let expected_ctr0 = lookup_at_s0.ctr0;
-
-    let s1_commit = server
-        .publish(&[(label.clone(), b"a2".to_vec())])
-        .expect("e2");
-
-    let proof = server
-        .consistency_proof(&label, s0_commit.epoch)
-        .expect("consistency proof");
-    let ok = verify_consistency::<Bn254, Pcs, Sha256Hash>(
-        &server.verifier_context(),
-        &s0_commit,
-        &s1_commit,
-        &label,
-        expected_ctr0,
-        &proof,
-    )
-    .expect("verify runs");
-    assert!(!ok, "consistency must reject when the value changed");
-}
-
-#[test]
-fn verify_consistency_rejects_wrong_expected_ctr0() {
-    let mut server = fresh_aegon();
-    let label = b"alice".to_vec();
-    let s0_commit = server
-        .publish(&[(label.clone(), b"a1".to_vec())])
-        .expect("e1");
-    let s1_commit = server.publish(&[]).expect("e2");
-    let lookup = server.lookup(&label).expect("lookup");
-    let proof = server
-        .consistency_proof(&label, s0_commit.epoch)
-        .expect("consistency");
-
-    let bogus = lookup.ctr0.wrapping_add(1);
-    let result = verify_consistency::<Bn254, Pcs, Sha256Hash>(
-        &server.verifier_context(),
-        &s0_commit,
-        &s1_commit,
-        &label,
-        bogus,
-        &proof,
+    let proof = server.history(&label, 2).expect("history");
+    assert!(!proof.complete);
+    let got = check_history(&server, &label, 2, &proof).expect("verifies");
+    assert_eq!(got, changes(&[(3, b"a2"), (5, b"a3")]));
+    // Two changes do not answer a request for three.
+    assert!(check_history(&server, &label, 3, &proof).is_err());
+    let one = server.history(&label, 1).expect("history");
+    assert_eq!(
+        check_history(&server, &label, 1, &one).expect("verifies"),
+        changes(&[(5, b"a3")])
     );
-    assert!(matches!(result, Err(aegon::AegonError::Verification(_))));
+}
+
+#[test]
+fn history_registered_now() {
+    let mut server = fresh_aegon();
+    alice_history(&mut server);
+    let label = b"dave".to_vec();
+    server
+        .publish(&[(label.clone(), b"d1".to_vec())])
+        .expect("e7");
+    let proof = server.history(&label, 5).expect("history");
+    assert!(proof.index_now.is_empty() && proof.value_now.is_none());
+    let got = check_history(&server, &label, 5, &proof).expect("verifies");
+    assert_eq!(got, changes(&[(7, b"d1")]));
+}
+
+#[test]
+fn history_retention() {
+    let mut server = fresh_aegon();
+    server.set_history_retention(2);
+    alice_history(&mut server);
+    let label = b"alice".to_vec();
+    let proof = server.history(&label, 2).expect("last two are kept");
+    assert_eq!(
+        check_history(&server, &label, 2, &proof).expect("verifies"),
+        changes(&[(3, b"a2"), (5, b"a3")])
+    );
+    assert!(matches!(
+        server.history(&label, 3),
+        Err(AegonError::HistoryNotRetained {
+            requested: 3,
+            kept: 2
+        })
+    ));
+    // bob changed once: still complete.
+    let bob = b"bob".to_vec();
+    let proof = server.history(&bob, 2).expect("history");
+    assert!(proof.complete);
+    check_history(&server, &bob, 2, &proof).expect("verifies");
+}
+
+/// Private mode: stored value-side openings are masked when served.
+#[test]
+fn history_private() {
+    let mut server = fresh_private_aegon();
+    alice_history(&mut server);
+    let label = b"alice".to_vec();
+    let proof = server.history(&label, 10).expect("history");
+    let got = check_history(&server, &label, 10, &proof).expect("verifies");
+    assert_eq!(got, changes(&[(1, b"a1"), (3, b"a2"), (5, b"a3")]));
+    let mut p = proof.clone();
+    p.changes[1].value = b"evil".to_vec();
+    assert!(check_history(&server, &label, 10, &p).is_err());
+}
+
+#[test]
+fn history_unknown_label() {
+    let mut server = fresh_aegon();
+    alice_history(&mut server);
+    assert!(matches!(
+        server.history(&b"zed".to_vec(), 1),
+        Err(AegonError::UnknownLabel(_))
+    ));
+}
+
+#[test]
+fn history_rejects_tampering() {
+    let mut server = fresh_aegon();
+    alice_history(&mut server);
+    let label = b"alice".to_vec();
+    let full = server.history(&label, 10).expect("history");
+    let rejects = |p: &HistoryProof<Bn254, Pcs>, n: usize| {
+        assert!(check_history(&server, &label, n, p).is_err());
+    };
+
+    // Hide the middle change.
+    let mut p = full.clone();
+    p.changes.remove(1);
+    rejects(&p, 10);
+    // Hide the first change, still claiming completeness.
+    let mut p = full.clone();
+    p.changes.remove(0);
+    rejects(&p, 10);
+    // Report a different value.
+    let mut p = full.clone();
+    p.changes[1].value = b"evil".to_vec();
+    rejects(&p, 10);
+    // Move a change to another epoch.
+    let mut p = full.clone();
+    p.changes[1].epoch = 2;
+    rejects(&p, 10);
+    // Claim two changes are the whole history.
+    let mut p = server.history(&label, 2).expect("history");
+    p.complete = true;
+    rejects(&p, 2);
+    rejects(&p, 3);
+    // A different registration epoch (alice registered at 1). With
+    // only the last two changes, nothing else pins it down.
+    for registered in [2, 3] {
+        let mut p = server.history(&label, 2).expect("history");
+        p.registered = registered;
+        rejects(&p, 2);
+    }
+    // Registration openings from another label (bob, registered at 2).
+    let mut p = server.history(&label, 2).expect("history");
+    let bob = server.history(&b"bob".to_vec(), 10).expect("history");
+    p.registered = bob.registered;
+    p.index_before_registration = bob.index_before_registration.clone();
+    rejects(&p, 2);
+    // Another label's history.
+    let bob = server.history(&b"bob".to_vec(), 10).expect("history");
+    rejects(&bob, 10);
+    // A tampered slot-VRF proof.
+    let mut p = full.clone();
+    let ctr0 = p.lookup.ctr0 as usize;
+    p.lookup.vrf_proofs[ctr0][40] ^= 1;
+    rejects(&p, 10);
 }
 
 // --------------------------------------------------------------------
@@ -432,57 +538,14 @@ fn end_to_end_two_batches_with_idle_epochs() {
         );
     }
 
-    // Per-user audits: each user proves their (slot, value) was unchanged
-    // between the epoch they signed up in and the current epoch.
-    // batch1 spans epoch1 -> epoch4 (three transitions, including one
-    // signup and two idle); batch2 spans epoch3 -> epoch4 (one idle).
-    for (label, _) in batch1.iter() {
-        let lookup = server.lookup(label).expect("lookup for ctr0");
-        let expected_ctr0 = lookup.ctr0;
-        let s0_commit = server.epoch_commitment(1).expect("epoch 1 retained");
-        let proof = server
-            .consistency_proof(label, 1)
-            .expect("consistency batch1");
-        let ok = verify_consistency::<Bn254, Pcs, Sha256Hash>(
-            &ctx,
-            &s0_commit,
-            &com4,
-            label,
-            expected_ctr0,
-            &proof,
-        )
-        .expect("verify_consistency batch1");
-        assert!(ok, "batch1 consistency must hold for {label:?}");
+    // History: every label has one change, at the epoch it registered.
+    for (batch, epoch) in [(&batch1, 1), (&batch2, 3)] {
+        for (label, value) in batch.iter() {
+            let proof = server.history(label, 1).expect("history");
+            let got = check_history(&server, label, 1, &proof).expect("verifies");
+            assert_eq!(got, vec![(epoch, value.clone())]);
+        }
     }
-
-    for (label, _) in batch2.iter() {
-        let lookup = server.lookup(label).expect("lookup for ctr0");
-        let expected_ctr0 = lookup.ctr0;
-        let s0_commit = server.epoch_commitment(3).expect("epoch 3 retained");
-        let proof = server
-            .consistency_proof(label, 3)
-            .expect("consistency batch2");
-        let ok = verify_consistency::<Bn254, Pcs, Sha256Hash>(
-            &ctx,
-            &s0_commit,
-            &com4,
-            label,
-            expected_ctr0,
-            &proof,
-        )
-        .expect("verify_consistency batch2");
-        assert!(ok, "batch2 consistency must hold for {label:?}");
-    }
-}
-
-#[test]
-fn consistency_proof_unknown_epoch_errors() {
-    let mut server = fresh_aegon();
-    let _ = server
-        .publish(&[(b"alice".to_vec(), b"a1".to_vec())])
-        .expect("e1");
-    let result = server.consistency_proof(&b"alice".to_vec(), 999);
-    assert!(matches!(result, Err(aegon::AegonError::InvalidEpoch(_))));
 }
 
 // --------------------------------------------------------------------
@@ -587,25 +650,4 @@ fn slots_depend_on_the_slot_vrf_key() {
         );
     }
     assert_ne!(slots[0], slots[1]);
-}
-
-#[test]
-fn consistency_rejects_tampered_slot_vrf_proof() {
-    let mut server = fresh_aegon();
-    let label = b"alice".to_vec();
-    let s0 = server
-        .publish(&[(label.clone(), b"a1".to_vec())])
-        .expect("e1");
-    let s1 = server
-        .publish(&[(b"bob".to_vec(), b"b1".to_vec())])
-        .expect("e2");
-    let ctr0 = server.lookup(&label).expect("lookup").ctr0;
-    let mut proof = server.consistency_proof(&label, s0.epoch).expect("proof");
-    let ctx = server.verifier_context();
-    assert!(
-        verify_consistency::<Bn254, Pcs, Sha256Hash>(&ctx, &s0, &s1, &label, ctr0, &proof).unwrap()
-    );
-    proof.vrf_proofs[ctr0 as usize][40] ^= 1;
-    let result = verify_consistency::<Bn254, Pcs, Sha256Hash>(&ctx, &s0, &s1, &label, ctr0, &proof);
-    assert!(matches!(result, Err(aegon::AegonError::Verification(_))));
 }

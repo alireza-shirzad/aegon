@@ -54,7 +54,7 @@ where
 ///
 /// Four commitments per epoch: the `index` and `value` polynomials Aegon
 /// uses for lookups, plus the two `rand` polynomials that anchor the
-/// per-user consistency / per-epoch invariance machinery (paper §5.2,
+/// per-label history / per-epoch invariance machinery (paper §5.2,
 /// §6.1). All four are needed by the auditor; users fetch the rand
 /// commitments to verify their slot did not change between two epochs.
 #[derive(Debug, CanonicalSerialize, CanonicalDeserialize)]
@@ -145,45 +145,91 @@ impl<F: Zero> Default for AuditState<F> {
     }
 }
 
-// ---------- user-facing consistency types ------------------------------
+// ---------- user-facing history types ----------------------------------
 
-/// A pair of openings of the same polynomial at the same point in two
-/// different epochs. The verifier checks both openings and then the
-/// equality `eval_s0 == eval_s1`.
+/// An evaluation and its opening proof.
+pub type Opening<E, P> = (
+    <E as Pairing>::ScalarField,
+    <P as PolynomialCommitmentScheme<E>>::Proof,
+);
+
+/// One change of a label's value (paper §7.2): at epoch `epoch` the value
+/// at the label's slot `x` became `value`.
+///
+/// * `value_opening` opens `value_epoch(x) = H_F(value)`;
+/// * `before` opens `rand_value_{epoch-1}(x)`, `after` opens
+///   `rand_value_epoch(x)`. They differ exactly when the value changed at
+///   `epoch`, and `after` equals the next change's `before` exactly when the
+///   value did not change in between.
+///
+/// The server stores these as plain openings, computed when it publishes
+/// `epoch`, and masks the value-side ones (all three) when serving them in
+/// private mode.
 #[derive(Clone, Debug, CanonicalSerialize, CanonicalDeserialize)]
-pub struct RandPair<E: Pairing, P: AegonPcs<E>> {
-    /// Evaluation at the earlier epoch `s0`.
-    pub eval_s0: E::ScalarField,
-    /// Opening proof for `eval_s0` against the `s0` commitment.
-    pub proof_s0: P::Proof,
-    /// Evaluation at the later epoch `s1`.
-    pub eval_s1: E::ScalarField,
-    /// Opening proof for `eval_s1` against the `s1` commitment.
-    pub proof_s1: P::Proof,
+pub struct ValueChange<E: Pairing, P: AegonPcs<E>> {
+    /// First epoch with the new value.
+    pub epoch: u64,
+    /// The new value.
+    pub value: Value,
+    /// Opening of `value_epoch(x)`.
+    pub value_opening: P::Proof,
+    /// `rand_value_{epoch-1}(x)`.
+    pub before: Opening<E, P>,
+    /// `rand_value_epoch(x)`.
+    pub after: Opening<E, P>,
 }
 
-/// Per-user proof that nothing in the user's slot changed between two
-/// epochs `s0 < s1`.
+/// A label's most recent value changes, with proof that nothing else
+/// changed in between or since (paper §7.2).
 ///
-/// * Index half: openings of `rand_index` at every probe point
-///   `H_bits(ctr, label)` for `ctr ∈ [0, ctr0]`, each with its VRF proof. If two of these
-///   evaluations agree across `s0` and `s1`, then with overwhelming
-///   probability `index_n(x_ctr)` was identical at every intermediate
-///   epoch (paper Lemma 1 / §5.2). `ctr0` openings establish that the
-///   user's canonical slot did not shift; the final opening at `x_ctr0`
-///   establishes that the slot still belongs to the same label.
-/// * Value half: a single opening pair of `rand_value` at the user's
-///   slot `x_ctr0`.
+/// * Label: labels are immutable, so a label has exactly one change, its
+///   registration. `rand_index` at the label's slot `x = x_ctr0` is 0 just
+///   before the registration epoch (the slot was empty) and non-zero at it;
+///   and `rand_index` at every probe point `x_0..=x_ctr0` (positions from
+///   the lookup's VRF proofs) opens equally at registration and now, so
+///   nothing on the label's probe walk changed since.
+/// * Values: consecutive changes chain (`after == next.before`), the last
+///   one chains to `value_now`, and `lookup` proves the current value.
+/// * `complete`: the changes start at registration, shown by `before = 0`
+///   at the first one (the slot was empty). Otherwise exactly the requested
+///   number of changes is returned.
 #[derive(Clone, Debug, CanonicalSerialize, CanonicalDeserialize)]
-pub struct ConsistencyProof<E: Pairing, P: AegonPcs<E>> {
-    /// Probe counter at which the user's slot was resolved; fixes the
-    /// probe walk the verifier replays.
-    pub ctr0: u64,
-    /// One `rand_index` opening pair per probe point along that walk,
-    /// establishing the slot still belongs to the same label.
-    pub index_witnesses: Vec<RandPair<E, P>>,
-    /// One slot-VRF proof per probe point, as in [`LookupProof`].
-    pub vrf_proofs: Vec<[u8; VRF_PROOF_BYTES]>,
-    /// The `rand_value` opening pair at the user's own slot.
-    pub value_witness: RandPair<E, P>,
+pub struct HistoryProof<E: Pairing, P: AegonPcs<E>> {
+    /// Lookup at the current epoch: the probe walk (with VRF proofs) and
+    /// the current value.
+    pub lookup: LookupProof<E, P>,
+    /// Epoch the label was registered (its slot assigned).
+    pub registered: u64,
+    /// `rand_index_{registered-1}(x_ctr0)`, which is 0.
+    pub index_before_registration: Opening<E, P>,
+    /// `rand_index_registered(x_ctr)` for `ctr = 0..=ctr0`.
+    pub index_at_registration: Vec<Opening<E, P>>,
+    /// `rand_index_now(x_ctr)`; empty when `registered` is now.
+    pub index_now: Vec<Opening<E, P>>,
+    /// Whether `changes` is the label's whole history.
+    pub complete: bool,
+    /// The changes, oldest first.
+    pub changes: Vec<ValueChange<E, P>>,
+    /// `rand_value_now(x)`; `None` when the last change is now.
+    pub value_now: Option<Opening<E, P>>,
+}
+
+impl<E: Pairing, P: AegonPcs<E>> HistoryProof<E, P> {
+    /// The epochs whose commitments verification needs, ascending: the
+    /// registration epoch and the one before it, every change's epoch and
+    /// the one before it, and `now`.
+    pub fn epochs(&self, now: u64) -> Vec<u64> {
+        let mut e: Vec<u64> = [self.registered.saturating_sub(1), self.registered]
+            .into_iter()
+            .chain(
+                self.changes
+                    .iter()
+                    .flat_map(|c| [c.epoch.saturating_sub(1), c.epoch]),
+            )
+            .chain(std::iter::once(now))
+            .collect();
+        e.sort_unstable();
+        e.dedup();
+        e
+    }
 }

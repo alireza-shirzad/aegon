@@ -4,7 +4,7 @@
 // LICENSE file in the root directory of this source tree.
 
 //! One Aegon dictionary on one machine, in private (hiding) mode, across
-//! three epochs: lookups, a consistency proof, the per-epoch audit, and a
+//! three epochs: lookups, a value history, the per-epoch audit, and a
 //! fast-forward (IVC) audit that verifies every epoch at once.
 //!
 //! ```bash
@@ -21,7 +21,7 @@ use aegon::ivc::adapter::{
 use aegon::ivc::prover::{IvcAuditParams, IvcAuditProver};
 use aegon::ivc::verifier::{initial_state, verify_ivc_audit};
 use aegon::{
-    presets, verify_consistency, verify_invariance, verify_lookup, Aegon, AuditState, Sha256Hash,
+    presets, verify_history, verify_invariance, verify_lookup, Aegon, AuditState, Sha256Hash,
     VrfProver,
 };
 use aegon_crypto::pcs::kzhk::KZHK;
@@ -77,23 +77,20 @@ fn main() {
         );
     }
 
-    // Consistency: "bob's value has not changed since epoch 2" holds;
-    // "alice's has not changed since epoch 2" does not (she updated in 3).
-    for (label, since) in [(&bob, 2u64), (&alice, 2u64)] {
-        let ctr0 = server.lookup(label).unwrap().ctr0;
-        let proof = server.consistency_proof(label, since).expect("consistency");
-        let unchanged = verify_consistency::<Bn254, Pcs, Sha256Hash>(
-            &ctx,
-            &chain[since as usize],
-            now,
-            label,
-            ctr0,
-            &proof,
-        )
-        .expect("verify");
+    // History: alice's value changes, proven from openings the server
+    // stored when each was published.
+    let proof = server.history(&alice, 5).expect("history");
+    let commitments: Vec<_> = proof
+        .epochs(now.epoch)
+        .into_iter()
+        .map(|e| chain[e as usize].clone())
+        .collect();
+    let changes = verify_history::<Bn254, Pcs, Sha256Hash>(&ctx, &commitments, &alice, 5, &proof)
+        .expect("verify history");
+    for (epoch, value) in changes {
         println!(
-            "{} unchanged since epoch {since}: {unchanged}",
-            String::from_utf8_lossy(label)
+            "alice's value from epoch {epoch}: {}",
+            String::from_utf8_lossy(&value)
         );
     }
 

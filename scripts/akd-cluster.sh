@@ -33,6 +33,8 @@
 #   IronDict: IRON_SEED=1
 #   Aegon: IVC=true (one IVC per shard)  KZH_K=<preset>
 #          MASKING=local|none  MASKING_PRODUCERS=4
+#          HISTORY=file|memory (where shards keep history records; file:
+#          ~/history.bin on the shard's disk)  HISTORY_CHANGES=5
 #
 # Aegon shards are hiding. With MASKING=local each shard draws masking
 # packages from a masking server on its own VM (MASKING_PRODUCERS threads);
@@ -55,6 +57,8 @@ IVC="${IVC:-true}"
 KZH_K="${KZH_K:-}"
 MASKING="${MASKING:-local}"
 MASKING_PRODUCERS="${MASKING_PRODUCERS:-4}"
+HISTORY="${HISTORY:-file}"
+HISTORY_CHANGES="${HISTORY_CHANGES:-5}"
 BENCH_DISK_GB="${BENCH_DISK_GB:-100}"
 MYSQL_BUFFER_POOL="${MYSQL_BUFFER_POOL:-36G}"
 IMAGE_FAMILY="ubuntu-2604-lts-amd64"
@@ -78,6 +82,7 @@ log() { echo "[$(date +%H:%M:%S)] $*"; }
 die() { echo "error: $*" >&2; exit 1; }
 shard_name() { echo "${SHARD_TAG}-$1"; }
 bench_name() { echo "${BENCH_TAG}"; }
+history_file_arg() { [[ "$HISTORY" == file ]] && echo "--history-file \$HOME/history.bin" || true; }
 all_names() { for i in $(seq 0 $((N_SHARDS - 1))); do shard_name "$i"; done; bench_name; }
 
 remote() { local vm="$1"; shift; gc compute ssh "$vm" --zone="$ZONE" --tunnel-through-iap --quiet --command="$*"; }
@@ -227,12 +232,12 @@ cmd_start() {
           export AEGON_SRS_CACHE=\$HOME/srs RUST_MIN_STACK=67108864 AEGON_VRF_SEED=$slot_vrf_seed
           pkill -x aegon_masking_s || true
           $(local_masking_cmd)
-          $(start_server_cmd --dict aegon --log-capacity "$SHARD_LOG_CAPACITY" $(kzh_k_arg) --ivc "$IVC" --masking-control "0.0.0.0:$CONTROL_PORT" $(masking_servers_arg))
+          $(start_server_cmd --dict aegon --log-capacity "$SHARD_LOG_CAPACITY" $(kzh_k_arg) --ivc "$IVC" --history-changes "$HISTORY_CHANGES" $(history_file_arg) --masking-control "0.0.0.0:$CONTROL_PORT" $(masking_servers_arg))
           if [ $MASKING = local ]; then
             for _ in \$(seq 1 900); do grep -q 'masking server .* attached' shard.log && exit 0; sleep 2; done
             cat masking.log shard.log; exit 1
           fi"
-        log "$vm: kd_shard_server (Aegon 2^$SHARD_LOG_CAPACITY, ivc=$IVC, masking=$MASKING) up"
+        log "$vm: kd_shard_server (Aegon 2^$SHARD_LOG_CAPACITY, ivc=$IVC, masking=$MASKING, history=$HISTORY) up"
       else
         remote "$vm" "
           set -e

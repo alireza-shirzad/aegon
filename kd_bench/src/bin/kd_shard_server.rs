@@ -40,10 +40,17 @@ struct Args {
     /// IronDict, Aegon: hiding value commitments and openings.
     #[arg(long, default_value_t = true, action = ArgAction::Set)]
     zk: bool,
-    /// IronDict, Aegon: epochs whose randomized polynomials are kept for
-    /// history proofs (self-audits, consistency proofs).
+    /// IronDict: epochs whose randomized polynomials are kept for
+    /// history proofs.
     #[arg(long, default_value_t = 2)]
     retain: usize,
+    /// Aegon: value changes kept per label for history proofs.
+    #[arg(long, default_value_t = aegon::vkd::DEFAULT_HISTORY_RETENTION)]
+    history_changes: usize,
+    /// Aegon: keep history records in this file (created empty) instead
+    /// of memory.
+    #[arg(long)]
+    history_file: Option<std::path::PathBuf>,
     /// Aegon: KZH-k's k (default: the preset for `--log-capacity`).
     #[arg(long)]
     kzh_k: Option<usize>,
@@ -129,7 +136,11 @@ async fn main() -> std::io::Result<()> {
             let mut shard: AegonVkd =
                 AegonVkd::insecure_setup(args.log_capacity, k, args.zk, slot_vrf)
                     .expect("Aegon dictionary")
-                    .with_history_window(Some(args.retain as u64));
+                    .with_history_retention(args.history_changes);
+            if let Some(path) = &args.history_file {
+                let store = aegon::FileHistoryStore::create(path).expect("history file");
+                shard = shard.with_history_store(Box::new(store));
+            }
             if args.ivc {
                 let ivc = AegonIvc::setup(&shard.public_params().ctx).expect("IVC setup");
                 shard = shard.with_ivc(ivc).expect("IVC");
@@ -146,11 +157,12 @@ async fn main() -> std::io::Result<()> {
                 });
             }
             eprintln!(
-                "kd_shard_server: Aegon 2^{} slots (k={k}, zk={}, ivc={}, retain={}, slot VRF key {vrf_pk}, masking control {}, masking servers {:?}) listening on {}",
+                "kd_shard_server: Aegon 2^{} slots (k={k}, zk={}, ivc={}, history changes={}, history file={:?}, slot VRF key {vrf_pk}, masking control {}, masking servers {:?}) listening on {}",
                 args.log_capacity,
                 args.zk,
                 args.ivc,
-                args.retain,
+                args.history_changes,
+                args.history_file,
                 if args.zk { args.masking_control.to_string() } else { "off".into() },
                 args.masking_servers,
                 args.listen

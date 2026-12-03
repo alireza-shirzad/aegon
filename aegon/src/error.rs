@@ -33,6 +33,16 @@ pub enum AegonError {
     #[error("epoch {0} is not retained in the server's history")]
     InvalidEpoch(u64),
 
+    /// A history query asked for more value changes than the server
+    /// keeps for the label (older ones were dropped).
+    #[error("history of {requested} changes requested, but only the last {kept} are kept")]
+    HistoryNotRetained {
+        /// Changes requested.
+        requested: usize,
+        /// Changes kept.
+        kept: usize,
+    },
+
     /// A configuration that cannot be satisfied, caught at setup time.
     #[error("configuration error: {0}")]
     Config(String),

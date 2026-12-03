@@ -11,8 +11,7 @@ use aegon::VrfProver;
 use ark_bn254::Bn254;
 use sharded_kd::remote::{serve, RemoteShard};
 use sharded_kd::{
-    EcVrfRouter, MerkleVc, ShardedAuditProof, ShardedAuditor, ShardedDirectory, VkdScheme,
-    VkdServer, Wire,
+    EcVrfRouter, MerkleVc, ShardedAuditProof, ShardedAuditor, ShardedDirectory, VkdServer, Wire,
 };
 
 const LOG_CAPACITY: usize = 6;
@@ -26,8 +25,8 @@ fn value(i: u32, v: u32) -> Vec<u8> {
     format!("key-{i}-v{v}").into_bytes()
 }
 
-/// Registers labels, updates some, and checks lookups, history (unchanged
-/// passes, changed fails) and every epoch's audit.
+/// Registers labels, updates some, and checks lookups, value histories
+/// and every epoch's audit.
 async fn exercise<D: VkdServer<Scheme = AegonScheme>>(shards: Vec<D>, ivc: bool) {
     let dir = ShardedDirectory::new(shards, EcVrfRouter::insecure_fixed(), MerkleVc)
         .await
@@ -64,27 +63,32 @@ async fn exercise<D: VkdServer<Scheme = AegonScheme>>(shards: Vec<D>, ivc: bool)
         "proof reused for another label"
     );
 
-    // History: unchanged since the previous epoch passes; label 0, changed
-    // in the last epoch, fails.
+    // History: the last (up to) 5 value changes. Label 0 changed twice,
+    // label 5 once; a proof does not answer another query or label.
     let mut tops = Vec::new();
     for e in 0..=top.epoch {
         tops.push(dir.top_at(e).await.unwrap());
     }
     let board = |e: u64| tops.get(e as usize).cloned();
-    let prev = dir.commitments_at(top.epoch - 1).await.unwrap();
-    let since = |i: u32| {
-        AegonScheme::<aegon::Sha256Hash>::commitment_epoch(&prev[dir.shard_of(&label(i)) as usize])
-    };
-    let h = dir.history(&label(5), &since(5)).await.unwrap();
-    params
-        .verify_history(&top, board, &label(5), &since(5), &h)
-        .unwrap();
-    let h = dir.history(&label(0), &since(0)).await.unwrap();
+    for (i, n) in [(0u32, 2usize), (5, 1)] {
+        let h = dir.history(&label(i), &5).await.unwrap();
+        assert_eq!(h.inner.0.changes.len(), n, "i={i}");
+        params
+            .verify_history(&top, board, &label(i), &5, &h)
+            .unwrap();
+    }
+    let h = dir.history(&label(0), &5).await.unwrap();
     assert!(
         params
-            .verify_history(&top, board, &label(0), &since(0), &h)
+            .verify_history(&top, board, &label(0), &1, &h)
             .is_err(),
-        "changed value passed"
+        "two changes answered a request for one"
+    );
+    assert!(
+        params
+            .verify_history(&top, board, &label(1), &5, &h)
+            .is_err(),
+        "proof reused for another label"
     );
 
     for e in 0..top.epoch {

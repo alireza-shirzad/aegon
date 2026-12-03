@@ -3,11 +3,11 @@
 //!
 //! - Lookup: Aegon's lookup proof. Aegon proofs do not carry the value, so
 //!   [`AegonVkd`] keeps label→value alongside.
-//! - History: Aegon's consistency proof ("unchanged since epoch `s0`"),
-//!   together with a current lookup proof. The verifier takes the probe
-//!   counter `ctr0` from the verified lookup instead of trusting the
-//!   server. Only epochs inside the history window
-//!   ([`AegonVkd::with_history_window`]) can serve as `s0`.
+//! - History: the label's `n` most recent value changes (paper §7.2),
+//!   from openings the dictionary stored when each change was published.
+//!   It keeps the last [`DEFAULT_HISTORY_RETENTION`] changes per label
+//!   ([`AegonVkd::with_history_retention`]), in memory or on disk
+//!   ([`AegonVkd::with_history_store`]).
 //! - Audit: without IVC, `verify_invariance` on the two commitments (the
 //!   audit proof is empty; the auditor carries Aegon's Fiat-Shamir chain).
 //!   With IVC ([`AegonVkd::with_ivc`]), the dictionary folds every epoch
@@ -37,10 +37,11 @@ use crate::ivc::prover::{
 };
 use crate::ivc::verifier::{initial_state, verify_compressed_ivc_audit};
 use crate::masking::MaskingSet;
+pub use crate::server::DEFAULT_HISTORY_RETENTION;
 use crate::{
-    presets, verify_consistency, verify_invariance, verify_lookup, Aegon, AuditState,
-    ConsistencyProof, EpochCommitment, HashSuite, LookupProof, Sha256Hash, VerifierContext,
-    VrfProver, VrfVerifier,
+    presets, verify_history, verify_invariance, verify_lookup, Aegon, AuditState, EpochCommitment,
+    HashSuite, HistoryProof, HistoryStore, LookupProof, Sha256Hash, VerifierContext, VrfProver,
+    VrfVerifier,
 };
 use aegon_crypto::pcs::kzhk::KZHK;
 use aegon_crypto::pcs::{PCSGlobalParam, PolynomialCommitmentScheme};
@@ -146,41 +147,16 @@ impl Wire for AegonLookupProof {
     }
 }
 
-/// "The label's value has not changed since epoch `s0`".
+/// A label's most recent value changes, with proof.
 #[derive(Clone)]
-pub struct AegonHistoryProof {
-    /// Start epoch.
-    pub s0: u64,
-    /// Current lookup (fixes the value and the probe counter).
-    pub lookup: AegonLookupProof,
-    /// Consistency proof from `s0` to now; `None` if `s0` is the current epoch.
-    pub consistency: Option<ConsistencyProof<Bn254, Pcs>>,
-}
+pub struct AegonHistoryProof(pub HistoryProof<Bn254, Pcs>);
 
 impl Wire for AegonHistoryProof {
     fn to_wire(&self) -> Vec<u8> {
-        let mut w = Writer::new();
-        w.u64(self.s0).bytes(&self.lookup.to_wire());
-        match &self.consistency {
-            Some(c) => w.u32(1).bytes(&ark_wire(c)),
-            None => w.u32(0),
-        };
-        w.0
+        ark_wire(&self.0)
     }
     fn from_wire(b: &[u8]) -> Result<Self> {
-        let mut r = Reader(b);
-        let s0 = r.u64()?;
-        let lookup = AegonLookupProof::from_wire(r.bytes()?)?;
-        let consistency = match r.u32()? {
-            1 => Some(ark_read(r.bytes()?)?),
-            _ => None,
-        };
-        r.finish()?;
-        Ok(Self {
-            s0,
-            lookup,
-            consistency,
-        })
+        ark_read(b).map(Self)
     }
 }
 
@@ -274,51 +250,20 @@ impl<H: HashSuite<Fr> + Send + Sync + 'static> VkdScheme for AegonScheme<H> {
     }
 
     fn history_epochs(p: &AegonHistoryProof, current: u64) -> Vec<u64> {
-        if p.consistency.is_some() {
-            vec![p.s0, current]
-        } else {
-            vec![current]
-        }
+        p.0.epochs(current)
     }
 
+    /// `n` is the number of most recent changes asked for.
     fn verify_history(
         pp: &AegonParams,
         cs: &[AegonCommitment],
         label: &[u8],
-        s0: &u64,
+        n: &u64,
         p: &AegonHistoryProof,
     ) -> Result<()> {
-        let now = cs.last().ok_or_else(|| VkdError::verify("no commitment"))?;
-        // The proof must cover the requested start epoch; omitting the
-        // consistency proof is only allowed when that start is now.
-        if p.s0 != *s0 || (p.consistency.is_none() && *s0 != now.epoch) {
-            return Err(VkdError::verify(
-                "history proof does not answer the requested query",
-            ));
-        }
-        Self::verify_lookup(pp, now, label, &p.lookup)?;
-        let Some(cons) = &p.consistency else {
-            return Ok(());
-        };
-        if cs.len() != 2 || cs[0].epoch != p.s0 {
-            return Err(VkdError::verify(
-                "consistency proof needs the commitment at s0",
-            ));
-        }
-        let ok = verify_consistency::<Bn254, Pcs, H>(
-            &pp.ctx,
-            &cs[0],
-            now,
-            &label.to_vec(),
-            p.lookup.proof.ctr0,
-            cons,
-        )
-        .map_err(dir_err)?;
-        if ok {
-            Ok(())
-        } else {
-            Err(VkdError::verify("value changed since s0"))
-        }
+        verify_history::<Bn254, Pcs, H>(&pp.ctx, cs, &label.to_vec(), *n as usize, &p.0)
+            .map(|_| ())
+            .map_err(|e| VkdError::verify(format!("Aegon history: {e}")))
     }
 
     async fn verify_audit(
@@ -419,15 +364,13 @@ pub fn context(
 impl<H: HashSuite<Fr> + Send + Sync + 'static> AegonVkd<H> {
     /// Wraps a fresh (epoch 0) dictionary, which must use the Poseidon
     /// audit transcript ([`poseidon_audit_fs`]). In hiding mode its
-    /// masking source becomes an (initially empty) [`MaskingSet`]. The
-    /// history window is 2 epochs.
+    /// masking source becomes an (initially empty) [`MaskingSet`].
     pub fn from_aegon(mut aegon: Aegon<Bn254, Pcs, H>) -> Result<Self> {
         if aegon.epoch() != 0 {
             return Err(VkdError::Invalid(
                 "AegonVkd needs a fresh dictionary".into(),
             ));
         }
-        aegon.set_history_window(Some(2));
         let ctx = aegon.verifier_context();
         let vk = ctx.verifier_param.clone();
         let masking = if vk.is_zk() {
@@ -488,10 +431,17 @@ impl<H: HashSuite<Fr> + Send + Sync + 'static> AegonVkd<H> {
         Ok(context(log_capacity, vk, slot_vrf))
     }
 
-    /// Keep consistency-proof state for the `window` most recent epochs
-    /// (see [`Aegon::set_history_window`]); `None` keeps all.
-    pub fn with_history_window(self, window: Option<u64>) -> Self {
-        self.aegon.write().unwrap().set_history_window(window);
+    /// Keep each label's last `changes` value changes (see
+    /// [`Aegon::set_history_retention`]).
+    pub fn with_history_retention(self, changes: usize) -> Self {
+        self.aegon.write().unwrap().set_history_retention(changes);
+        self
+    }
+
+    /// Keep history records in `store` (e.g. a
+    /// [`crate::FileHistoryStore`]) instead of memory.
+    pub fn with_history_store(self, store: Box<dyn HistoryStore>) -> Self {
+        self.aegon.write().unwrap().set_history_store(store);
         self
     }
 
@@ -613,24 +563,19 @@ where
         self.lookup_inner(label).await
     }
 
-    async fn history(&self, label: &[u8], s0: &u64) -> Result<AegonHistoryProof> {
-        let lookup = self.lookup_inner(label).await?;
-        let (l, s0) = (label.to_vec(), *s0);
-        let consistency = self
-            .blocking(move |a| {
-                let a = a.read().unwrap();
-                if s0 == a.epoch() {
-                    Ok(None)
-                } else {
-                    a.consistency_proof(&l, s0).map(Some).map_err(dir_err)
-                }
-            })
-            .await?;
-        Ok(AegonHistoryProof {
-            s0,
-            lookup,
-            consistency,
+    async fn history(&self, label: &[u8], n: &u64) -> Result<AegonHistoryProof> {
+        let (l, n) = (label.to_vec(), *n as usize);
+        self.blocking(move |a| {
+            a.read()
+                .unwrap()
+                .history(&l, n)
+                .map(AegonHistoryProof)
+                .map_err(|e| match e {
+                    crate::AegonError::UnknownLabel(_) => VkdError::NotFound("label".into()),
+                    e => dir_err(e),
+                })
         })
+        .await
     }
 
     async fn audit(&self, prev_epoch: u64) -> Result<AegonAuditProof> {
