@@ -103,6 +103,29 @@ pub struct AuditSample {
     pub audit_shards_changed: u32,
 }
 
+/// One fast-forward check: a client verifies that its label's shard
+/// reached its current commitment from genesis (Aegon with IVC).
+#[derive(Serialize, Deserialize, Default)]
+pub struct FastForwardSample {
+    pub sample_idx: usize,
+    pub shard_idx: u32,
+    pub global_epoch: u64,
+    /// The shard's own epoch (its IVC's step count).
+    pub shard_epoch: u64,
+    /// Round trip as the coordinator sees it.
+    pub server_fetch_ns: u64,
+    /// The shard's proving time (compression; cached per shard epoch, so
+    /// a repeat is a cache hit).
+    pub shard_server_ns: u64,
+    /// Client verification time, single-threaded.
+    pub verify_ns: u64,
+    pub verify_ok: bool,
+    /// Sharded proof (routing, VC opening, shard commitment, IVC proof).
+    pub proof_bytes: u64,
+    /// The shard's IVC proof alone.
+    pub inner_proof_bytes: u64,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct ConcSample {
     pub concurrency: usize,

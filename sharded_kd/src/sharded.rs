@@ -7,7 +7,8 @@ use std::time::Instant;
 use tokio::sync::RwLock;
 
 use crate::{
-    Label, Result, ShardRouter, Value, VectorCommitment, VkdError, VkdScheme, VkdServer, Wire,
+    FastForwardScheme, FastForwardServer, Label, Result, ShardRouter, Value, VectorCommitment,
+    VkdError, VkdScheme, VkdServer, Wire,
 };
 use vkd::wire::{Reader, Writer};
 
@@ -126,6 +127,20 @@ pub struct ShardedHistoryProof<S: VkdScheme, R: ShardRouter, V: VectorCommitment
     pub at: Vec<ShardOpening<S, V>>,
     /// The shard's own history proof.
     pub inner: S::HistoryProof,
+}
+
+/// Fast-forward proof for a label's shard: its commitment at the current
+/// global epoch follows from the shard's genesis. Only the label's shard is
+/// proven; each shard runs its own chain.
+pub struct ShardedFastForwardProof<S: FastForwardScheme, R: ShardRouter, V: VectorCommitment> {
+    /// The label's shard.
+    pub shard: u32,
+    /// Routing proof.
+    pub route: R::Proof,
+    /// The shard's commitment at the current epoch.
+    pub at: ShardOpening<S, V>,
+    /// The shard's own fast-forward proof.
+    pub inner: S::FastForwardProof,
 }
 
 /// Proof that global epoch `epoch` validly follows `epoch - 1`.
@@ -482,7 +497,54 @@ impl<D: VkdServer, R: ShardRouter, V: VectorCommitment> ShardedDirectory<D, R, V
     }
 }
 
+impl<D: FastForwardServer, R: ShardRouter, V: VectorCommitment> ShardedDirectory<D, R, V> {
+    /// Fast-forward prove: proves that `label`'s shard reached its commitment
+    /// at the current global epoch from its genesis through valid epochs.
+    pub async fn fast_forward_prove(
+        &self,
+        label: &[u8],
+    ) -> Result<ShardedFastForwardProof<D::Scheme, R, V>> {
+        let (shard, route) = self.router.route(label, self.log_n);
+        let j = shard as usize;
+        // Held across the shard call, so the shard cannot publish meanwhile.
+        let st = self.state.read().await;
+        let g = st.epochs.len() - 1;
+        let e = &st.epochs[g];
+        let commitment = e.commitments[j].clone();
+        let inner = self.shards[j]
+            .fast_forward_prove(D::Scheme::commitment_epoch(&commitment))
+            .await?;
+        Ok(ShardedFastForwardProof {
+            shard,
+            route,
+            at: ShardOpening {
+                global_epoch: g as u64,
+                vc_root: e.vc.clone(),
+                commitment,
+                opening: self.vc.open(&e.data, j),
+            },
+            inner,
+        })
+    }
+}
+
 // ------------------------------------------------------------------ verifiers
+
+impl<S: FastForwardScheme, R: ShardRouter, V: VectorCommitment> ShardedParams<S, R, V> {
+    /// Fast-forward verify: checks that `label`'s shard commitment in `top`
+    /// follows from the shard's genesis. A client checks only its own
+    /// shard; the other shards' chains are independent.
+    pub async fn fast_forward_verify(
+        &self,
+        top: &TopCommitment,
+        label: &[u8],
+        proof: &ShardedFastForwardProof<S, R, V>,
+    ) -> Result<()> {
+        self.check_route(label, proof.shard, &proof.route)?;
+        self.check_opening(top, proof.shard, &proof.at)?;
+        S::fast_forward_verify(&self.inner, &proof.at.commitment, &proof.inner).await
+    }
+}
 
 impl<S: VkdScheme, R: ShardRouter, V: VectorCommitment> ShardedParams<S, R, V> {
     fn n(&self) -> usize {
@@ -772,6 +834,39 @@ impl<S: VkdScheme, R: ShardRouter, V: VectorCommitment> Wire for ShardedHistoryP
             .map(|_| read_opening(&mut r))
             .collect::<Result<_>>()?;
         let inner = S::HistoryProof::from_wire(r.bytes()?)?;
+        r.finish()?;
+        Ok(Self {
+            shard,
+            route,
+            at,
+            inner,
+        })
+    }
+}
+
+impl<S: FastForwardScheme, R: ShardRouter, V: VectorCommitment> ShardedFastForwardProof<S, R, V> {
+    /// Bytes added by sharding on top of the inner proof.
+    pub fn overhead_bytes(&self) -> usize {
+        self.to_wire().len() - self.inner.to_wire().len()
+    }
+}
+
+impl<S: FastForwardScheme, R: ShardRouter, V: VectorCommitment> Wire
+    for ShardedFastForwardProof<S, R, V>
+{
+    fn to_wire(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.u32(self.shard).bytes(&self.route.to_wire());
+        write_opening(&mut w, &self.at);
+        w.bytes(&self.inner.to_wire());
+        w.0
+    }
+    fn from_wire(b: &[u8]) -> Result<Self> {
+        let mut r = Reader(b);
+        let shard = r.u32()?;
+        let route = R::Proof::from_wire(r.bytes()?)?;
+        let at = read_opening(&mut r)?;
+        let inner = S::FastForwardProof::from_wire(r.bytes()?)?;
         r.finish()?;
         Ok(Self {
             shard,

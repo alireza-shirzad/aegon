@@ -37,7 +37,7 @@ Concretely, before anyone relies on it:
   `AegonVkd` always uses Poseidon). Servers and auditors must agree, and the
   choice is baked into every epoch the server publishes, so it cannot be
   changed on a live chain -- a mismatch rejects every epoch. Poseidon is the
-  transcript a fast-forward (IVC) auditor can recompute affordably in circuit,
+  transcript the fast-forward (IVC) circuit can recompute affordably in circuit,
   so a deployment that might ever want that has to start on it. Lookup and
   history proofs are unaffected either way.
 

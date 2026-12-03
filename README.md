@@ -10,14 +10,14 @@
 
 Polynomial-commitment-backed key transparency. **Aegon** is a verifiable
 dictionary built on KZH-k polynomial commitments. Every epoch is auditable in
-constant time, and an auditor that falls behind catches up with a single
-recursive (IVC) proof.
+constant time, and a client that was offline fast-forwards to the current
+epoch with a single recursive (IVC) proof.
 
 The repository has these crates:
 
 - `aegon`: one Aegon dictionary on one machine — publish, lookups,
-  value histories, per-epoch and IVC audits, and masking servers on
-  demand.
+  value histories, per-epoch audits, fast-forward (IVC), and masking
+  servers on demand.
 - `aegon_crypto`: the polynomial commitment scheme and supporting primitives.
 - `sharded_kd`: generic sharding over any dictionary implementing the
   [`vkd`](https://github.com/alireza-shirzad/vkd) interface. Sharded Aegon is
@@ -40,12 +40,14 @@ implementation (see `NOTICE`).
 - **Lookup.** PCS openings along the label's probe walk and at its slot,
   with a VRF proof for each probed position. The value-side opening is
   zero-knowledge in private mode.
-- **Consistency proof.** Openings of the chain polynomials at two epochs:
-  the user's value has not changed in between (or legitimately fails if it
-  did).
+- **History.** A label's last value changes (5 kept by default), from
+  openings stored when each was published; labels are immutable, so the
+  label side proves its one change, the registration.
 - **Audit.** Per epoch: two group equations on the published commitments
-  (plus a Schnorr proof in private mode). Fast-forward: one Nova proof that
-  folds every transition from genesis, about 10 KB compressed.
+  (plus a Schnorr proof in private mode).
+- **Fast-forward.** One Nova proof that folds every transition from
+  genesis, about 10 KB compressed: a client checks it instead of auditing
+  every epoch it missed.
 - **Masking servers on demand.** Private-mode openings each need a masking
   package. Masking servers pre-build them; they attach to and detach from
   dictionaries at runtime, any server can serve any number of dictionaries
@@ -54,7 +56,8 @@ implementation (see `NOTICE`).
 
 **Sharded Aegon** is `sharded_kd` over Aegon dictionaries: a VRF routes each
 label to a shard, the shards' commitments are combined in a vector
-commitment, and each shard runs its own IVC.
+commitment. Each shard runs its own chain (its own Fiat-Shamir challenges
+and IVC), and a client fast-forwards only its own label's shard.
 
 ---
 
@@ -99,14 +102,14 @@ rand_chacha  = "0.3"
 
 Then run the walkthrough, [one dictionary on one machine](aegon/examples/README.md):
 three epochs in private mode with lookups, a value history, per-epoch
-audits and a fast-forward (IVC) audit.
+audits and a fast-forward (IVC) proof.
 
 ---
 
 ## Going further
 
 - [`docs/deployment.md`](docs/deployment.md): sharded Aegon across machines —
-  shard servers, masking servers on demand, IVC audits — and the cluster
+  shard servers, masking servers on demand, fast-forward — and the cluster
   script.
 - [`docs/development.md`](docs/development.md): building, testing, and known
   test limitations.

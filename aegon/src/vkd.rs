@@ -8,13 +8,15 @@
 //!   It keeps the last [`DEFAULT_HISTORY_RETENTION`] changes per label
 //!   ([`AegonVkd::with_history_retention`]), in memory or on disk
 //!   ([`AegonVkd::with_history_store`]).
-//! - Audit: without IVC, `verify_invariance` on the two commitments (the
-//!   audit proof is empty; the auditor carries Aegon's Fiat-Shamir chain).
-//!   With IVC ([`AegonVkd::with_ivc`]), the dictionary folds every epoch
-//!   into a Nova proof and the audit proof for epoch `e` is that proof,
-//!   compressed: it shows every transition from genesis to `e` is valid,
-//!   so an auditor verifies one proof per epoch it checks and need not
-//!   have seen the epochs in between.
+//! - Audit: `verify_invariance` on the two commitments (the audit proof is
+//!   empty; the auditor carries the dictionary's Fiat-Shamir chain).
+//! - Fast-forward ([`FastForwardScheme`], with [`AegonVkd::with_ivc`]):
+//!   the dictionary folds every epoch into a Nova proof, and the
+//!   fast-forward proof for epoch `e` is that proof, compressed. It shows
+//!   every transition from genesis to `e` is valid, so a client that was
+//!   offline checks one proof. The chain, its Fiat-Shamir challenges and
+//!   its IVC belong to this dictionary alone: sharded, each shard has its
+//!   own, and a client checks only its own shard's.
 //! - Masking: in hiding mode the dictionary draws masking packages from a
 //!   [`MaskingSet`] (see [`AegonVkd::masking`]); masking servers attach
 //!   and detach at runtime, and without any the dictionary builds
@@ -30,7 +32,6 @@ use std::sync::{Arc, Mutex, RwLock};
 use crate::ivc::adapter::{
     epoch_commitments, epoch_sigma_witnesses, fs_params, hiding_generator, poseidon_audit_fs,
 };
-use crate::ivc::bridge::CircuitField;
 use crate::ivc::prover::{
     compress, AuditProof, CompressedAuditProof, CompressedProverKey, CompressedVerifierKey,
     IvcAuditParams, IvcAuditProver,
@@ -52,14 +53,17 @@ use rand_chacha::rand_core::SeedableRng;
 use rand_chacha::ChaCha20Rng;
 
 use vkd::wire::{Reader, Writer};
-use vkd::{Label, Result, Value, VkdError, VkdScheme, VkdServer, Wire};
+use vkd::{
+    FastForwardScheme, FastForwardServer, Label, Result, Value, VkdError, VkdScheme, VkdServer,
+    Wire,
+};
 
 /// The polynomial commitment scheme (KZH-k over BN254).
 pub type Pcs = KZHK<Bn254>;
 /// Aegon's per-epoch commitment.
 pub type AegonCommitment = EpochCommitment<Bn254, Pcs>;
 
-/// Epochs whose folded IVC state a dictionary keeps for audits.
+/// Epochs whose folded IVC state a dictionary keeps for fast-forward proofs.
 const IVC_RETAIN: usize = 4;
 
 fn ark_wire<T: CanonicalSerialize>(t: &T) -> Vec<u8> {
@@ -103,7 +107,7 @@ impl AegonIvc {
     /// statement). Takes a couple of seconds.
     pub fn setup(ctx: &VerifierContext<Bn254, Pcs>) -> Result<Arc<Self>> {
         let h = hiding_generator(&ctx.verifier_param)
-            .ok_or_else(|| VkdError::Invalid("IVC auditing needs a hiding SRS".into()))?;
+            .ok_or_else(|| VkdError::Invalid("fast-forward (IVC) needs a hiding SRS".into()))?;
         let params =
             Arc::new(IvcAuditParams::setup(fs_params(ctx.log_capacity), h).map_err(dir_err)?);
         let (pk, vk) = params.compression_keys().map_err(dir_err)?;
@@ -111,13 +115,13 @@ impl AegonIvc {
     }
 }
 
-/// Public parameters: the verifier context and, when audits are IVC
-/// proofs, the IVC parameters.
+/// Public parameters: the verifier context and, for fast-forward, the IVC
+/// parameters.
 #[derive(Clone)]
 pub struct AegonParams {
     /// Lookup, history and per-epoch audit verification.
     pub ctx: VerifierContext<Bn254, Pcs>,
-    /// Present iff audit proofs are IVC proofs.
+    /// Present iff fast-forward proofs are verified (the dictionary runs IVC).
     pub ivc: Option<Arc<AegonIvc>>,
 }
 
@@ -160,43 +164,33 @@ impl Wire for AegonHistoryProof {
     }
 }
 
-/// An audit proof: empty for per-epoch auditing, or a compressed IVC proof
-/// (bincode-encoded Nova `CompressedSNARK`) covering genesis to the epoch.
+/// An audit proof: empty, since the per-epoch audit checks the two
+/// commitments themselves.
 #[derive(Clone, Debug, Default)]
-pub struct AegonAuditProof {
-    /// The compressed IVC proof, if the dictionary runs IVC.
-    pub ivc: Option<Arc<Vec<u8>>>,
-}
+pub struct AegonAuditProof;
 
 impl Wire for AegonAuditProof {
     fn to_wire(&self) -> Vec<u8> {
-        let mut w = Writer::new();
-        match &self.ivc {
-            Some(p) => w.u32(1).bytes(p),
-            None => w.u32(0),
-        };
-        w.0
+        Vec::new()
     }
     fn from_wire(b: &[u8]) -> Result<Self> {
-        let mut r = Reader(b);
-        let ivc = match r.u32()? {
-            0 => None,
-            1 => Some(Arc::new(r.bytes()?.to_vec())),
-            t => return Err(VkdError::Decode(format!("audit proof tag {t}"))),
-        };
-        r.finish()?;
-        Ok(Self { ivc })
+        Reader(b).finish()?;
+        Ok(Self)
     }
 }
 
-/// An auditor's state: Aegon's Fiat-Shamir chain for per-epoch audits, or
-/// the IVC initial state (from the genesis commitment) for IVC audits.
+/// A fast-forward proof: the compressed IVC proof (bincode-encoded Nova
+/// `CompressedSNARK`) of every epoch from genesis to the commitment's.
 #[derive(Clone, Debug)]
-pub struct AegonAuditorState {
-    /// Per-epoch chain scalars.
-    pub chain: AuditState<Fr>,
-    /// IVC initial state; `None` unless auditing with IVC from genesis.
-    pub z0: Option<Vec<CircuitField>>,
+pub struct AegonFastForwardProof(pub Arc<Vec<u8>>);
+
+impl Wire for AegonFastForwardProof {
+    fn to_wire(&self) -> Vec<u8> {
+        self.0.to_vec()
+    }
+    fn from_wire(b: &[u8]) -> Result<Self> {
+        Ok(Self(Arc::new(b.to_vec())))
+    }
 }
 
 // ---------- scheme ------------------------------------------------------
@@ -212,25 +206,16 @@ impl<H: HashSuite<Fr> + Send + Sync + 'static> VkdScheme for AegonScheme<H> {
     type HistoryParams = u64;
     type HistoryProof = AegonHistoryProof;
     type AuditProof = AegonAuditProof;
-    type AuditorState = AegonAuditorState;
+    type AuditorState = AuditState<Fr>;
 
     fn commitment_epoch(c: &AegonCommitment) -> u64 {
         c.epoch
     }
 
-    /// Per-epoch audits follow Aegon's Fiat-Shamir chain, which starts at
-    /// epoch 0, so such an auditor must start there. An IVC auditor can
-    /// start anywhere: every dictionary's genesis commitment is canonical
-    /// (the identity, see [`canonical_genesis`]), so the IVC's initial
-    /// state follows from the public parameters alone.
-    fn new_auditor_state(pp: &AegonParams, _start: &AegonCommitment) -> AegonAuditorState {
-        AegonAuditorState {
-            chain: AuditState::default(),
-            z0: pp
-                .ivc
-                .as_ref()
-                .and_then(|ivc| initial_state(&ivc.params, &canonical_genesis()).ok()),
-        }
+    /// The audit follows the dictionary's Fiat-Shamir chain, which starts
+    /// at epoch 0, so an auditor must start there.
+    fn new_auditor_state(_: &AegonParams, _start: &AegonCommitment) -> AuditState<Fr> {
+        AuditState::default()
     }
 
     fn verify_lookup(
@@ -268,43 +253,50 @@ impl<H: HashSuite<Fr> + Send + Sync + 'static> VkdScheme for AegonScheme<H> {
 
     async fn verify_audit(
         pp: &AegonParams,
-        state: &mut AegonAuditorState,
+        state: &mut AuditState<Fr>,
         prev: &AegonCommitment,
         next: &AegonCommitment,
-        proof: &AegonAuditProof,
+        _: &AegonAuditProof,
     ) -> Result<()> {
         if next.epoch != prev.epoch + 1 {
             return Err(VkdError::verify("audit must cover one epoch transition"));
         }
-        let Some(ivc) = &pp.ivc else {
-            return if verify_invariance::<Bn254, Pcs>(&pp.ctx, &mut state.chain, prev, next)
-                .map_err(dir_err)?
-            {
-                Ok(())
-            } else {
-                Err(VkdError::verify("Aegon invariance"))
-            };
-        };
-        let bytes = proof
+        if verify_invariance::<Bn254, Pcs>(&pp.ctx, state, prev, next).map_err(dir_err)? {
+            Ok(())
+        } else {
+            Err(VkdError::verify("Aegon invariance"))
+        }
+    }
+}
+
+#[async_trait]
+impl<H: HashSuite<Fr> + Send + Sync + 'static> FastForwardScheme for AegonScheme<H> {
+    type FastForwardProof = AegonFastForwardProof;
+
+    /// Needs IVC parameters ([`AegonParams::ivc`]). The IVC starts at the
+    /// canonical genesis, which every dictionary shares.
+    async fn fast_forward_verify(
+        pp: &AegonParams,
+        c: &AegonCommitment,
+        proof: &AegonFastForwardProof,
+    ) -> Result<()> {
+        let ivc = pp
             .ivc
             .as_ref()
-            .ok_or_else(|| VkdError::verify("missing IVC audit proof"))?;
-        let z0 = state
-            .z0
-            .as_ref()
-            .ok_or_else(|| VkdError::verify("no IVC initial state"))?;
+            .ok_or_else(|| VkdError::Invalid("fast-forward needs IVC parameters".into()))?;
+        let z0 = initial_state(&ivc.params, &canonical_genesis()).map_err(dir_err)?;
         let (snark, _): (CompressedAuditProof, usize) =
-            bincode::serde::decode_from_slice(bytes, bincode::config::standard())
+            bincode::serde::decode_from_slice(&proof.0, bincode::config::standard())
                 .map_err(|e| VkdError::Decode(format!("IVC proof: {e}")))?;
         verify_compressed_ivc_audit(
             &ivc.params,
             &ivc.vk,
             &snark,
-            next.epoch as usize,
-            z0,
-            &epoch_commitments(next),
+            c.epoch as usize,
+            &z0,
+            &epoch_commitments(c),
         )
-        .map_err(|e| VkdError::verify(format!("IVC audit: {e}")))?;
+        .map_err(|e| VkdError::verify(format!("fast-forward: {e}")))?;
         Ok(())
     }
 }
@@ -445,8 +437,9 @@ impl<H: HashSuite<Fr> + Send + Sync + 'static> AegonVkd<H> {
         self
     }
 
-    /// Audit with IVC: fold every epoch from now on (the dictionary must
-    /// still be at epoch 0) and answer audits with compressed IVC proofs.
+    /// Run IVC: fold every epoch from now on (the dictionary must still be
+    /// at epoch 0) and answer fast-forward queries with compressed IVC
+    /// proofs.
     /// `ivc` must be [`AegonIvc::setup`] for this dictionary's context.
     pub fn with_ivc(mut self, ivc: Arc<AegonIvc>) -> Result<Self> {
         let genesis = {
@@ -579,23 +572,33 @@ where
     }
 
     async fn audit(&self, prev_epoch: u64) -> Result<AegonAuditProof> {
-        let epoch = prev_epoch + 1;
         let have = self.blocking(|a| Ok(a.read().unwrap().epoch())).await?;
-        if epoch > have {
-            return Err(VkdError::NotFound(format!("epoch {epoch}")));
+        if prev_epoch + 1 > have {
+            return Err(VkdError::NotFound(format!("epoch {}", prev_epoch + 1)));
         }
-        let Some(ivc) = self.ivc.clone() else {
-            return Ok(AegonAuditProof::default());
-        };
+        Ok(AegonAuditProof)
+    }
+}
+
+#[async_trait]
+impl<H: HashSuite<Fr> + Send + Sync + 'static> FastForwardServer for AegonVkd<H>
+where
+    Aegon<Bn254, Pcs, H>: Send + Sync,
+{
+    /// Compresses the folded IVC proof of `epoch` (one of the last few;
+    /// cached). Needs [`AegonVkd::with_ivc`].
+    async fn fast_forward_prove(&self, epoch: u64) -> Result<AegonFastForwardProof> {
+        let ivc = self
+            .ivc
+            .clone()
+            .ok_or_else(|| VkdError::Invalid("this dictionary does not run IVC".into()))?;
         let (params, folded) = {
             let state = ivc.lock().unwrap();
             if let Some(p) = state.compressed.get(&epoch) {
-                return Ok(AegonAuditProof {
-                    ivc: Some(Arc::clone(p)),
-                });
+                return Ok(AegonFastForwardProof(Arc::clone(p)));
             }
             let folded = state.folded.get(&epoch).cloned().ok_or_else(|| {
-                VkdError::NotFound(format!("IVC state for epoch {epoch} is no longer kept"))
+                VkdError::NotFound(format!("IVC state for epoch {epoch} is not kept"))
             })?;
             (Arc::clone(&state.ivc), folded)
         };
@@ -610,6 +613,6 @@ where
         let mut state = ivc.lock().unwrap();
         state.compressed.insert(epoch, Arc::clone(&bytes));
         keep_last(&mut state.compressed, IVC_RETAIN);
-        Ok(AegonAuditProof { ivc: Some(bytes) })
+        Ok(AegonFastForwardProof(bytes))
     }
 }

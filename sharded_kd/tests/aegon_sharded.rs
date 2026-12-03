@@ -1,6 +1,6 @@
 //! Generic sharding over single Aegon dictionaries (small capacity): plain
-//! and hiding, per-epoch and IVC audits, masking servers attached and
-//! detached at runtime, in process and over TCP.
+//! and hiding, per-epoch audits, fast-forward (one IVC per shard), masking
+//! servers attached and detached at runtime, in process and over TCP.
 #![cfg(feature = "aegon")]
 
 use std::sync::Arc;
@@ -9,10 +9,13 @@ use aegon::masking::{self, MaskingServer};
 use aegon::vkd::{AegonIvc, AegonScheme, AegonVkd, Pcs};
 use aegon::VrfProver;
 use ark_bn254::Bn254;
-use sharded_kd::remote::{serve, RemoteShard};
+use sharded_kd::remote::{serve, serve_fast_forward, RemoteShard};
 use sharded_kd::{
-    EcVrfRouter, MerkleVc, ShardedAuditProof, ShardedAuditor, ShardedDirectory, VkdServer, Wire,
+    EcVrfRouter, FastForwardServer, MerkleVc, ShardedAuditProof, ShardedAuditor, ShardedDirectory,
+    ShardedFastForwardProof, VkdServer, Wire,
 };
+
+type Dir<D> = ShardedDirectory<D, EcVrfRouter, MerkleVc>;
 
 const LOG_CAPACITY: usize = 6;
 const KZH_K: usize = 2;
@@ -26,8 +29,8 @@ fn value(i: u32, v: u32) -> Vec<u8> {
 }
 
 /// Registers labels, updates some, and checks lookups, value histories
-/// and every epoch's audit.
-async fn exercise<D: VkdServer<Scheme = AegonScheme>>(shards: Vec<D>, ivc: bool) {
+/// and every epoch's audit. Returns the directory.
+async fn exercise<D: VkdServer<Scheme = AegonScheme>>(shards: Vec<D>) -> Dir<D> {
     let dir = ShardedDirectory::new(shards, EcVrfRouter::insecure_fixed(), MerkleVc)
         .await
         .unwrap();
@@ -101,18 +104,45 @@ async fn exercise<D: VkdServer<Scheme = AegonScheme>>(shards: Vec<D>, ivc: bool)
     }
     assert_eq!(auditor.epoch(), top.epoch);
 
-    // An IVC auditor can start at any epoch: here, just the last one.
-    if ivc {
-        let last = top.epoch - 1;
-        let mut late = ShardedAuditor::new(
-            params.clone(),
-            &tops[last as usize],
-            dir.commitments_at(last).await.unwrap(),
-        )
-        .unwrap();
-        late.verify_next(&top, &dir.audit(last).await.unwrap())
-            .await
+    dir
+}
+
+/// Fast-forward: each shard proves its own chain from genesis, and a
+/// client checks only its own label's shard.
+async fn fast_forward<D: FastForwardServer<Scheme = AegonScheme>>(dir: &Dir<D>) {
+    let params = dir.params();
+    let top = dir.top().await;
+    let mut shards_seen = std::collections::HashSet::new();
+    for i in 0..12 {
+        let l = label(i);
+        let p = dir.fast_forward_prove(&l).await.unwrap();
+        let p = ShardedFastForwardProof::from_wire(&p.to_wire()).unwrap();
+        params.fast_forward_verify(&top, &l, &p).await.unwrap();
+        shards_seen.insert(p.shard);
+    }
+    assert_eq!(shards_seen.len(), dir.n_shards(), "every shard proven");
+
+    let l = label(0);
+    let p = dir.fast_forward_prove(&l).await.unwrap();
+    // Against an older top commitment.
+    let old = dir.top_at(top.epoch - 1).await.unwrap();
+    assert!(params.fast_forward_verify(&old, &l, &p).await.is_err());
+    // For a label in another shard.
+    if let Some(other) = (1..12).map(label).find(|o| dir.shard_of(o) != p.shard) {
+        assert!(params.fast_forward_verify(&top, &other, &p).await.is_err());
+    }
+    // Another shard's IVC proof for this shard's commitment.
+    if dir.n_shards() > 1 {
+        let other = (1..12)
+            .map(label)
+            .find(|o| dir.shard_of(o) != p.shard)
             .unwrap();
+        let q = dir.fast_forward_prove(&other).await.unwrap();
+        let mut bad = ShardedFastForwardProof::from_wire(&p.to_wire()).unwrap();
+        bad.inner = q.inner.clone();
+        if q.at.commitment.to_wire() != p.at.commitment.to_wire() {
+            assert!(params.fast_forward_verify(&top, &l, &bad).await.is_err());
+        }
     }
 }
 
@@ -126,11 +156,12 @@ async fn sharded_aegon_per_epoch_audits() {
                     .unwrap()
             })
             .collect();
-        exercise(shards, false).await;
+        exercise(shards).await;
     }
 }
 
-/// Hiding shards, one IVC per shard, and one masking server serving both.
+/// Hiding shards, one IVC per shard (fast-forward), and one masking
+/// server serving both.
 #[tokio::test(flavor = "multi_thread")]
 async fn sharded_aegon_ivc_and_masking_servers() {
     let shards: Vec<AegonVkd> = (0..2)
@@ -170,7 +201,8 @@ async fn sharded_aegon_ivc_and_masking_servers() {
         assert_eq!(state.endpoints, vec![masking_ep.clone()]);
     }
 
-    exercise(shards, true).await;
+    let dir = exercise(shards).await;
+    fast_forward(&dir).await;
     let served = set.stats();
     assert!(served.remote > 0, "masking server never used: {served:?}");
     assert_eq!(served.inline, 0, "{served:?}");
@@ -216,14 +248,19 @@ async fn masking_server_for_another_srs_is_refused() {
 async fn sharded_aegon_remote() {
     let mut shards = Vec::new();
     let mut params = None;
+    let mut ivc = None;
     for _ in 0..2 {
         let shard: AegonVkd =
             AegonVkd::insecure_setup(LOG_CAPACITY, KZH_K, true, VrfProver::insecure_fixed())
                 .unwrap();
+        let ivc = ivc
+            .get_or_insert_with(|| AegonIvc::setup(&shard.public_params().ctx).unwrap())
+            .clone();
+        let shard = shard.with_ivc(ivc).unwrap();
         let pp = shard.public_params();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(serve(Arc::new(shard), listener));
+        tokio::spawn(serve_fast_forward(Arc::new(shard), listener));
         params = Some(pp.clone());
         shards.push(
             RemoteShard::<AegonScheme>::connect(&addr.to_string(), pp, 4)
@@ -243,7 +280,23 @@ async fn sharded_aegon_remote() {
         aegon::srs::srs_id(&ctx.verifier_param),
         aegon::srs::srs_id(&params.unwrap().ctx.verifier_param)
     );
-    exercise(shards, false).await;
+    let dir = exercise(shards).await;
+    fast_forward(&dir).await;
+}
+
+/// A shard served without fast-forward refuses it.
+#[tokio::test(flavor = "multi_thread")]
+async fn fast_forward_not_served() {
+    let shard: AegonVkd =
+        AegonVkd::insecure_setup(LOG_CAPACITY, KZH_K, false, VrfProver::insecure_fixed()).unwrap();
+    let pp = shard.public_params();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(serve(Arc::new(shard), listener));
+    let remote = RemoteShard::<AegonScheme>::connect(&addr.to_string(), pp, 1)
+        .await
+        .unwrap();
+    assert!(remote.fast_forward_prove(0).await.is_err());
 }
 
 fn pp_of(

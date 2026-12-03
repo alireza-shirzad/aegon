@@ -59,17 +59,29 @@ The value stored in a slot, `H_F(label)`, is a plain hash into the field.
   for a different SRS or size and drops one that fails three times in a
   row. One masking server can serve any number of shards that share its SRS.
 
-## Audits: one IVC per shard
+## Audits and fast-forward: one chain per shard
 
-With `kd_shard_server --ivc true`, each shard folds every epoch into its own
-Nova proof (about 80 ms per epoch), and its audit proof for epoch `e` is that
-proof compressed (about 10 KB; compressing takes a couple of seconds and is
-cached). The auditor verifies one proof per shard, about 60 ms each, and can
-start at any epoch: every shard's genesis commitment is canonical (the
-identity), so the IVC's initial state follows from the public parameters.
+Each shard is an independent Aegon dictionary: its own epochs, its own
+Fiat-Shamir chain, and (with `kd_shard_server --ivc true`) its own IVC.
 
-Without IVC, the audit of an epoch is the per-epoch check, which needs the
-auditor to have followed every epoch since genesis.
+- **Audit.** The audit of an epoch is the per-epoch check on each shard
+  that changed. It follows each shard's Fiat-Shamir chain, so the auditor
+  must have followed every epoch since genesis.
+- **Fast-forward.** Each shard folds every epoch into a Nova proof (about
+  80 ms per epoch). `ShardedDirectory::fast_forward_prove(label)` returns
+  the label's shard's proof compressed (about 10 KB; compressing takes a
+  couple of seconds and is cached), with the routing proof and the shard's
+  leaf in the current top commitment. `ShardedParams::fast_forward_verify`
+  checks the three, about 60 ms. A client checks only its own shard, and
+  can do so at any epoch: every shard's genesis commitment is canonical
+  (the identity), so the IVC's initial state follows from the public
+  parameters.
+
+Fast-forward is an optional part of the `vkd` interface
+(`FastForwardScheme` / `FastForwardServer`); Aegon implements it, AKD and
+IronDict do not. Shard servers answer it over TCP when served with
+`sharded_kd::remote::serve_fast_forward`, as `kd_shard_server` does for
+Aegon.
 
 ## History
 

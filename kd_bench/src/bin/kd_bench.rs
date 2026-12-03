@@ -16,15 +16,17 @@ use akd::vkd::{AkdCommitment, AkdHistoryParams};
 use akd::HistoryParams;
 use clap::{ArgAction, Parser, ValueEnum};
 use iron_key::vkd::{IronScheme, IronVkd};
-use kd_bench::records::{pct, rss_kb, AuditSample, ConcSample, LookupSample, PublishBatchSample};
+use kd_bench::records::{
+    pct, rss_kb, AuditSample, ConcSample, FastForwardSample, LookupSample, PublishBatchSample,
+};
 use kd_bench::{akd_vrf_public_key, open_mysql_shard, MySqlAkdShard, MySqlArgs};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use serde_json::json;
 use sharded_kd::remote::RemoteShard;
 use sharded_kd::{
-    EcVrfRouter, MerkleVc, ShardedAuditor, ShardedDirectory, ShardedParams, TopCommitment,
-    VkdScheme, VkdServer, Wire,
+    EcVrfRouter, FastForwardScheme, MerkleVc, ShardedAuditor, ShardedDirectory, ShardedParams,
+    TopCommitment, VkdScheme, VkdServer, Wire,
 };
 
 /// Aegon's verifiers (SHA-256 slot hashing, as the shards use).
@@ -136,7 +138,8 @@ struct Args {
     /// Aegon: KZH-k's k (default: the preset for the shard size).
     #[arg(long)]
     kzh_k: Option<usize>,
-    /// Aegon: audits are per-shard IVC proofs (the shards run `--ivc`).
+    /// Aegon: measure fast-forward, one IVC per shard (the shards run
+    /// `--ivc`).
     #[arg(long, default_value_t = false, action = ArgAction::Set)]
     ivc: bool,
     /// Aegon: the shards' slot-VRF public key, hex (as `kd_shard_server`
@@ -418,6 +421,34 @@ impl<S: BenchScheme> ShardedTarget<S> {
             on_one_thread(async move { auditor.verify_next(&next, &p).await.is_ok() }).await;
         (s.prev_epoch, s.next_epoch) = (g - 1, g);
         true
+    }
+}
+
+impl<S: BenchScheme + FastForwardScheme> ShardedTarget<S> {
+    /// A client fast-forwards its label's shard to the current epoch.
+    async fn fast_forward_sample(&self, sample_idx: usize, label: &[u8]) -> FastForwardSample {
+        let dir = &self.dir;
+        let top = dir.top().await;
+        let t = Instant::now();
+        let p = dir.fast_forward_prove(label).await.expect("fast-forward");
+        let mut s = FastForwardSample {
+            sample_idx,
+            shard_idx: p.shard,
+            global_epoch: top.epoch,
+            shard_epoch: S::commitment_epoch(&p.at.commitment),
+            server_fetch_ns: ns(t),
+            shard_server_ns: dir.shard(p.shard as usize).last_server_ns().unwrap_or(0),
+            proof_bytes: p.to_wire().len() as u64,
+            inner_proof_bytes: p.inner.to_wire().len() as u64,
+            ..Default::default()
+        };
+        let (params, label) = (self.params.clone(), label.to_vec());
+        (s.verify_ok, s.verify_ns) =
+            on_one_thread(
+                async move { params.fast_forward_verify(&top, &label, &p).await.is_ok() },
+            )
+            .await;
+        s
     }
 }
 
@@ -729,7 +760,7 @@ async fn main() {
         }
         (Mode::Sharded, Dict::Aegon) => {
             // The shards' verifier context (same shape, same test SRS) and,
-            // for IVC audits, the Nova parameters for it.
+            // for fast-forward, the Nova parameters for it.
             let log_shard = shard_log_capacity(&args);
             kzh_k = aegon_kzh_k(&args);
             let slot_vrf = match &args.slot_vrf_pk {
@@ -852,6 +883,25 @@ async fn main() {
             );
         }
 
+        let mut fast_forwards = Vec::new();
+        if let (Target::ShardedAegon(t), true) = (&target, args.ivc) {
+            for i in 0..args.audit_samples {
+                let label = label_of(rng.random_range(0..current.max(1)));
+                fast_forwards.push(t.fast_forward_sample(i, &label).await);
+            }
+            if let Some(f) = fast_forwards.first() {
+                eprintln!(
+                    "  fast-forward (shard {} at epoch {}): prove {:.1} ms, verify {:.1} ms, {} B, ok={}",
+                    f.shard_idx,
+                    f.shard_epoch,
+                    f.shard_server_ns as f64 / 1e6,
+                    f.verify_ns as f64 / 1e6,
+                    f.proof_bytes,
+                    f.verify_ok
+                );
+            }
+        }
+
         let mut publish_batches = Vec::new();
         for &bs in &args.publish_batch_sizes {
             let (mut total, mut route, mut shard) = (vec![], vec![], vec![]);
@@ -884,6 +934,7 @@ async fn main() {
             "lookup": { "sample_count": lookups.len(), "samples": lookups },
             "publish_bench": { "batches": publish_batches },
             "audit": { "samples": audits },
+            "fast_forward": { "samples": fast_forwards },
             "concurrency_sweep": { "lookup_kind": args.throughput_lookup_kind, "samples": conc },
             "masking": masking,
         }));
@@ -929,7 +980,7 @@ fn write_output(
                 Dict::Akd => args.true_log_capacity - log_n,
                 _ => shard_log_capacity(args) as u32,
             },
-            "ivc_audit": args.dict == Dict::Aegon && args.ivc,
+            "fast_forward": args.dict == Dict::Aegon && args.ivc,
             "true_log_capacity": args.true_log_capacity,
             "kzh_k": kzh_k,
             "private": private,
@@ -948,8 +999,8 @@ fn write_output(
                 Dict::Akd => "complete key history",
                 Dict::Irondict => "self-audit: unchanged since the shard's previous epoch \
                                    (labels sampled from before the last preload batch)",
-                Dict::Aegon => "consistency: unchanged since the shard's previous epoch \
-                                (labels sampled from before the last preload batch)",
+                Dict::Aegon => "the last 5 value changes (fewer if that is the whole \
+                                history; labels sampled from before the last preload batch)",
             },
         },
         "setup_ms": setup_ms,

@@ -5,6 +5,10 @@
 //! of the scheme's [`Wire`] encodings, so the bytes on the wire are exactly
 //! the proof sizes the benchmarks report. Each response carries the time the
 //! server spent computing it, so callers can separate proving from network.
+//!
+//! A directory that supports fast-forward is served with
+//! [`serve_fast_forward`], and a [`RemoteShard`] of a [`FastForwardScheme`]
+//! forwards [`FastForwardServer::fast_forward_prove`] to it.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -15,7 +19,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 use tokio::sync::{Mutex, Semaphore};
 
-use crate::{Label, Result, Value, VkdError, VkdScheme, VkdServer, Wire};
+use crate::{
+    FastForwardScheme, FastForwardServer, Label, Result, Value, VkdError, VkdScheme, VkdServer,
+    Wire,
+};
 use vkd::wire::{Reader, Writer};
 
 const OP_COMMITMENT: u8 = 0;
@@ -23,6 +30,7 @@ const OP_PUBLISH: u8 = 1;
 const OP_LOOKUP: u8 = 2;
 const OP_HISTORY: u8 = 3;
 const OP_AUDIT: u8 = 4;
+const OP_FAST_FORWARD: u8 = 5;
 
 /// Frames larger than this are refused (an AKD audit proof for a large
 /// epoch can reach hundreds of MB).
@@ -45,6 +53,35 @@ async fn read_frame(s: &mut TcpStream) -> std::io::Result<Vec<u8>> {
     let mut buf = vec![0u8; len as usize];
     s.read_exact(&mut buf).await?;
     Ok(buf)
+}
+
+/// Answers requests for a served directory.
+#[async_trait]
+trait Handler: Send + Sync + 'static {
+    async fn handle(&self, req: &[u8]) -> Result<Vec<u8>>;
+}
+
+struct Plain<D>(Arc<D>);
+struct WithFastForward<D>(Arc<D>);
+
+#[async_trait]
+impl<D: VkdServer> Handler for Plain<D> {
+    async fn handle(&self, req: &[u8]) -> Result<Vec<u8>> {
+        handle(&*self.0, req).await
+    }
+}
+
+#[async_trait]
+impl<D: FastForwardServer> Handler for WithFastForward<D> {
+    async fn handle(&self, req: &[u8]) -> Result<Vec<u8>> {
+        match req.split_first() {
+            Some((&OP_FAST_FORWARD, body)) => {
+                let mut r = Reader(body);
+                Ok(self.0.fast_forward_prove(r.u64()?).await?.to_wire())
+            }
+            _ => handle(&*self.0, req).await,
+        }
+    }
 }
 
 async fn handle<D: VkdServer>(dir: &D, req: &[u8]) -> Result<Vec<u8>> {
@@ -70,12 +107,17 @@ async fn handle<D: VkdServer>(dir: &D, req: &[u8]) -> Result<Vec<u8>> {
             dir.history(&label, &params).await?.to_wire()
         }
         OP_AUDIT => dir.audit(r.u64()?).await?.to_wire(),
+        OP_FAST_FORWARD => {
+            return Err(VkdError::Invalid(
+                "this directory does not support fast-forward".into(),
+            ))
+        }
         _ => return Err(VkdError::Decode(format!("unknown op {op}"))),
     };
     Ok(out)
 }
 
-async fn serve_conn<D: VkdServer>(dir: Arc<D>, mut s: TcpStream) -> std::io::Result<()> {
+async fn serve_conn<H: Handler>(dir: Arc<H>, mut s: TcpStream) -> std::io::Result<()> {
     loop {
         let req = match read_frame(&mut s).await {
             Ok(r) => r,
@@ -83,7 +125,7 @@ async fn serve_conn<D: VkdServer>(dir: Arc<D>, mut s: TcpStream) -> std::io::Res
             Err(e) => return Err(e),
         };
         let t = Instant::now();
-        let res = handle(&*dir, &req).await;
+        let res = dir.handle(&req).await;
         let ns = t.elapsed().as_nanos() as u64;
         let mut w = Writer::new();
         match res {
@@ -99,6 +141,18 @@ async fn serve_conn<D: VkdServer>(dir: Arc<D>, mut s: TcpStream) -> std::io::Res
 /// Accept errors (e.g. a connection reset during the handshake, or running
 /// out of file descriptors) are logged and do not stop the server.
 pub async fn serve<D: VkdServer>(dir: Arc<D>, listener: TcpListener) -> std::io::Result<()> {
+    serve_with(Arc::new(Plain(dir)), listener).await
+}
+
+/// Like [`serve`], for a directory that also answers fast-forward requests.
+pub async fn serve_fast_forward<D: FastForwardServer>(
+    dir: Arc<D>,
+    listener: TcpListener,
+) -> std::io::Result<()> {
+    serve_with(Arc::new(WithFastForward(dir)), listener).await
+}
+
+async fn serve_with<H: Handler>(dir: Arc<H>, listener: TcpListener) -> std::io::Result<()> {
     loop {
         let s = match listener.accept().await {
             Ok((s, _)) => s,
@@ -239,5 +293,14 @@ impl<S: VkdScheme> VkdServer for RemoteShard<S> {
 
     fn last_server_ns(&self) -> Option<u64> {
         Some(self.last_server_ns.load(Ordering::Relaxed))
+    }
+}
+
+#[async_trait]
+impl<S: FastForwardScheme> FastForwardServer for RemoteShard<S> {
+    async fn fast_forward_prove(&self, epoch: u64) -> Result<S::FastForwardProof> {
+        let mut w = op(OP_FAST_FORWARD);
+        w.u64(epoch);
+        S::FastForwardProof::from_wire(&self.call(w.0).await?)
     }
 }

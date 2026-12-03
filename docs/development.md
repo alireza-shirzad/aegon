@@ -8,9 +8,10 @@ cargo test  --release -p sharded_kd --features aegon,irondict,akd
 ```
 
 `sharded_kd`'s tests over real directories run sharded Aegon end to end:
-plain and private, per-epoch and IVC audits (including an auditor that
-starts late), a masking server shared by two shards and then detached, a
-masking server for another SRS being refused, and shards over TCP.
+plain and private, per-epoch audits, value histories, fast-forward (one
+IVC per shard, each client checking its own shard, in process and over
+TCP), a masking server shared by two shards and then detached, and a
+masking server for another SRS being refused.
 
 The KZH-k test SRS is cached on disk, in `$AEGON_SRS_CACHE` or else
 `../artifacts/srs` relative to the working directory. The cache is
@@ -59,12 +60,13 @@ the hot path for every commit and opening, release builds included. Whether a
 newer arkworks revision avoids it is untested here; the revisions are pinned
 deliberately, and changing them moves the published measurements.
 
-## Fast-forward (IVC) auditing
+## Fast-forward (IVC)
 
-Behind the `ivc_audit` feature (which `vkd` includes). An auditor that has
+Behind the `ivc_audit` feature (which `vkd` includes). A client that has
 been offline verifies one recursive proof instead of replaying every missed
 epoch, at a cost independent of how many it missed. One IVC folds one
-dictionary's chain; sharded Aegon runs one per shard.
+dictionary's chain; sharded Aegon runs one per shard, and a client checks
+only its own shard's.
 
 ```bash
 cargo test -p aegon --release --features ivc_audit

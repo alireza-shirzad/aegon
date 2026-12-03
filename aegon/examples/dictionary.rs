@@ -5,7 +5,7 @@
 
 //! One Aegon dictionary on one machine, in private (hiding) mode, across
 //! three epochs: lookups, a value history, the per-epoch audit, and a
-//! fast-forward (IVC) audit that verifies every epoch at once.
+//! fast-forward (IVC) proof that verifies every epoch at once.
 //!
 //! ```bash
 //! cargo run --release -p aegon --features ivc_audit --example dictionary
@@ -94,7 +94,7 @@ fn main() {
         );
     }
 
-    // Fast-forward audit: fold every epoch into one Nova proof. An auditor
+    // Fast-forward: fold every epoch into one Nova proof. A client
     // that was offline throughout verifies it once, from the public genesis.
     let t = Instant::now();
     let h = hiding_generator(&ctx.verifier_param).expect("hiding SRS");
@@ -116,9 +116,9 @@ fn main() {
         &z0,
         &epoch_commitments(now),
     )
-    .expect("IVC audit");
+    .expect("fast-forward");
     println!(
-        "IVC audit: epochs 0..={} verified with one proof ({:.1?} including setup)",
+        "fast-forward: epochs 0..={} verified with one proof ({:.1?} including setup)",
         verified.epochs,
         t.elapsed()
     );

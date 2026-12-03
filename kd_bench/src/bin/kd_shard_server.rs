@@ -54,7 +54,8 @@ struct Args {
     /// Aegon: KZH-k's k (default: the preset for `--log-capacity`).
     #[arg(long)]
     kzh_k: Option<usize>,
-    /// Aegon: fold every epoch into an IVC proof and answer audits with it.
+    /// Aegon: fold every epoch into an IVC proof and answer fast-forward
+    /// requests with it.
     #[arg(long, default_value_t = false, action = ArgAction::Set)]
     ivc: bool,
     /// Aegon (hiding): where to serve masking control.
@@ -167,7 +168,7 @@ async fn main() -> std::io::Result<()> {
                 args.masking_servers,
                 args.listen
             );
-            sharded_kd::remote::serve(Arc::new(shard), listener).await
+            sharded_kd::remote::serve_fast_forward(Arc::new(shard), listener).await
         }
     }
 }

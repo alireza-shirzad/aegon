@@ -23,6 +23,13 @@
 //! - **Audit.** The auditor receives every shard commitment of the new epoch,
 //!   recomputes the VC, and verifies the inner audit proof of each shard that
 //!   changed. Its cost is the sum of the shards' audits plus `O(η)`.
+//! - **Fast-forward** (directories implementing
+//!   [`FastForwardScheme`], e.g. Aegon): every shard keeps its own chain
+//!   (its own Fiat-Shamir challenges and IVC), and a client checks only its
+//!   own shard: the routing proof, the shard's leaf in the current top
+//!   commitment, and the shard's proof that this commitment follows from
+//!   its genesis ([`ShardedDirectory::fast_forward_prove`],
+//!   [`ShardedParams::fast_forward_verify`]).
 //!
 //! The directory interface is the [`vkd`] crate: a directory implements
 //! [`VkdServer`] and [`VkdScheme`] in its own crate, and this crate shards any
@@ -39,8 +46,11 @@ pub mod vc;
 pub use router::{EcVrfRouter, ShardRouter};
 pub use sharded::{
     top_digest, PublishReport, ShardOpening, ShardedAuditProof, ShardedAuditor, ShardedDirectory,
-    ShardedHistoryProof, ShardedLookupProof, ShardedParams, TopCommitment,
+    ShardedFastForwardProof, ShardedHistoryProof, ShardedLookupProof, ShardedParams, TopCommitment,
 };
 pub use vc::{MerkleVc, VectorCommitment};
 // The directory interface, re-exported for convenience.
-pub use vkd::{self, Label, Result, Value, VkdError, VkdScheme, VkdServer, Wire};
+pub use vkd::{
+    self, FastForwardScheme, FastForwardServer, Label, Result, Value, VkdError, VkdScheme,
+    VkdServer, Wire,
+};
