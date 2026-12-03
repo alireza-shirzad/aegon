@@ -724,6 +724,8 @@ where
         let (params, folded) = {
             let state = ivc.lock().unwrap();
             if let Some(p) = state.compressed.get(&epoch) {
+                *self.last_breakdown.lock().unwrap() =
+                    vec![("cached".into(), 1), ("compress_ns".into(), 0)];
                 return Ok(AegonFastForwardProof(Arc::clone(p)));
             }
             let folded = state.folded.get(&epoch).cloned().ok_or_else(|| {
@@ -731,6 +733,7 @@ where
             })?;
             (Arc::clone(&state.ivc), folded)
         };
+        let t = std::time::Instant::now();
         let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
             let snark = compress(&params.params, &params.pk, &folded).map_err(dir_err)?;
             bincode::serde::encode_to_vec(&snark, bincode::config::standard())
@@ -738,6 +741,10 @@ where
         })
         .await
         .map_err(|e| VkdError::Directory(format!("IVC compression failed: {e}")))??;
+        *self.last_breakdown.lock().unwrap() = vec![
+            ("cached".into(), 0),
+            ("compress_ns".into(), t.elapsed().as_nanos() as u64),
+        ];
         let bytes = Arc::new(bytes);
         let mut state = ivc.lock().unwrap();
         state.compressed.insert(epoch, Arc::clone(&bytes));

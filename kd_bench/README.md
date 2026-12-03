@@ -40,6 +40,14 @@ The JSON schema of `bench-results/akd-mysql/*.json` (nothing removed), plus:
 | `audit_epoch_updates`, `audit_shards` | size of the audited epoch |
 | `verify_ok`, `audit_verify_ok` | every proof is checked |
 
+### Aegon fast-forward
+
+A shard compresses its IVC proof once per epoch, on the first request, and
+serves later requests at that epoch from cache. Each sample records
+`cached` and `compress_ns` (the shard's compression time, 0 on a cache hit);
+`fast_forward.compress` and `fast_forward.cached` give the count and median
+time of each kind. A level has at most one uncached sample per shard.
+
 ### Aegon cost breakdowns
 
 Each Aegon lookup sample also has `lookup_breakdown` and `history_breakdown`,

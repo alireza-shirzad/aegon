@@ -138,9 +138,10 @@ async fn serve_conn<H: Handler>(dir: Arc<H>, mut s: TcpStream) -> std::io::Resul
         let parts = match res {
             Ok(payload) => {
                 w.u32(0).u64(ns).bytes(&payload);
-                // Lookup and history report their server time by part.
+                // Lookup, history and fast-forward report their server time
+                // by part.
                 match req.first() {
-                    Some(&OP_LOOKUP | &OP_HISTORY) => dir.breakdown(),
+                    Some(&OP_LOOKUP | &OP_HISTORY | &OP_FAST_FORWARD) => dir.breakdown(),
                     _ => Vec::new(),
                 }
             }

@@ -146,6 +146,17 @@ impl BenchScheme for AegonScheme {
     }
 }
 
+/// Count and median coordinator-observed time (ms) of the fast-forward
+/// samples that were (or were not) cache hits.
+fn ff_summary(samples: &[FastForwardSample], cached: bool) -> serde_json::Value {
+    let ms: Vec<f64> = samples
+        .iter()
+        .filter(|f| f.cached == cached)
+        .map(|f| f.server_fetch_ns as f64 / 1e6)
+        .collect();
+    serde_json::json!({ "count": ms.len(), "median_ms": pct(ms, 50.0) })
+}
+
 /// Merges a shard's server-time parts (`label.open_ns` becomes
 /// `label.server_open_ns`) and the client's parts into one map.
 fn breakdown(
@@ -564,6 +575,10 @@ impl<S: BenchScheme + FastForwardScheme> ShardedTarget<S> {
             inner_proof_bytes: p.inner.to_wire().len() as u64,
             ..Default::default()
         };
+        let parts = dir.shard(p.shard as usize).last_server_breakdown();
+        let part = |k: &str| parts.iter().find(|(n, _)| n == k).map(|(_, v)| *v);
+        s.cached = part("cached") == Some(1);
+        s.compress_ns = part("compress_ns").unwrap_or(0);
         let (params, label) = (self.params.clone(), label.to_vec());
         (s.verify_ok, s.verify_ns) =
             on_one_thread(
@@ -1052,14 +1067,21 @@ async fn main() {
                 fast_forwards.push(t.fast_forward_sample(i, &label).await);
             }
             if let Some(f) = fast_forwards.first() {
+                let ms = |cached: bool| {
+                    let v: Vec<f64> = fast_forwards
+                        .iter()
+                        .filter(|f| f.cached == cached)
+                        .map(|f| f.server_fetch_ns as f64 / 1e6)
+                        .collect();
+                    (v.len(), pct(v, 50.0))
+                };
+                let ((nc, compress), (nh, hit)) = (ms(false), ms(true));
                 eprintln!(
-                    "  fast-forward (shard {} at epoch {}): prove {:.1} ms, verify {:.1} ms, {} B, ok={}",
-                    f.shard_idx,
-                    f.shard_epoch,
-                    f.shard_server_ns as f64 / 1e6,
+                    "  fast-forward: compress median {compress:.1} ms ({nc} samples), \
+                     cached median {hit:.1} ms ({nh}); verify {:.1} ms, {} B, ok={}",
                     f.verify_ns as f64 / 1e6,
                     f.proof_bytes,
-                    f.verify_ok
+                    fast_forwards.iter().all(|f| f.verify_ok)
                 );
             }
         }
@@ -1097,7 +1119,13 @@ async fn main() {
             "lookup": { "sample_count": lookups.len(), "samples": lookups },
             "publish_bench": { "batches": publish_batches },
             "audit": { "samples": audits },
-            "fast_forward": { "samples": fast_forwards },
+            "fast_forward": {
+                // Each shard compresses once per epoch, on its first request;
+                // later requests at that epoch are cache fetches.
+                "compress": ff_summary(&fast_forwards, false),
+                "cached": ff_summary(&fast_forwards, true),
+                "samples": fast_forwards,
+            },
             "concurrency_sweep": { "lookup_kind": args.throughput_lookup_kind, "samples": conc },
             "masking": masking,
         }));

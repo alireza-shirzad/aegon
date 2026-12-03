@@ -121,9 +121,14 @@ pub struct FastForwardSample {
     pub shard_epoch: u64,
     /// Round trip as the coordinator sees it.
     pub server_fetch_ns: u64,
-    /// The shard's proving time (compression; cached per shard epoch, so
-    /// a repeat is a cache hit).
+    /// The shard's time to answer: compression if `cached` is false, else
+    /// a cache fetch.
     pub shard_server_ns: u64,
+    /// Whether the shard served a proof it had already compressed for this
+    /// epoch (it compresses once per shard epoch, on the first request).
+    pub cached: bool,
+    /// The shard's compression time; 0 when `cached`.
+    pub compress_ns: u64,
     /// Client verification time, single-threaded.
     pub verify_ns: u64,
     pub verify_ok: bool,
