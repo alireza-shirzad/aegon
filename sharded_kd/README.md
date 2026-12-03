@@ -20,7 +20,10 @@ epoch move in lockstep.
 **Soundness** reduces to the inner directory's: VRF uniqueness pins each label
 to one shard, position binding of the VC pins each shard's commitment, and
 each shard is verified with its own verifiers. **Privacy** leaks, per epoch,
-which shards received updates (not which labels).
+at most which shards received updates (not which labels): every shard
+publishes every epoch, but an AKD or IronDict shard's commitment shows an
+empty epoch, and an Aegon shard's index commitment shows whether labels were
+registered (its value commitment is re-randomised every epoch).
 
 ## Pieces
 
