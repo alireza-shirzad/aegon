@@ -26,7 +26,8 @@ type Pcs = KZHK<Bn254>;
 #[test]
 fn one_ivc_folds_a_real_dictionary_chain() {
     let mut rng = ChaCha20Rng::seed_from_u64(7);
-    let config = presets::kzh::<Bn254>(8, 2, true).with_audit_fs(poseidon_audit_fs());
+    let config = presets::kzh::<Bn254>(8, 2, true, aegon::VrfProver::insecure_fixed())
+        .with_audit_fs(poseidon_audit_fs());
     let mut aegon: Aegon<Bn254, Pcs, Sha256Hash> = Aegon::setup(&mut rng, &config).unwrap();
     let ctx = aegon.verifier_context();
 

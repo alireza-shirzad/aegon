@@ -63,13 +63,20 @@ pub fn optimal_kzh_k(log_capacity: usize) -> usize {
 ///   proofs at the cost of more server work.
 /// * `private` — whether to run in privacy-preserving mode. Wires
 ///   `zk = private` into `KZHKConfig`.
-pub fn kzh<E: Pairing>(log_capacity: usize, k: usize, private: bool) -> AegonConfig<E, KZHK<E>> {
+/// * `slot_vrf` — the secret key of the VRF that places labels in slots.
+pub fn kzh<E: Pairing>(
+    log_capacity: usize,
+    k: usize,
+    private: bool,
+    slot_vrf: crate::hash::VrfProver,
+) -> AegonConfig<E, KZHK<E>> {
     assert!(log_capacity > 0, "log_capacity must be positive");
     assert!(k > 0 && k <= log_capacity, "k must be in 1..=log_capacity");
     AegonConfig {
         log_capacity,
         private,
         pcs_config: KZHKConfig::new(k, private),
+        slot_vrf,
         audit_fs: crate::audit_fs::AuditFsHooks::sha256(),
         _e: PhantomData,
     }

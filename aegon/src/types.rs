@@ -11,6 +11,7 @@ use ark_ec::pairing::Pairing;
 use ark_ff::Zero;
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 
+use super::hash::VRF_PROOF_BYTES;
 use super::sigma::BlindingEqProof;
 
 /// A dictionary key, as opaque bytes.
@@ -105,6 +106,9 @@ pub struct LookupProof<E: Pairing, P: AegonPcs<E>> {
     /// One `(evaluation, proof)` per probed slot along that walk: the
     /// occupied slots skipped over, then the label's own.
     pub probes: Vec<(E::ScalarField, P::Proof)>,
+    /// One slot-VRF proof per probe: the verifier recovers the `ctr`-th
+    /// probe position `H_bits(ctr, label)` from `vrf_proofs[ctr]`.
+    pub vrf_proofs: Vec<[u8; VRF_PROOF_BYTES]>,
     /// `value(slot) = H_F(value)` at the resolved slot.
     pub value_evaluation: E::ScalarField,
     /// Opening proof for `value_evaluation`.
@@ -162,7 +166,7 @@ pub struct RandPair<E: Pairing, P: AegonPcs<E>> {
 /// epochs `s0 < s1`.
 ///
 /// * Index half: openings of `rand_index` at every probe point
-///   `H_bits(ctr, label)` for `ctr ∈ [0, ctr0]`. If two of these
+///   `H_bits(ctr, label)` for `ctr ∈ [0, ctr0]`, each with its VRF proof. If two of these
 ///   evaluations agree across `s0` and `s1`, then with overwhelming
 ///   probability `index_n(x_ctr)` was identical at every intermediate
 ///   epoch (paper Lemma 1 / §5.2). `ctr0` openings establish that the
@@ -178,6 +182,8 @@ pub struct ConsistencyProof<E: Pairing, P: AegonPcs<E>> {
     /// One `rand_index` opening pair per probe point along that walk,
     /// establishing the slot still belongs to the same label.
     pub index_witnesses: Vec<RandPair<E, P>>,
+    /// One slot-VRF proof per probe point, as in [`LookupProof`].
+    pub vrf_proofs: Vec<[u8; VRF_PROOF_BYTES]>,
     /// The `rand_value` opening pair at the user's own slot.
     pub value_witness: RandPair<E, P>,
 }

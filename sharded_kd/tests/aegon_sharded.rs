@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use aegon::masking::{self, MaskingServer};
 use aegon::vkd::{AegonIvc, AegonScheme, AegonVkd, Pcs};
+use aegon::VrfProver;
 use ark_bn254::Bn254;
 use sharded_kd::remote::{serve, RemoteShard};
 use sharded_kd::{
@@ -116,7 +117,10 @@ async fn sharded_aegon_per_epoch_audits() {
     for n in [1usize, 2] {
         // Same shape => same test SRS => one set of public parameters.
         let shards = (0..n)
-            .map(|_| AegonVkd::insecure_setup(LOG_CAPACITY, KZH_K, false).unwrap())
+            .map(|_| {
+                AegonVkd::insecure_setup(LOG_CAPACITY, KZH_K, false, VrfProver::insecure_fixed())
+                    .unwrap()
+            })
             .collect();
         exercise(shards, false).await;
     }
@@ -126,7 +130,10 @@ async fn sharded_aegon_per_epoch_audits() {
 #[tokio::test(flavor = "multi_thread")]
 async fn sharded_aegon_ivc_and_masking_servers() {
     let shards: Vec<AegonVkd> = (0..2)
-        .map(|_| AegonVkd::insecure_setup(LOG_CAPACITY, KZH_K, true).unwrap())
+        .map(|_| {
+            AegonVkd::insecure_setup(LOG_CAPACITY, KZH_K, true, VrfProver::insecure_fixed())
+                .unwrap()
+        })
         .collect();
     let ivc = AegonIvc::setup(&shards[0].public_params().ctx).unwrap();
     let shards: Vec<AegonVkd> = shards
@@ -177,9 +184,11 @@ async fn sharded_aegon_ivc_and_masking_servers() {
 /// A masking server built for another SRS is refused.
 #[tokio::test(flavor = "multi_thread")]
 async fn masking_server_for_another_srs_is_refused() {
-    let shard: AegonVkd = AegonVkd::insecure_setup(LOG_CAPACITY, KZH_K, true).unwrap();
+    let shard: AegonVkd =
+        AegonVkd::insecure_setup(LOG_CAPACITY, KZH_K, true, VrfProver::insecure_fixed()).unwrap();
     // Same size, different KZH-k shape, hence a different SRS.
-    let other: AegonVkd = AegonVkd::insecure_setup(LOG_CAPACITY, 3, true).unwrap();
+    let other: AegonVkd =
+        AegonVkd::insecure_setup(LOG_CAPACITY, 3, true, VrfProver::insecure_fixed()).unwrap();
     let addr = free_addr();
     tokio::spawn(
         MaskingServer::<Bn254, Pcs>::new(
@@ -204,7 +213,9 @@ async fn sharded_aegon_remote() {
     let mut shards = Vec::new();
     let mut params = None;
     for _ in 0..2 {
-        let shard: AegonVkd = AegonVkd::insecure_setup(LOG_CAPACITY, KZH_K, true).unwrap();
+        let shard: AegonVkd =
+            AegonVkd::insecure_setup(LOG_CAPACITY, KZH_K, true, VrfProver::insecure_fixed())
+                .unwrap();
         let pp = shard.public_params();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -217,7 +228,13 @@ async fn sharded_aegon_remote() {
         );
     }
     // The client derives the same context without a dictionary.
-    let ctx = AegonVkd::<aegon::Sha256Hash>::insecure_context(LOG_CAPACITY, KZH_K, true).unwrap();
+    let ctx = AegonVkd::<aegon::Sha256Hash>::insecure_context(
+        LOG_CAPACITY,
+        KZH_K,
+        true,
+        aegon::VrfVerifier::insecure_fixed(),
+    )
+    .unwrap();
     assert_eq!(
         aegon::srs::srs_id(&ctx.verifier_param),
         aegon::srs::srs_id(&params.unwrap().ctx.verifier_param)

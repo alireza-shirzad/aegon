@@ -17,6 +17,11 @@
 //!   the auditor verifies and the per-user consistency proof a client
 //!   verifies for their own slot.
 //!
+//! Labels are placed by open addressing over the slot VRF
+//! (`H_bits`, [`VrfProver`]): only the server can compute where a label
+//! lands, and lookup and consistency proofs carry a VRF proof for every
+//! probed slot.
+//!
 //! For consistency proofs to reach back to a past epoch `s0`, the
 //! server retains `EpochSnapshot`s of the rand polynomials at each
 //! published epoch. v1 retains them indefinitely; the paper's §6.4
@@ -38,7 +43,9 @@ use ark_std::rand::Rng;
 
 use super::config::{AegonConfig, VerifierContext};
 use super::error::AegonError;
-use super::hash::{bool_index_to_point, bool_index_to_usize, HashSuite, Sha256Hash};
+use super::hash::{
+    bool_index_to_point, bool_index_to_usize, HashSuite, Sha256Hash, VrfProver, VRF_PROOF_BYTES,
+};
 use super::instrument::log_rss_ctx;
 use super::types::{AegonPcs, EpochCommitment, Label, LookupProof, RandPair, Value};
 
@@ -143,6 +150,8 @@ where
     /// [`AegonConfig`]. Used when proving the value-chain
     /// blinding equality; must match what auditors verify with.
     audit_fs: super::audit_fs::AuditFsHooks<E, P>,
+    /// Slot VRF (`H_bits`): places labels and proves probe positions.
+    slot_vrf: VrfProver,
 
     /// Source of pre-built [`P::MaskingPackage`]s. In hiding mode
     /// (private = true) this is always populated: by default an
@@ -451,6 +460,7 @@ where
             prover_param,
             verifier_param,
             audit_fs: config.audit_fs,
+            slot_vrf: config.slot_vrf.clone(),
             masking_client,
             epoch: 0,
             index_poly,
@@ -663,6 +673,7 @@ where
             prover_param,
             verifier_param,
             audit_fs: config.audit_fs,
+            slot_vrf: config.slot_vrf.clone(),
             masking_client,
             epoch: ckpt.epoch,
             index_poly,
@@ -761,8 +772,12 @@ where
     /// can use to call the `verify_*` functions. The bundle is
     /// `Clone`, so the server can hand out copies cheaply.
     pub fn verifier_context(&self) -> VerifierContext<E, P> {
-        VerifierContext::new(self.log_capacity, self.verifier_param.clone())
-            .with_audit_fs(self.audit_fs)
+        VerifierContext::new(
+            self.log_capacity,
+            self.verifier_param.clone(),
+            self.slot_vrf.verifier(),
+        )
+        .with_audit_fs(self.audit_fs)
     }
 
     /// The commitment at the current epoch.
@@ -888,25 +903,57 @@ where
             }
         }
 
-        // Decide slots for every label first (without mutating polynomials).
-        // For collision-free assignment within a single batch, track which
-        // slots have already been claimed by earlier entries.
+        // Slots for new labels. Each probe is a VRF evaluation (a scalar
+        // multiplication), so walk every new label's probes against the
+        // current table in parallel; then, in batch order, move any label
+        // whose slot an earlier label of this batch took to its next free
+        // slot. The polynomials are only mutated after the whole batch is
+        // planned.
+        let walks: Vec<Option<(Vec<bool>, u64)>> = {
+            use rayon::prelude::*;
+            let (vrf, index, dims, log_capacity, table) = (
+                &self.slot_vrf,
+                &self.index_poly,
+                &self.dims,
+                self.log_capacity,
+                &self.label_table,
+            );
+            let none = std::collections::HashSet::new();
+            updates
+                .par_iter()
+                .map(|(label, _)| {
+                    if table.contains_key(label) {
+                        return Ok(None);
+                    }
+                    free_slot(vrf, index, dims, log_capacity, label, 0, &none).map(Some)
+                })
+                .collect::<Result<_, AegonError>>()?
+        };
         let mut claimed: std::collections::HashSet<usize> =
             std::collections::HashSet::with_capacity(updates.len());
         let mut batch: Vec<SlotWrite<E::ScalarField>> = Vec::with_capacity(updates.len());
-        for (label, value) in updates {
-            let (slot_bits, h_label_write) = match self.label_table.get(label) {
+        for ((label, value), walk) in updates.iter().zip(walks) {
+            let (slot_bits, h_label_write) = match walk {
                 // Existing label — slot is fixed, no need to re-write h_label.
-                Some((slot, _ctr0)) => (slot.clone(), None),
-                None => {
-                    let (slot_bits, ctr0) = self.find_free_slot(label, &claimed)?;
+                None => (self.label_table[label].0.clone(), None),
+                Some((mut slot_bits, mut ctr0)) => {
+                    if claimed.contains(&bool_index_to_usize(&slot_bits, &self.dims)) {
+                        (slot_bits, ctr0) = free_slot(
+                            &self.slot_vrf,
+                            &self.index_poly,
+                            &self.dims,
+                            self.log_capacity,
+                            label,
+                            ctr0 + 1,
+                            &claimed,
+                        )?;
+                    }
                     self.label_table
                         .insert(label.clone(), (slot_bits.clone(), ctr0));
                     (slot_bits, Some(H::h_f(label)))
                 }
             };
-            let usize_idx = bool_index_to_usize(&slot_bits, &self.dims);
-            claimed.insert(usize_idx);
+            claimed.insert(bool_index_to_usize(&slot_bits, &self.dims));
             let h_value = H::h_f(value);
             batch.push(SlotWrite {
                 slot_bits,
@@ -1360,52 +1407,14 @@ where
         Ok(self.current_commitment())
     }
 
-    /// Find the first free slot for `label` via local-only open addressing.
-    /// Pure read (no mutation). `extra_claimed` is a set of `usize`-indices
-    /// already claimed within the same in-flight batch — the caller is
-    /// responsible for tracking these because `index_poly` is only
-    /// mutated after the whole batch has been planned.
-    fn find_free_slot(
-        &self,
-        label: &[u8],
-        extra_claimed: &std::collections::HashSet<usize>,
-    ) -> Result<(Vec<bool>, u64), AegonError> {
-        let capacity = 1usize << self.log_capacity;
-        for ctr in 0..(capacity as u64) {
-            let bool_index = H::h_bits(ctr, label, self.log_capacity);
-            let usize_index = bool_index_to_usize(&bool_index, &self.dims);
-            let occupied = self
-                .index_poly
-                .evaluations
-                .get(&usize_index)
-                .map(|v| !v.is_zero())
-                .unwrap_or(false)
-                || extra_claimed.contains(&usize_index);
-            if !occupied {
-                return Ok((bool_index, ctr));
-            }
-        }
-        Err(AegonError::DictionaryFull { capacity })
-    }
-
-    /// Walk the `H_bits(ctr, label)` probe trail until either landing on
-    /// the slot that stores `label` (return `Some((slot_bits, ctr))`),
-    /// or hitting an empty slot (return `None` — the label is absent).
-    ///
-    /// The early-out on the first empty slot is sound because
-    /// open-addressing placement walks the same probe sequence and
-    /// stops at the first empty slot. So if probe `ctr=K` is empty
-    /// during lookup, it was also empty during the original
-    /// placement, meaning the label was never placed beyond `ctr=K`. Labels can never move (`index_poly` is
-    /// append-only), so an empty slot is a definitive "not here."
-    ///
-    /// Expected number of probes is `1 / (1 - fill)`. At the design
-    /// operating point (fill ≤ 25%, see
-    /// [`crate::OVER_PROVISIONING_FACTOR`]) this is ≤ 1.33 probes.
+    /// The slot holding `label` and its probe counter, or `None` if the
+    /// label is not in the dictionary. Walks the VRF probe sequence and
+    /// stops at the first empty slot: placement takes the first free
+    /// slot and labels never move, so the label cannot be further on.
     pub fn find_label_slot(&self, label: &Label) -> Option<(Vec<bool>, u64)> {
         let h_label = H::h_f(label);
         for ctr in 0u64.. {
-            let slot_bits = H::h_bits(ctr, label, self.log_capacity);
+            let slot_bits = self.slot_vrf.evaluate_h_bits(ctr, label, self.log_capacity);
             let slot_idx = bool_index_to_usize(&slot_bits, &self.dims);
             match self.index_poly.evaluations.get(&slot_idx) {
                 Some(stored) if *stored == h_label => return Some((slot_bits, ctr)),
@@ -1414,6 +1423,14 @@ where
             }
         }
         None
+    }
+
+    /// The probe positions `H_bits(0..=ctr0, label)` with their VRF
+    /// proofs, for lookup and consistency proofs.
+    fn prove_probes(&self, label: &[u8], ctr0: u64) -> Vec<(Vec<bool>, [u8; VRF_PROOF_BYTES])> {
+        (0..=ctr0)
+            .map(|ctr| self.slot_vrf.prove_h_bits(ctr, label, self.log_capacity))
+            .collect()
     }
 
     /// Helper: hiding-open `poly` at `slot_bits` using the masking-
@@ -1651,15 +1668,16 @@ where
             .ok_or_else(|| AegonError::UnknownLabel(label.clone()))?;
 
         // Label-side: plain commit ⇒ plain index-probe openings.
-        let mut probes = Vec::with_capacity(*ctr0 as usize + 1);
-        for ctr in 0..=*ctr0 {
-            let probe_bits = H::h_bits(ctr, label, self.log_capacity);
+        let vrf = self.prove_probes(label, *ctr0);
+        debug_assert_eq!(&vrf[*ctr0 as usize].0, bool_index);
+        let mut probes = Vec::with_capacity(vrf.len());
+        for (probe_bits, _) in &vrf {
             let (evaluation, proof) = open_at_point_non_zk::<E, P>(
                 self.prover_param.as_ref(),
                 &self.index_poly,
                 &self.index_commitment,
                 &self.index_state,
-                &probe_bits,
+                probe_bits,
                 &self.dims,
                 b"aegon.index.open",
             )?;
@@ -1679,6 +1697,7 @@ where
         Ok(LookupProof {
             ctr0: *ctr0,
             probes,
+            vrf_proofs: vrf.into_iter().map(|(_, p)| p).collect(),
             value_evaluation,
             value_proof,
         })
@@ -1726,10 +1745,10 @@ where
         // Index half: open rand_index at every probe point at both s0
         // and current. Equality at *every* probe rules out any change to
         // the user's open-addressing path (paper §6.1).
-        let mut index_witnesses = Vec::with_capacity(ctr0 as usize + 1);
-        for ctr in 0..=ctr0 {
-            let probe_bits = H::h_bits(ctr, label, self.log_capacity);
-            let point = bool_index_to_point::<E::ScalarField>(&probe_bits);
+        let vrf = self.prove_probes(label, ctr0);
+        let mut index_witnesses = Vec::with_capacity(vrf.len());
+        for (probe_bits, _) in &vrf {
+            let point = bool_index_to_point::<E::ScalarField>(probe_bits);
 
             // Label-side: plain commit ⇒ plain pair-opening.
             let pair = open_pair_non_zk::<E, P>(
@@ -1762,12 +1781,38 @@ where
         Ok(super::types::ConsistencyProof {
             ctr0,
             index_witnesses,
+            vrf_proofs: vrf.into_iter().map(|(_, p)| p).collect(),
             value_witness,
         })
     }
 }
 
 // ---------- helpers --------------------------------------------------
+
+/// The first free slot on `label`'s probe sequence from probe `start`
+/// on: free means empty in `index` and not in `claimed` (slots taken
+/// earlier in the same batch). Returns the slot and its probe counter.
+fn free_slot<F: ark_ff::Field>(
+    vrf: &VrfProver,
+    index: &SparseMultilinearExtension<F>,
+    dims: &[usize],
+    log_capacity: usize,
+    label: &[u8],
+    start: u64,
+    claimed: &std::collections::HashSet<usize>,
+) -> Result<(Vec<bool>, u64), AegonError> {
+    let capacity = 1usize << log_capacity;
+    for ctr in start..(capacity as u64) {
+        let bits = vrf.evaluate_h_bits(ctr, label, log_capacity);
+        let idx = bool_index_to_usize(&bits, dims);
+        let occupied =
+            index.evaluations.get(&idx).is_some_and(|v| !v.is_zero()) || claimed.contains(&idx);
+        if !occupied {
+            return Ok((bits, ctr));
+        }
+    }
+    Err(AegonError::DictionaryFull { capacity })
+}
 
 /// Explicit non-ZK opener — always produces a plain
 /// `({D_j}, f_tail)` proof regardless of whether the SRS is hiding.

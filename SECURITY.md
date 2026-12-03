@@ -17,9 +17,13 @@ Concretely, before anyone relies on it:
   derivations, and the IVC step circuit have had no external review.
 * **Nothing here is constant-time.** No side-channel hardening has been
   attempted anywhere in the codebase.
-* **The VRF key is a fixed constant unless you override it.** `hash.rs`
-  falls back to the hard-coded `BENCH_VRF_SEED` when no seed is supplied
-  through the environment.
+* **Test VRF keys are public.** Slots are placed by a VRF, and labels are
+  routed to shards by another. `VrfProver::insecure_fixed` and
+  `EcVrfRouter::insecure_fixed` use published seeds, and `kd_shard_server`
+  falls back to the test slot key (with a warning) when neither
+  `AEGON_VRF_SEED` nor `AEGON_VRF_KEY_PATH` is set. Under a public key
+  anyone can compute where a label lands and probe the dictionary for
+  guessed labels.
 * **There is no transport security.** The masking service, the
   masking-control service a dictionary hosts, and `sharded_kd`'s shard
   protocol all run plaintext, with no peer authentication or authorization:

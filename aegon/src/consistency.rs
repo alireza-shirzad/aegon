@@ -10,8 +10,8 @@
 //! checks that:
 //!
 //!   * For every probe `ctr ∈ [0, ctr0]`, the rand-index polynomial
-//!     opens to the *same* value at `H_bits(ctr, label)` in both `s0`
-//!     and `s1`. Equality at the random-coefficient `rand` polynomial
+//!     opens to the *same* value at `H_bits(ctr, label)` (recovered from
+//!     its slot-VRF proof) in both `s0` and `s1`. Equality at the random-coefficient `rand` polynomial
 //!     implies, with overwhelming probability, that the underlying
 //!     index polynomial was unchanged at every intermediate epoch
 //!     (paper Lemma 1).
@@ -64,15 +64,17 @@ where
             "proof's claimed ctr0 does not match the user's trusted value",
         ));
     }
-    if proof.index_witnesses.len() as u64 != proof.ctr0 + 1 {
+    if proof.index_witnesses.len() as u64 != proof.ctr0 + 1
+        || proof.vrf_proofs.len() as u64 != proof.ctr0 + 1
+    {
         return Err(AegonError::Verification(
             "index_witnesses length does not match ctr0",
         ));
     }
+    let probe_bits = super::verify::probe_positions(ctx, label, &proof.vrf_proofs)?;
 
-    for (ctr, pair) in proof.index_witnesses.iter().enumerate() {
-        let probe_bits = H::h_bits(ctr as u64, label, ctx.log_capacity);
-        let point = bool_index_to_point::<E::ScalarField>(&probe_bits);
+    for (pair, bits) in proof.index_witnesses.iter().zip(&probe_bits) {
+        let point = bool_index_to_point::<E::ScalarField>(bits);
         if !verify_pair::<E, P>(
             &ctx.verifier_param,
             &point,
@@ -85,8 +87,7 @@ where
         }
     }
 
-    let final_bits = H::h_bits(proof.ctr0, label, ctx.log_capacity);
-    let value_point = bool_index_to_point::<E::ScalarField>(&final_bits);
+    let value_point = bool_index_to_point::<E::ScalarField>(&probe_bits[proof.ctr0 as usize]);
     if !verify_pair::<E, P>(
         &ctx.verifier_param,
         &value_point,

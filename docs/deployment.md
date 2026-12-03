@@ -14,6 +14,24 @@ them in `aegon::vkd` (feature `vkd`).
   a VRF routes each label to a shard, and each epoch's shard commitments are
   combined in a vector commitment that clients and auditors check proofs
   against. In the benchmark, `kd_bench` plays this role.
+
+## Two VRFs
+
+A label's shard and its slot within the shard are both VRF outputs, so
+neither can be computed without the server's keys:
+
+- **Shard.** The coordinator's routing VRF (`EcVrfRouter`) picks the shard;
+  every sharded lookup carries its proof. This layer is shared by all
+  sharded dictionaries (AKD, IronDict, Aegon).
+- **Slot.** Inside a shard, Aegon's slot VRF gives the open-addressing probe
+  positions `H_bits(ctr, label)`; a lookup carries one proof per probed slot
+  (80 bytes; about 0.16 ms to prove and 0.19 ms to verify). All shards of a
+  deployment share one slot key, which must differ from the routing key.
+  `kd_shard_server` reads it from `AEGON_VRF_SEED` (64 hex characters) or
+  `AEGON_VRF_KEY_PATH` (a 32-byte seed file, created if missing) and prints
+  the public key; clients pass that to `kd_bench --slot-vrf-pk`.
+
+The value stored in a slot, `H_F(label)`, is a plain hash into the field.
 - **Masking servers (private mode, optional).** Each value-side opening
   consumes a masking package. A shard draws them from the masking servers it
   is configured with, round-robin, and builds them itself when it has none.

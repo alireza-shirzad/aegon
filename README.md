@@ -33,11 +33,13 @@ implementation (see `NOTICE`).
 ## What it does
 
 - **Publish.** A batch of `(label, value)` pairs becomes one epoch. Each
-  label gets a slot by VRF-style open addressing; the label and value
+  label gets a slot by open addressing over a VRF that only the server can
+  evaluate; the label and value
   polynomials are updated and committed, and a randomized chain polynomial
   absorbs the change under a Fiat-Shamir scalar.
-- **Lookup.** PCS openings along the label's probe walk and at its slot.
-  The value-side opening is zero-knowledge in private mode.
+- **Lookup.** PCS openings along the label's probe walk and at its slot,
+  with a VRF proof for each probed position. The value-side opening is
+  zero-knowledge in private mode.
 - **Consistency proof.** Openings of the chain polynomials at two epochs:
   the user's value has not changed in between (or legitimately fails if it
   did).

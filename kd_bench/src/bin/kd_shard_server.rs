@@ -116,9 +116,20 @@ async fn main() -> std::io::Result<()> {
             let k = args
                 .kzh_k
                 .unwrap_or_else(|| aegon::optimal_kzh_k(args.log_capacity));
-            let mut shard: AegonVkd = AegonVkd::insecure_setup(args.log_capacity, k, args.zk)
-                .expect("Aegon dictionary")
-                .with_history_window(Some(args.retain as u64));
+            // The slot-VRF key, shared by every shard of the deployment.
+            let slot_vrf = aegon::VrfProver::from_env().unwrap_or_else(|| {
+                eprintln!(
+                    "kd_shard_server: WARNING: no {} or {}; placing labels with the published test VRF key",
+                    aegon::vrf_key_source::SEED_HEX_ENV,
+                    aegon::vrf_key_source::KEY_PATH_ENV
+                );
+                aegon::VrfProver::insecure_fixed()
+            });
+            let vrf_pk = hex::encode(slot_vrf.verifier().public_key_bytes());
+            let mut shard: AegonVkd =
+                AegonVkd::insecure_setup(args.log_capacity, k, args.zk, slot_vrf)
+                    .expect("Aegon dictionary")
+                    .with_history_window(Some(args.retain as u64));
             if args.ivc {
                 let ivc = AegonIvc::setup(&shard.public_params().ctx).expect("IVC setup");
                 shard = shard.with_ivc(ivc).expect("IVC");
@@ -135,7 +146,7 @@ async fn main() -> std::io::Result<()> {
                 });
             }
             eprintln!(
-                "kd_shard_server: Aegon 2^{} slots (k={k}, zk={}, ivc={}, retain={}, masking control {}, masking servers {:?}) listening on {}",
+                "kd_shard_server: Aegon 2^{} slots (k={k}, zk={}, ivc={}, retain={}, slot VRF key {vrf_pk}, masking control {}, masking servers {:?}) listening on {}",
                 args.log_capacity,
                 args.zk,
                 args.ivc,

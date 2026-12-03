@@ -40,6 +40,7 @@ use crate::masking::MaskingSet;
 use crate::{
     presets, verify_consistency, verify_invariance, verify_lookup, Aegon, AuditState,
     ConsistencyProof, EpochCommitment, HashSuite, LookupProof, Sha256Hash, VerifierContext,
+    VrfProver, VrfVerifier,
 };
 use aegon_crypto::pcs::kzhk::KZHK;
 use aegon_crypto::pcs::{PCSGlobalParam, PolynomialCommitmentScheme};
@@ -224,7 +225,7 @@ pub struct AegonAuditorState {
 
 // ---------- scheme ------------------------------------------------------
 
-/// Aegon's verifiers, parameterised by its slot-hash suite.
+/// Aegon's verifiers, parameterised by its `H_F` hash.
 pub struct AegonScheme<H = Sha256Hash>(PhantomData<fn() -> H>);
 
 #[async_trait]
@@ -404,13 +405,15 @@ pub struct AegonVkd<H: HashSuite<Fr> = Sha256Hash> {
     ivc: Option<Arc<Mutex<IvcState>>>,
 }
 
-/// The verifier context for `log_capacity` slots and verifier key `vk`,
-/// with the Poseidon audit transcript [`AegonVkd`] uses.
-fn context(
+/// The verifier context for `log_capacity` slots, verifier key `vk` and
+/// slot-VRF key `slot_vrf`, with the Poseidon audit transcript
+/// [`AegonVkd`] uses.
+pub fn context(
     log_capacity: usize,
     vk: <Pcs as PolynomialCommitmentScheme<Bn254>>::VerifierParam,
+    slot_vrf: VrfVerifier,
 ) -> VerifierContext<Bn254, Pcs> {
-    VerifierContext::new(log_capacity, vk).with_audit_fs(poseidon_audit_fs())
+    VerifierContext::new(log_capacity, vk, slot_vrf).with_audit_fs(poseidon_audit_fs())
 }
 
 impl<H: HashSuite<Fr> + Send + Sync + 'static> AegonVkd<H> {
@@ -425,7 +428,8 @@ impl<H: HashSuite<Fr> + Send + Sync + 'static> AegonVkd<H> {
             ));
         }
         aegon.set_history_window(Some(2));
-        let vk = aegon.verifier_param();
+        let ctx = aegon.verifier_context();
+        let vk = ctx.verifier_param.clone();
         let masking = if vk.is_zk() {
             let set = Arc::new(MaskingSet::new(
                 aegon.prover_param(),
@@ -439,7 +443,7 @@ impl<H: HashSuite<Fr> + Send + Sync + 'static> AegonVkd<H> {
         };
         Ok(Self {
             params: AegonParams {
-                ctx: context(aegon.log_capacity(), vk),
+                ctx: context(ctx.log_capacity, vk, ctx.slot_vrf),
                 ivc: None,
             },
             aegon: Arc::new(RwLock::new(aegon)),
@@ -452,28 +456,36 @@ impl<H: HashSuite<Fr> + Send + Sync + 'static> AegonVkd<H> {
     /// Test setup with `2^log_capacity` slots and KZH-k with `kzh_k`
     /// blocks, over `aegon_crypto`'s fixed test SRS for that shape: every
     /// dictionary (and [`Self::insecure_context`]) with the same arguments
-    /// shares it. Not a trusted setup.
-    pub fn insecure_setup(log_capacity: usize, kzh_k: usize, private: bool) -> Result<Self> {
+    /// shares it. Not a trusted setup. `slot_vrf` places labels in slots.
+    pub fn insecure_setup(
+        log_capacity: usize,
+        kzh_k: usize,
+        private: bool,
+        slot_vrf: VrfProver,
+    ) -> Result<Self> {
         let mut rng = ChaCha20Rng::from_entropy();
-        let config =
-            presets::kzh::<Bn254>(log_capacity, kzh_k, private).with_audit_fs(poseidon_audit_fs());
+        let config = presets::kzh::<Bn254>(log_capacity, kzh_k, private, slot_vrf)
+            .with_audit_fs(poseidon_audit_fs());
         Self::from_aegon(Aegon::setup(&mut rng, &config).map_err(dir_err)?)
     }
 
     /// The verifier context of [`Self::insecure_setup`] with the same
-    /// arguments, without building a dictionary.
+    /// arguments (`slot_vrf` being the verifier of its key), without
+    /// building a dictionary.
     pub fn insecure_context(
         log_capacity: usize,
         kzh_k: usize,
         private: bool,
+        slot_vrf: VrfVerifier,
     ) -> Result<VerifierContext<Bn254, Pcs>> {
         let mut rng = ChaCha20Rng::from_entropy();
-        let config = presets::kzh::<Bn254>(log_capacity, kzh_k, private);
+        let config =
+            presets::kzh::<Bn254>(log_capacity, kzh_k, private, VrfProver::insecure_fixed());
         let srs = Pcs::gen_srs_for_testing(config.pcs_config, &mut rng, log_capacity)
             .map_err(|e| dir_err(format!("{e:?}")))?;
         let (_, vk) =
             Pcs::trim(&srs, None, Some(log_capacity)).map_err(|e| dir_err(format!("{e:?}")))?;
-        Ok(context(log_capacity, vk))
+        Ok(context(log_capacity, vk, slot_vrf))
     }
 
     /// Keep consistency-proof state for the `window` most recent epochs

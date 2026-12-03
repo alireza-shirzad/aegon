@@ -8,14 +8,12 @@
 //! Two bundles, one per role:
 //!
 //! * [`AegonConfig`] — what the *server* needs at setup time. Holds the
-//!   dictionary size, the PCS-specific block layout (so insertions and
-//!   openings agree on encoding), and the PCS's own configuration
-//!   (e.g. `k` and the zero-knowledge flag for KZH-k).
+//!   dictionary size, the PCS's own configuration (e.g. `k` and the
+//!   zero-knowledge flag for KZH-k) and the slot-VRF key.
 //!
 //! * [`VerifierContext`] — what *clients* and *auditors* need at
-//!   verification time. Just the dictionary's `log_capacity` (drives
-//!   the random eval point in the invariance check, and the probe
-//!   count for index-consistency checks) and the PCS verifier key.
+//!   verification time: the dictionary's `log_capacity`, the PCS
+//!   verifier key and the slot-VRF public key.
 //!   Verifiers do not need `dims`: they never index the BTreeMap
 //!   directly, only call `P::verify`.
 //!
@@ -27,6 +25,7 @@ use std::marker::PhantomData;
 
 use ark_ec::pairing::Pairing;
 
+use super::hash::{VrfProver, VrfVerifier};
 use super::types::AegonPcs;
 
 /// Over-provisioning factor `α`: the ratio between the polynomial's
@@ -53,7 +52,7 @@ const _: () = {
 /// Server-side configuration. Built once, consumed by `Aegon::setup`
 /// and `Aegon::init`.
 ///
-/// Three knobs:
+/// Four knobs:
 ///
 /// * `log_capacity` — dictionary size.
 /// * `private` — whether the system should hide the contents of the
@@ -62,6 +61,8 @@ const _: () = {
 ///   `PCSGlobalParam::is_zk()` so the user-level intent and the
 ///   actual PCS state cannot disagree.
 /// * `pcs_config` — backend PCS's own config (e.g. `KZHKConfig{k, zk}`).
+/// * `slot_vrf` — the secret VRF key that places labels in slots
+///   (`H_bits`, paper §5.2).
 ///
 /// PCS-specific block layout is *not* a user choice; it is queried
 /// from the prover param via
@@ -84,6 +85,9 @@ pub struct AegonConfig<E: Pairing, P: AegonPcs<E>> {
     /// `KZHKConfig { k, zk }`; for other PCSs it's whatever associated
     /// `Config` type they declare.
     pub pcs_config: P::Config,
+    /// The slot VRF (`H_bits`): only its holder can compute where a label
+    /// lands, and lookups carry its proofs.
+    pub slot_vrf: VrfProver,
     /// Audit-path Fiat-Shamir derivations. Defaults to SHA256; a
     /// deployment audited via IVC installs the Poseidon bundle here
     /// and on the verifier side alike.
@@ -97,12 +101,18 @@ impl<E: Pairing, P: AegonPcs<E>> AegonConfig<E, P> {
     /// `pcs_config` matches `private` (e.g. for KZH-k, that
     /// `pcs_config.zk == private`). Prefer `presets::*` constructors
     /// where available; they enforce this invariant by construction.
-    pub fn new(log_capacity: usize, private: bool, pcs_config: P::Config) -> Self {
+    pub fn new(
+        log_capacity: usize,
+        private: bool,
+        pcs_config: P::Config,
+        slot_vrf: VrfProver,
+    ) -> Self {
         assert!(log_capacity > 0, "log_capacity must be positive");
         Self {
             log_capacity,
             private,
             pcs_config,
+            slot_vrf,
             audit_fs: super::audit_fs::AuditFsHooks::sha256(),
             _e: PhantomData,
         }
@@ -143,6 +153,9 @@ pub struct VerifierContext<E: Pairing, P: AegonPcs<E>> {
     pub log_capacity: usize,
     /// The PCS verifier key, trimmed to `log_capacity`.
     pub verifier_param: P::VerifierParam,
+    /// The slot-VRF public key: lookup and consistency proofs carry a VRF
+    /// proof for every probed slot, checked against it.
+    pub slot_vrf: VrfVerifier,
     /// Which Fiat-Shamir derivations the audit path uses. Must match
     /// what the server was configured with, or every audit fails.
     /// Defaults to SHA256, i.e. the original behaviour.
@@ -161,6 +174,7 @@ where
         Self {
             log_capacity: self.log_capacity,
             verifier_param: self.verifier_param.clone(),
+            slot_vrf: self.slot_vrf.clone(),
             audit_fs: self.audit_fs,
             _e: PhantomData,
         }
@@ -171,10 +185,15 @@ impl<E: Pairing, P: AegonPcs<E>> VerifierContext<E, P> {
     /// Build a context with the default (SHA256) audit Fiat-Shamir
     /// bundle. Use the `with_audit_fs` variant for a server configured
     /// with Poseidon.
-    pub fn new(log_capacity: usize, verifier_param: P::VerifierParam) -> Self {
+    pub fn new(
+        log_capacity: usize,
+        verifier_param: P::VerifierParam,
+        slot_vrf: VrfVerifier,
+    ) -> Self {
         Self {
             log_capacity,
             verifier_param,
+            slot_vrf,
             audit_fs: super::audit_fs::AuditFsHooks::sha256(),
             _e: PhantomData,
         }

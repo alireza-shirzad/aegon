@@ -5,8 +5,9 @@
 
 //! Client-side verification of an Aegon lookup proof.
 //!
-//! Re-derives the open-addressing trace from `(label, ctr0)`, verifies the
-//! PCS opening at each probe against the published `index_commitment`, and
+//! Recovers the open-addressing trace from the slot-VRF proofs (one per
+//! probe, checked against the server's VRF public key), verifies the PCS
+//! opening at each probe against the published `index_commitment`, and
 //! checks the canonical-slot constraints from Fig. 4 of the paper:
 //!
 //!   - For each `ctr ∈ [0, ctr0)` : `index_n(x_ctr) ∉ {0, H_F(label)}`.
@@ -47,18 +48,19 @@ where
     H: HashSuite<E::ScalarField>,
 {
     let expected_probe_count = proof.ctr0 as usize + 1;
-    if proof.probes.len() != expected_probe_count {
+    if proof.probes.len() != expected_probe_count || proof.vrf_proofs.len() != expected_probe_count
+    {
         return Err(AegonError::Verification(
             "probe vector length does not match ctr0",
         ));
     }
+    let probe_bits = probe_positions(ctx, label, &proof.vrf_proofs)?;
 
     let h_label = H::h_f(label);
 
     // 1. Probe openings + open-addressing constraints.
     for (ctr, (evaluation, opening)) in proof.probes.iter().enumerate() {
-        let probe_bits = H::h_bits(ctr as u64, label, ctx.log_capacity);
-        let probe_point = bool_index_to_point::<E::ScalarField>(&probe_bits);
+        let probe_point = bool_index_to_point::<E::ScalarField>(&probe_bits[ctr]);
 
         let mut tr = P::Transcript::new(b"aegon.index.open");
         let ok = P::verify(
@@ -92,8 +94,7 @@ where
     }
 
     // 2. Value opening at the same point as the final probe.
-    let final_bits = H::h_bits(proof.ctr0, label, ctx.log_capacity);
-    let value_point = bool_index_to_point::<E::ScalarField>(&final_bits);
+    let value_point = bool_index_to_point::<E::ScalarField>(&probe_bits[proof.ctr0 as usize]);
 
     let mut tr = P::Transcript::new(b"aegon.value.open");
     let ok = P::verify(
@@ -116,4 +117,26 @@ where
     }
 
     Ok(true)
+}
+
+/// The probe positions `H_bits(ctr, label)` for `ctr = 0, 1, ...`, each
+/// recovered from its slot-VRF proof under the server's public key.
+pub(crate) fn probe_positions<E, P>(
+    ctx: &VerifierContext<E, P>,
+    label: &[u8],
+    vrf_proofs: &[[u8; crate::hash::VRF_PROOF_BYTES]],
+) -> Result<Vec<Vec<bool>>, AegonError>
+where
+    E: Pairing,
+    P: AegonPcs<E>,
+{
+    vrf_proofs
+        .iter()
+        .enumerate()
+        .map(|(ctr, p)| {
+            ctx.slot_vrf
+                .verify_h_bits(ctr as u64, label, p, ctx.log_capacity)
+                .map_err(|_| AegonError::Verification("invalid slot VRF proof"))
+        })
+        .collect()
 }

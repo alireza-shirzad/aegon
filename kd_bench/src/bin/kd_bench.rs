@@ -138,6 +138,10 @@ struct Args {
     /// Aegon: audits are per-shard IVC proofs (the shards run `--ivc`).
     #[arg(long, default_value_t = false, action = ArgAction::Set)]
     ivc: bool,
+    /// Aegon: the shards' slot-VRF public key, hex (as `kd_shard_server`
+    /// prints it; default: the published test key).
+    #[arg(long)]
+    slot_vrf_pk: Option<String>,
     /// Aegon: the shards' masking-control endpoints, to record where their
     /// masking packages came from at each level.
     #[arg(long, value_delimiter = ',')]
@@ -727,8 +731,17 @@ async fn main() {
             // for IVC audits, the Nova parameters for it.
             let log_shard = shard_log_capacity(&args);
             kzh_k = aegon_kzh_k(&args);
-            let ctx = AegonVkd::<aegon::Sha256Hash>::insecure_context(log_shard, kzh_k, args.zk)
-                .expect("Aegon setup");
+            let slot_vrf = match &args.slot_vrf_pk {
+                Some(h) => aegon::VrfVerifier::from_public_key_bytes(
+                    &hex::decode(h).expect("--slot-vrf-pk is hex"),
+                )
+                .expect("--slot-vrf-pk is an Ed25519 public key"),
+                None => aegon::VrfVerifier::insecure_fixed(),
+            };
+            let ctx = AegonVkd::<aegon::Sha256Hash>::insecure_context(
+                log_shard, kzh_k, args.zk, slot_vrf,
+            )
+            .expect("Aegon setup");
             let ivc = args.ivc.then(|| AegonIvc::setup(&ctx).expect("IVC setup"));
             Target::ShardedAegon(Box::new(
                 ShardedTarget::connect(

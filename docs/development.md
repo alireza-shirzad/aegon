@@ -76,7 +76,9 @@ dictionary must use the Poseidon audit transcript from its first epoch:
 
 ```rust
 use aegon::ivc::adapter::poseidon_audit_fs;
-let config = presets::kzh::<Bn254>(log_capacity, k, true).with_audit_fs(poseidon_audit_fs());
+use aegon::VrfProver;
+let config = presets::kzh::<Bn254>(log_capacity, k, true, VrfProver::from_env().expect("slot VRF key"))
+    .with_audit_fs(poseidon_audit_fs());
 ```
 
 The generic `AegonConfig` default is SHA-256 (Poseidon hashes into BN254's

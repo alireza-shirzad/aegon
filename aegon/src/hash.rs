@@ -3,79 +3,29 @@
 // This source code is licensed under the MIT license found in the
 // LICENSE file in the root directory of this source tree.
 
-//! Hash suite for Aegon.
+//! Hashes for Aegon's index assignment (paper §5.2).
 //!
-//! Aegon's index assignment relies on two hash functions (paper §5.1):
-//!   - `H_bits(ctr, label) -> {0,1}^{log N}` : maps a (probe counter, label) to a
-//!     boolean point on the hypercube. Need not be collision-resistant on its
-//!     own — uniqueness is enforced by the open-addressing protocol.
-//!   - `H_F(label) -> F \ {0}` : the field-element value stored at a label's
-//!     assigned index. Must be collision-resistant and preimage-resistant on
-//!     `F`.
-//!
-//! In production, both are instantiated with a VRF (paper §6.1 / §6.5) so that
-//! clients cannot enumerate the index distribution offline. Here we provide a
-//! deterministic SHA-256 instantiation suitable for the protocol skeleton; the
-//! `HashSuite` trait lets callers swap in a VRF later without touching the
-//! Aegon core.
+//!   - `H_bits(ctr, label) -> {0,1}^{log N}`: the `ctr`-th open-addressing
+//!     probe. A VRF ([`VrfProver`] / [`VrfVerifier`], ECVRF-EDWARDS25519-
+//!     SHA512-TAI), so slots cannot be computed offline: only the server
+//!     evaluates it, and every lookup carries one VRF proof per probe.
+//!   - `H_F(label) -> F \ {0}`: the field element stored at a label's slot,
+//!     a plain collision- and preimage-resistant hash ([`HashSuite`]).
 
 use ark_ff::PrimeField;
 use sha2::{Digest, Sha256};
 
-/// The hash functions Aegon's index assignment needs.
-///
-/// A label's slot is found by open addressing: probe `H_bits(0, ℓ),
-/// H_bits(1, ℓ), …` and take the first free slot. `H_F(ℓ)` is the
-/// non-zero field element stored there. In privacy deployments
-/// `H_bits` is VRF-backed ([`EcVrfHash`]) so placements cannot be
-/// enumerated offline.
+/// `H_F`: maps a label (or value) to a non-zero field element. Slot
+/// positions (`H_bits`) come from the VRF instead; see [`VrfProver`].
 pub trait HashSuite<F: PrimeField> {
-    /// Maps `(ctr, label)` to `num_vars` bits: the `ctr`-th probe.
-    fn h_bits(ctr: u64, label: &[u8], num_vars: usize) -> Vec<bool>;
-
     /// Maps `label` to a non-zero field element.
     fn h_f(label: &[u8]) -> F;
 }
 
-/// SHA-256-based deterministic hash suite. Domain-separated by tag bytes so
-/// `H_bits` and `H_F` cannot collide.
+/// SHA-256 `H_F`, reduced into the field.
 pub struct Sha256Hash;
 
-/// Shared implementation for SHA-256-based bit derivation under a
-/// domain tag. Stretches SHA-256 output if `num_vars` exceeds 256
-/// bits by re-hashing with an internal counter, same convention as
-/// the original `h_bits`. Domain separation lives entirely in the
-/// `tag` bytes — `tag` must be a unique constant per call site
-/// (currently only `b"aegon.h_bits"`).
-fn sha256_bits_with_tag(tag: &[u8], ctr: u64, label: &[u8], num_vars: usize) -> Vec<bool> {
-    let mut bits = Vec::with_capacity(num_vars);
-    let mut counter: u32 = 0;
-    while bits.len() < num_vars {
-        let mut h = Sha256::new();
-        h.update(tag);
-        h.update(ctr.to_le_bytes());
-        h.update(counter.to_le_bytes());
-        h.update((label.len() as u64).to_le_bytes());
-        h.update(label);
-        let digest = h.finalize();
-        for byte in digest.iter() {
-            for bit in 0..8 {
-                if bits.len() == num_vars {
-                    return bits;
-                }
-                bits.push((byte >> bit) & 1 == 1);
-            }
-        }
-        counter += 1;
-    }
-    bits
-}
-
 impl<F: PrimeField> HashSuite<F> for Sha256Hash {
-    fn h_bits(ctr: u64, label: &[u8], num_vars: usize) -> Vec<bool> {
-        sha256_bits_with_tag(b"aegon.h_bits", ctr, label, num_vars)
-    }
-
     fn h_f(label: &[u8]) -> F {
         // Reduce SHA-256 output mod p; rehash on the (negligibly probable) zero
         // case so the post-condition `H_F(label) != 0` holds without leaking
@@ -161,10 +111,6 @@ pub fn bool_index_to_point<F: PrimeField>(bits: &[bool]) -> Vec<F> {
 //   3. `VrfProver` / `VrfVerifier` — keyed wrappers that hold the
 //      private / public key and return (bits, proof_bytes) or
 //      (verified bits) respectively.
-//
-// `EcVrfHash` is the static-method `HashSuite` shim. It computes the
-// same bits as `VrfProver`, but cannot surface proofs because the trait
-// signature is static.
 
 /// Length of an ECVRF proof on the wire (RFC 9381, P-256/Ed25519 = 80 B).
 pub const VRF_PROOF_BYTES: usize = aegon_crypto::ecvrf::PROOF_LENGTH;
@@ -175,7 +121,7 @@ pub const VRF_PUBLIC_KEY_BYTES: usize = 32;
 /// for `(domain_tag, ctr, label)`. Format: `tag || ctr_le8 ||
 /// label_len_le8 || label`. The tag is the layer's domain-separation
 /// string and must match between prover and verifier.
-/// Stable across `EcVrfHash`, `VrfProver`, and `VrfVerifier`; changing
+/// Shared by `VrfProver` and `VrfVerifier`; changing
 /// the encoding here is a wire-format break, so it is documented and
 /// unit-tested.
 fn vrf_alpha_with_tag(tag: &[u8], ctr: u64, label: &[u8]) -> Vec<u8> {
@@ -208,25 +154,14 @@ fn output_to_bits(out_bytes: &[u8], num_vars: usize) -> Vec<bool> {
     bits
 }
 
-/// Configuration controlling where `EcVrfHash`'s server-side VRF
-/// private key comes from. The lookup is performed once per process
-/// (on first `vrf_secret_key()` call) and cached in a `OnceLock`.
+/// Where [`VrfProver::from_env`] reads the server's slot-VRF key:
+///   1. `AEGON_VRF_SEED`: 64 hex chars of a 32-byte Ed25519 seed (e.g. fed
+///      by a KMS at process start);
+///   2. `AEGON_VRF_KEY_PATH`: a 32-byte seed file; created with a fresh
+///      random seed (mode 0600) if it does not exist.
 ///
-/// Priority order:
-///   1. `AEGON_VRF_SEED` env var — 64 hex chars of a 32-byte Ed25519 seed.
-///   2. `AEGON_VRF_KEY_PATH` env var — path to a 32-byte sealed seed
-///      file; if the path does not exist, a fresh seed is generated
-///      via `OsRng` and persisted there with mode `0600`.
-///   3. The hard-coded benchmark seed `BENCH_VRF_SEED` — used only by
-///      tests and microbenches, never by a production binary.
-///
-/// Production deployments should set either `AEGON_VRF_SEED` (when an
-/// out-of-band key-management system, HSM, or KMS feeds the seed at
-/// process start) or `AEGON_VRF_KEY_PATH` (for self-managed sealed
-/// storage on the server host). The pubkey is derived
-/// deterministically from the secret and exposed via
-/// `EcVrfHash::public_key()` so it can be packaged with the SRS or
-/// served via a `/vrf-pubkey` endpoint to clients.
+/// Every shard of one sharded deployment uses the same key (they share
+/// public parameters); it must differ from the shard-routing VRF key.
 pub mod vrf_key_source {
     /// Env var name for the 32-byte hex-encoded seed.
     pub const SEED_HEX_ENV: &str = "AEGON_VRF_SEED";
@@ -234,9 +169,8 @@ pub mod vrf_key_source {
     pub const KEY_PATH_ENV: &str = "AEGON_VRF_KEY_PATH";
 }
 
-/// Hard-coded VRF seed used by benches and unit tests when neither
-/// env var is set. Never use in production — it's published in this
-/// source file.
+/// Published VRF seed for tests and benchmarks
+/// ([`VrfProver::insecure_fixed`]). Never use it in production.
 pub const BENCH_VRF_SEED: [u8; 32] = *b"aegon-bench-ecvrf-edwards25519!\0";
 
 fn load_seed_from_env() -> Option<[u8; 32]> {
@@ -295,37 +229,26 @@ fn load_or_create_seed_file(path: &str) -> [u8; 32] {
     buf
 }
 
-/// Lazily-initialized per-process VRF private key for `EcVrfHash`.
-/// Initialized on first call from the configured key source.
-fn vrf_secret_key() -> &'static aegon_crypto::ecvrf::VRFPrivateKey {
-    use aegon_crypto::ecvrf::VRFPrivateKey;
-    use std::sync::OnceLock;
-    static KEY: OnceLock<VRFPrivateKey> = OnceLock::new();
-    KEY.get_or_init(|| {
-        let seed = load_seed_from_env().unwrap_or(BENCH_VRF_SEED);
-        VRFPrivateKey::try_from(seed.as_slice()).expect("32-byte seed is a valid Ed25519 secret")
-    })
-}
-
 // ---------------------------------------------------------------------------
 // Keyed prover / verifier API.
 // ---------------------------------------------------------------------------
 
-/// Server-side VRF prover. Holds an Ed25519 private key, exposes the
-/// matching public key, and produces `(bits, proof)` for every
-/// `(ctr, label)` it's asked about.
-///
-/// A `VrfProver` is created once per server process,
-/// typically by:
-///   - `VrfProver::from_env()`     — read from env / file per
-///     `vrf_key_source` priority order, generate-and-persist a fresh
-///     key when neither is set;
-///   - `VrfProver::from_seed(&[u8; 32])` — explicit injection for
-///     deterministic testing.
+/// Server side of the slot VRF: computes `H_bits(ctr, label)` with or
+/// without a proof. Build it with [`Self::from_env`] (production) or
+/// [`Self::from_seed`]; [`Self::insecure_fixed`] is for tests and
+/// benchmarks.
 #[derive(Clone)]
 pub struct VrfProver {
     sk: aegon_crypto::ecvrf::VRFPrivateKey,
     pk: aegon_crypto::ecvrf::VRFPublicKey,
+}
+
+impl core::fmt::Debug for VrfProver {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("VrfProver")
+            .field("pk", &hex::encode(self.pk.as_bytes()))
+            .finish_non_exhaustive()
+    }
 }
 
 impl VrfProver {
@@ -337,12 +260,21 @@ impl VrfProver {
         Self { sk, pk }
     }
 
-    /// Build a prover using the same priority order as
-    /// `EcVrfHash::public_key()` — env var, then key-file, then
-    /// `BENCH_VRF_SEED`.
-    pub fn from_env() -> Self {
-        let seed = load_seed_from_env().unwrap_or(BENCH_VRF_SEED);
-        Self::from_seed(&seed)
+    /// The key configured in the environment (see [`vrf_key_source`]), or
+    /// `None` if neither variable is set.
+    pub fn from_env() -> Option<Self> {
+        load_seed_from_env().map(|seed| Self::from_seed(&seed))
+    }
+
+    /// The published test key [`BENCH_VRF_SEED`]: anyone can compute
+    /// slots under it. Tests and benchmarks only.
+    pub fn insecure_fixed() -> Self {
+        Self::from_seed(&BENCH_VRF_SEED)
+    }
+
+    /// The matching verifier, for clients.
+    pub fn verifier(&self) -> VrfVerifier {
+        VrfVerifier::new(self.pk.clone())
     }
 
     /// Public key paired with this prover. Ship to clients via the
@@ -381,8 +313,8 @@ impl VrfProver {
         (bits, proof.to_bytes())
     }
 
-    /// Bits-only variant of `prove_h_bits` — used by the legacy single-
-    /// layer code paths when the proof would be discarded.
+    /// `H_bits(ctr, label)` without a proof (one scalar multiplication
+    /// instead of three), for slot assignment at publish time.
     pub fn evaluate_h_bits(&self, ctr: u64, label: &[u8], num_vars: usize) -> Vec<bool> {
         self.evaluate_with_tag(b"aegon.h_bits", ctr, label, num_vars)
     }
@@ -401,7 +333,7 @@ impl VrfProver {
 /// Errors surface as `VrfVerifyError` so the trail-walking code in
 /// `verify_lookup_label` etc. can attribute a verification failure
 /// to a specific probe index.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VrfVerifier {
     pk: aegon_crypto::ecvrf::VRFPublicKey,
 }
@@ -442,6 +374,16 @@ impl VrfVerifier {
         Self { pk }
     }
 
+    /// The public key, compressed (32 bytes).
+    pub fn public_key_bytes(&self) -> [u8; VRF_PUBLIC_KEY_BYTES] {
+        *self.pk.as_bytes()
+    }
+
+    /// The verifier for [`VrfProver::insecure_fixed`].
+    pub fn insecure_fixed() -> Self {
+        VrfProver::insecure_fixed().verifier()
+    }
+
     /// Verify `proof` against `(ctr, label)` under the embedded public
     /// key and recover the first `num_vars` bits of the VRF output.
     /// On verification failure the returned `Err` carries the reason
@@ -478,85 +420,9 @@ impl VrfVerifier {
     }
 }
 
-/// ECVRF-EDWARDS25519-SHA512-TAI (RFC 9381) instantiation of
-/// `HashSuite` for the static call sites (benchmarks, the existing
-/// in-process flow). Computes the same bits as a `VrfProver` would,
-/// but drops the proof on the floor because the `HashSuite` trait is
-/// stateless. To surface proofs to the wire, replace call sites with
-/// `VrfProver::prove_h_bits` and the matching
-/// `VrfVerifier::verify_h_bits`.
-///
-/// `H_F(label) -> F\{0}` keeps the SHA-256 instantiation: the paper
-/// only requires `H_F` to be collision-resistant and preimage-
-/// resistant (no verifiability), so reusing `Sha256Hash::h_f` keeps
-/// the field embedding identical between the two suites.
-pub struct EcVrfHash;
-
-impl EcVrfHash {
-    /// The public key paired with the server-side private key
-    /// `EcVrfHash::h_bits` is currently using. Ship this to clients
-    /// alongside the SRS so they can build a `VrfVerifier`.
-    pub fn public_key() -> aegon_crypto::ecvrf::VRFPublicKey {
-        aegon_crypto::ecvrf::VRFPublicKey::from(vrf_secret_key())
-    }
-
-    /// Convenience: produce both the bits and the VRF proof for
-    /// `(ctr, label)`, using the per-process key. Equivalent to
-    /// `VrfProver::from_env().prove_h_bits(...)` but reuses the
-    /// process-wide `OnceLock` key.
-    pub fn prove_h_bits(
-        ctr: u64,
-        label: &[u8],
-        num_vars: usize,
-    ) -> (Vec<bool>, [u8; VRF_PROOF_BYTES]) {
-        Self::prove_with_tag(b"aegon.h_bits", ctr, label, num_vars)
-    }
-
-    fn prove_with_tag(
-        tag: &[u8],
-        ctr: u64,
-        label: &[u8],
-        num_vars: usize,
-    ) -> (Vec<bool>, [u8; VRF_PROOF_BYTES]) {
-        use aegon_crypto::ecvrf::Output;
-        let alpha = vrf_alpha_with_tag(tag, ctr, label);
-        let proof = vrf_secret_key().prove(&alpha);
-        let output = Output::from(&proof);
-        let bits = output_to_bits(&output.to_bytes(), num_vars);
-        (bits, proof.to_bytes())
-    }
-
-    /// Bits-only variant of `prove_with_tag` — `evaluate` runs one
-    /// scalar mul vs `prove`'s three plus a Fiat-Shamir hash. The
-    /// VRF output is bit-identical (both derive from the same
-    /// `gamma = h_point * sk`), so any caller that discards the
-    /// proof can use this directly.
-    fn evaluate_with_tag(tag: &[u8], ctr: u64, label: &[u8], num_vars: usize) -> Vec<bool> {
-        let alpha = vrf_alpha_with_tag(tag, ctr, label);
-        let output = vrf_secret_key().evaluate(&alpha);
-        output_to_bits(&output.to_bytes(), num_vars)
-    }
-}
-
-impl<F: PrimeField> HashSuite<F> for EcVrfHash {
-    fn h_bits(ctr: u64, label: &[u8], num_vars: usize) -> Vec<bool> {
-        // The trait signature returns bits only — no caller of
-        // `h_bits` can use the proof, so skipping it (one scalar mul
-        // vs three plus a Fiat-Shamir hash) is pure win. Call sites
-        // that need the proof use `VrfProver::prove_h_bits` or
-        // `EcVrfHash::prove_h_bits` directly.
-        Self::evaluate_with_tag(b"aegon.h_bits", ctr, label, num_vars)
-    }
-
-    fn h_f(label: &[u8]) -> F {
-        <Sha256Hash as HashSuite<F>>::h_f(label)
-    }
-}
-
 #[cfg(test)]
 mod ecvrf_tests {
     use super::*;
-    use ark_bn254::Fr;
 
     #[test]
     fn alpha_is_stable() {
@@ -628,19 +494,5 @@ mod ecvrf_tests {
         // Same proof, different label — must reject.
         let res = verifier.verify_h_bits(0, b"eve", &proof, 27);
         assert!(matches!(res, Err(VrfVerifyError::InvalidProof(_))));
-    }
-
-    #[test]
-    fn ecvrf_hash_matches_prover() {
-        // EcVrfHash::h_bits and VrfProver::prove_h_bits with the same
-        // seed must produce identical bits — this is the invariant
-        // that lets us refactor static call sites to surface proofs
-        // without changing the bits they see.
-        let prover = VrfProver::from_seed(&BENCH_VRF_SEED);
-        for ctr in 0u64..3 {
-            let bits_static = <EcVrfHash as HashSuite<Fr>>::h_bits(ctr, b"frank", 27);
-            let (bits_keyed, _proof) = prover.prove_h_bits(ctr, b"frank", 27);
-            assert_eq!(bits_static, bits_keyed);
-        }
     }
 }

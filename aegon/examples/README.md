@@ -5,7 +5,7 @@ Runnable programs. Run every command from the repository root.
 | Example | What it shows |
 | :--- | :--- |
 | [`dictionary`](dictionary.rs) | One dictionary in private mode across three epochs: lookups, a consistency proof, per-epoch audits, and a fast-forward (IVC) audit. |
-| [`ecvrf_e2e`](ecvrf_e2e.rs), [`ecvrf_smoke`](ecvrf_smoke.rs), [`ecvrf_bench`](ecvrf_bench.rs) | ECVRF key setup, proof checks, and a micro-benchmark. |
+| [`ecvrf_e2e`](ecvrf_e2e.rs) | The slot VRF on its own: key setup, proofs, and rejection of tampered proofs. |
 
 ## One dictionary on one machine
 

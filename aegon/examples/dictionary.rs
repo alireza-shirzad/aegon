@@ -22,6 +22,7 @@ use aegon::ivc::prover::{IvcAuditParams, IvcAuditProver};
 use aegon::ivc::verifier::{initial_state, verify_ivc_audit};
 use aegon::{
     presets, verify_consistency, verify_invariance, verify_lookup, Aegon, AuditState, Sha256Hash,
+    VrfProver,
 };
 use aegon_crypto::pcs::kzhk::KZHK;
 use ark_bn254::Bn254;
@@ -31,9 +32,11 @@ use rand_chacha::ChaCha20Rng;
 type Pcs = KZHK<Bn254>;
 
 fn main() {
-    // 2^12 slots, KZH-k with k = 3, hiding. The Poseidon audit transcript
-    // is what lets the IVC circuit recompute the audit's challenges.
-    let config = presets::kzh::<Bn254>(12, 3, true).with_audit_fs(poseidon_audit_fs());
+    // 2^12 slots, KZH-k with k = 3, hiding. Labels are placed by the slot
+    // VRF (here the published test key). The Poseidon audit transcript is
+    // what lets the IVC circuit recompute the audit's challenges.
+    let config = presets::kzh::<Bn254>(12, 3, true, VrfProver::insecure_fixed())
+        .with_audit_fs(poseidon_audit_fs());
     let mut rng = ChaCha20Rng::from_entropy();
     let mut server: Aegon<Bn254, Pcs, Sha256Hash> = Aegon::setup(&mut rng, &config).expect("setup");
     let ctx = server.verifier_context();

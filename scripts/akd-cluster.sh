@@ -36,7 +36,9 @@
 #
 # Aegon shards are hiding. With MASKING=local each shard draws masking
 # packages from a masking server on its own VM (MASKING_PRODUCERS threads);
-# with MASKING=none it builds them itself.
+# with MASKING=none it builds them itself. `start` gives all Aegon shards one
+# fresh slot-VRF key (AEGON_VRF_SEED); `run` reads its public key from shard 0
+# and passes it to kd_bench.
 
 set -euo pipefail
 
@@ -193,6 +195,9 @@ start_server_cmd() {
 
 cmd_start() {
   local pids=()
+  # One slot-VRF key for every Aegon shard of the deployment.
+  local slot_vrf_seed
+  slot_vrf_seed="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
   for i in $(seq 0 $((N_SHARDS - 1))); do
     (
       set -e
@@ -219,7 +224,7 @@ cmd_start() {
           set -e
           pkill -x kd_shard_server || true
           sleep 1
-          export AEGON_SRS_CACHE=\$HOME/srs RUST_MIN_STACK=67108864
+          export AEGON_SRS_CACHE=\$HOME/srs RUST_MIN_STACK=67108864 AEGON_VRF_SEED=$slot_vrf_seed
           pkill -x aegon_masking_s || true
           $(local_masking_cmd)
           $(start_server_cmd --dict aegon --log-capacity "$SHARD_LOG_CAPACITY" $(kzh_k_arg) --ivc "$IVC" --masking-control "0.0.0.0:$CONTROL_PORT" $(masking_servers_arg))
@@ -247,7 +252,10 @@ cmd_run() {
   shards="$(shard_addrs)"
   args="$(printf '%q ' "$@")"
   if [[ "$DICT" == aegon ]]; then
-    extra="--ivc $IVC --masking-controls $(control_addrs) $(kzh_k_arg)"
+    local pk
+    pk="$(remote "$(shard_name 0)" "grep -o 'slot VRF key [0-9a-f]*' shard.log" | awk '{print $4}')"
+    [[ -n "$pk" ]] || { echo "no slot VRF key in shard 0's log; run start first" >&2; exit 1; }
+    extra="--ivc $IVC --slot-vrf-pk $pk --masking-controls $(control_addrs) $(kzh_k_arg)"
   fi
   log "starting kd_bench ($RUN) against $N_SHARDS shards"
   # Only kd_bench itself goes to the background (a backgrounded `a && b`

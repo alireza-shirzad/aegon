@@ -55,7 +55,7 @@ pub use config::{
 pub use consistency::verify_consistency;
 pub use error::AegonError;
 pub use hash::{
-    EcVrfHash, HashSuite, Sha256Hash, VrfProver, VrfVerifier, VrfVerifyError, BENCH_VRF_SEED,
+    vrf_key_source, HashSuite, Sha256Hash, VrfProver, VrfVerifier, VrfVerifyError, BENCH_VRF_SEED,
     VRF_PROOF_BYTES, VRF_PUBLIC_KEY_BYTES,
 };
 pub use presets::optimal_kzh_k;

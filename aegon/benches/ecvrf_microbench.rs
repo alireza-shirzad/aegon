@@ -3,13 +3,12 @@
 // This source code is licensed under the MIT license found in the
 // LICENSE file in the root directory of this source tree.
 
-//! Microbench for the ECVRF prove/verify path used by `EcVrfHash`.
+//! Microbench for the slot-VRF prove/verify path (`H_bits`).
 //!
 //! What this measures: per-call cost of
 //!
 //!   * `VrfProver::prove_h_bits(ctr, label, num_vars)`
 //!   * `VrfVerifier::verify_h_bits(ctr, label, &proof, num_vars)`
-//!   * `Sha256Hash::h_bits(ctr, label, num_vars)`  — non-VRF baseline
 //!
 //! across a few representative `num_vars` (== `shard_log_capacity`):
 //! 10 (toy), 16 (publish-sweep default), 22 (rss_probe), 27 (large
@@ -18,11 +17,8 @@
 //! be flat for prove/verify and ~linear in `num_vars` only via the
 //! tail bit-extract.
 //!
-//! Per-call wall-clock cost is what dominates the cluster benches'
-//! publish/lookup latency once we flipped from `Sha256Hash` to
-//! `EcVrfHash` — track this in CI so a future ed25519-dalek bump
-//! that regresses prove time gets caught here, not in a one-off
-//! re-run of the cluster harness.
+//! Every lookup pays one prove (server) and one verify (client) per
+//! probed slot, and every new label one evaluation at publish time.
 //!
 //! ## Running
 //!
@@ -38,8 +34,7 @@
 
 use std::sync::OnceLock;
 
-use aegon::{HashSuite, Sha256Hash, VrfProver, VrfVerifier, BENCH_VRF_SEED};
-use ark_bn254::Fr;
+use aegon::{VrfProver, VrfVerifier, BENCH_VRF_SEED};
 
 const DEFAULT_NUM_VARS: &[usize] = &[10, 16, 22, 27];
 const LABEL: &[u8] = b"aegon-microbench-label-fixed";
@@ -89,14 +84,6 @@ fn vrf_verify(bencher: divan::Bencher, nv: usize) {
         let bits = v
             .verify_h_bits(CTR, LABEL, &proof, nv)
             .expect("proof verifies");
-        divan::black_box(bits)
-    });
-}
-
-#[divan::bench(args = num_vars().to_vec(), sample_count = 50)]
-fn sha256_h_bits(bencher: divan::Bencher, nv: usize) {
-    bencher.bench_local(|| {
-        let bits = <Sha256Hash as HashSuite<Fr>>::h_bits(CTR, LABEL, nv);
         divan::black_box(bits)
     });
 }

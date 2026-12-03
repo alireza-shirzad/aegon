@@ -15,6 +15,7 @@
 //! `VerifierContext` the server hands out via `verifier_context()`.
 
 use aegon::presets;
+use aegon::VrfProver;
 use aegon::{
     verify_consistency, verify_invariance, verify_lookup, Aegon, AegonConfig, AuditState,
     Sha256Hash, VerifierContext,
@@ -32,7 +33,7 @@ const KZH_K: usize = 2;
 const PRIVATE: bool = false;
 
 fn config() -> AegonConfig<Bn254, Pcs> {
-    presets::kzh::<Bn254>(LOG_CAPACITY, KZH_K, PRIVATE)
+    presets::kzh::<Bn254>(LOG_CAPACITY, KZH_K, PRIVATE, VrfProver::insecure_fixed())
 }
 
 fn fresh_aegon() -> AegonKzh {
@@ -42,7 +43,11 @@ fn fresh_aegon() -> AegonKzh {
 
 fn fresh_private_aegon() -> AegonKzh {
     let mut rng = ChaCha20Rng::seed_from_u64(0xA56505);
-    AegonKzh::setup(&mut rng, &presets::kzh::<Bn254>(LOG_CAPACITY, KZH_K, true)).expect("setup")
+    AegonKzh::setup(
+        &mut rng,
+        &presets::kzh::<Bn254>(LOG_CAPACITY, KZH_K, true, VrfProver::insecure_fixed()),
+    )
+    .expect("setup")
 }
 
 // --------------------------------------------------------------------
@@ -65,10 +70,10 @@ fn private_flag_is_threaded_into_kzh_zk() {
     // The kzh preset must propagate `private` into the backend's
     // own zk flag — otherwise Aegon::init's runtime cross-check
     // would refuse to start.
-    let c_public = presets::kzh::<Bn254>(LOG_CAPACITY, KZH_K, false);
+    let c_public = presets::kzh::<Bn254>(LOG_CAPACITY, KZH_K, false, VrfProver::insecure_fixed());
     assert!(!c_public.private);
 
-    let c_private = presets::kzh::<Bn254>(LOG_CAPACITY, KZH_K, true);
+    let c_private = presets::kzh::<Bn254>(LOG_CAPACITY, KZH_K, true, VrfProver::insecure_fixed());
     assert!(c_private.private);
 }
 
@@ -82,6 +87,7 @@ fn init_rejects_inconsistent_private_flag() {
         LOG_CAPACITY,
         true,                          // user says: private
         KZHKConfig::new(KZH_K, false), // PCS says: non-zk
+        VrfProver::insecure_fixed(),
     );
     let mut rng = ChaCha20Rng::seed_from_u64(0xDEADBEEF);
     let result = AegonKzh::setup(&mut rng, &bad);
@@ -477,4 +483,129 @@ fn consistency_proof_unknown_epoch_errors() {
         .expect("e1");
     let result = server.consistency_proof(&b"alice".to_vec(), 999);
     assert!(matches!(result, Err(aegon::AegonError::InvalidEpoch(_))));
+}
+
+// --------------------------------------------------------------------
+// Slot VRF (H_bits)
+// --------------------------------------------------------------------
+
+/// A crowded dictionary (40 labels in 64 slots, most in one batch) forces
+/// long probe walks, including slots taken earlier in the same batch;
+/// every lookup still verifies, with one VRF proof per probe.
+#[test]
+fn crowded_dictionary_lookups_verify() {
+    let mut server = fresh_aegon();
+    let labels: Vec<Vec<u8>> = (0..40).map(|i| format!("user-{i}").into_bytes()).collect();
+    let value = |l: &Vec<u8>| [l.as_slice(), b"-key"].concat();
+    server
+        .publish(
+            &labels[..30]
+                .iter()
+                .map(|l| (l.clone(), value(l)))
+                .collect::<Vec<_>>(),
+        )
+        .expect("publish 30");
+    let c = server
+        .publish(
+            &labels[30..]
+                .iter()
+                .map(|l| (l.clone(), value(l)))
+                .collect::<Vec<_>>(),
+        )
+        .expect("publish 10");
+    let ctx = server.verifier_context();
+    let mut max_ctr0 = 0;
+    for l in &labels {
+        let proof = server.lookup(l).expect("lookup");
+        assert_eq!(proof.vrf_proofs.len(), proof.probes.len());
+        max_ctr0 = max_ctr0.max(proof.ctr0);
+        assert!(
+            verify_lookup::<Bn254, Pcs, Sha256Hash>(&ctx, &c, l, &value(l), &proof).unwrap(),
+            "{l:?}"
+        );
+        assert_eq!(
+            server.find_label_slot(l).map(|(_, ctr)| ctr),
+            Some(proof.ctr0)
+        );
+    }
+    assert!(max_ctr0 > 0, "no label needed a second probe");
+}
+
+#[test]
+fn lookup_rejects_tampered_slot_vrf_proof() {
+    let mut server = fresh_aegon();
+    let label = b"alice".to_vec();
+    let c = server
+        .publish(&[(label.clone(), b"a1".to_vec())])
+        .expect("publish");
+    let mut proof = server.lookup(&label).expect("lookup");
+    proof.vrf_proofs[0][40] ^= 1;
+    let result = verify_lookup::<Bn254, Pcs, Sha256Hash>(
+        &server.verifier_context(),
+        &c,
+        &label,
+        &b"a1".to_vec(),
+        &proof,
+    );
+    assert!(matches!(result, Err(aegon::AegonError::Verification(_))));
+}
+
+/// A client holding another server's VRF key rejects the proofs.
+#[test]
+fn lookup_rejects_other_slot_vrf_key() {
+    let mut server = fresh_aegon();
+    let label = b"alice".to_vec();
+    let c = server
+        .publish(&[(label.clone(), b"a1".to_vec())])
+        .expect("publish");
+    let proof = server.lookup(&label).expect("lookup");
+    let mut ctx = server.verifier_context();
+    ctx.slot_vrf = VrfProver::from_seed(&[7u8; 32]).verifier();
+    let result = verify_lookup::<Bn254, Pcs, Sha256Hash>(&ctx, &c, &label, &b"a1".to_vec(), &proof);
+    assert!(matches!(result, Err(aegon::AegonError::Verification(_))));
+}
+
+/// Where a label lands depends on the secret key: the same labels under
+/// two keys take different slots.
+#[test]
+fn slots_depend_on_the_slot_vrf_key() {
+    let labels: Vec<(Vec<u8>, Vec<u8>)> = (0..8)
+        .map(|i| (format!("user-{i}").into_bytes(), b"v".to_vec()))
+        .collect();
+    let mut slots = Vec::new();
+    for seed in [[1u8; 32], [2u8; 32]] {
+        let mut rng = ChaCha20Rng::seed_from_u64(1);
+        let config =
+            presets::kzh::<Bn254>(LOG_CAPACITY, KZH_K, PRIVATE, VrfProver::from_seed(&seed));
+        let mut server = AegonKzh::setup(&mut rng, &config).expect("setup");
+        server.publish(&labels).expect("publish");
+        slots.push(
+            labels
+                .iter()
+                .map(|(l, _)| server.find_label_slot(l).expect("placed").0)
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert_ne!(slots[0], slots[1]);
+}
+
+#[test]
+fn consistency_rejects_tampered_slot_vrf_proof() {
+    let mut server = fresh_aegon();
+    let label = b"alice".to_vec();
+    let s0 = server
+        .publish(&[(label.clone(), b"a1".to_vec())])
+        .expect("e1");
+    let s1 = server
+        .publish(&[(b"bob".to_vec(), b"b1".to_vec())])
+        .expect("e2");
+    let ctr0 = server.lookup(&label).expect("lookup").ctr0;
+    let mut proof = server.consistency_proof(&label, s0.epoch).expect("proof");
+    let ctx = server.verifier_context();
+    assert!(
+        verify_consistency::<Bn254, Pcs, Sha256Hash>(&ctx, &s0, &s1, &label, ctr0, &proof).unwrap()
+    );
+    proof.vrf_proofs[ctr0 as usize][40] ^= 1;
+    let result = verify_consistency::<Bn254, Pcs, Sha256Hash>(&ctx, &s0, &s1, &label, ctr0, &proof);
+    assert!(matches!(result, Err(aegon::AegonError::Verification(_))));
 }
