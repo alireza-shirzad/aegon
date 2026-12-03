@@ -30,7 +30,7 @@ The JSON schema of `bench-results/akd-mysql/*.json` (nothing removed), plus:
 | `audit_verify_ns` | auditor verification of one epoch, on one thread (AKD's verifier would otherwise use every core) |
 | `shard_server_{value,history}_ns` | sharded: the shard's own proving time |
 | `shard_overhead_bytes`, `akd_*_proof_bytes` | sharded: bytes added by sharding, and the directory's own proofs (named for AKD; IronDict's for IronDict) |
-| `audit_epoch_updates`, `audit_shards_changed` | size of the audited epoch |
+| `audit_epoch_updates`, `audit_shards` | size of the audited epoch |
 | `verify_ok`, `audit_verify_ok` | every proof is checked |
 
 Legacy fields keep their original meaning: `client_lookup_*_ns` is the

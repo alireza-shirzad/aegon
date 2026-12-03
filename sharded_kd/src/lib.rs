@@ -15,14 +15,14 @@
 //!   show different clients the same label in different shards.
 //! - **Commitment.** Each epoch the server posts
 //!   `VC.Commit(leaf_0, …, leaf_{η-1})` with `leaf_j = H(j, C_j)`, where `C_j`
-//!   is shard `j`'s own commitment (which carries its own epoch, since shards
-//!   that receive no updates do not advance).
+//!   is shard `j`'s own commitment. Every shard advances one epoch per
+//!   global epoch, whether or not it received updates.
 //! - **Queries.** A lookup or history proof is the routing proof, the VC
 //!   opening of `leaf_j` at every epoch the inner proof needs, and shard `j`'s
 //!   own proof.
 //! - **Audit.** The auditor receives every shard commitment of the new epoch,
-//!   recomputes the VC, and verifies the inner audit proof of each shard that
-//!   changed. Its cost is the sum of the shards' audits plus `O(η)`.
+//!   recomputes the VC, and verifies every shard's inner audit proof. Its
+//!   cost is the sum of the shards' audits plus `O(η)`.
 //! - **Fast-forward** (directories implementing
 //!   [`FastForwardScheme`], e.g. Aegon): every shard keeps its own chain
 //!   (its own Fiat-Shamir challenges and IVC), and a client checks only its

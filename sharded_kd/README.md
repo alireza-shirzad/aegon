@@ -10,12 +10,12 @@ shard commitment   C_j = the directory's own commitment, carrying its epoch
 leaf               leaf_j = "sharded_kd.leaf.v1" ‖ j ‖ C_j
 posted per epoch   (g, SHA256("sharded_kd.top.v1" ‖ g ‖ VC(leaf_0..leaf_{η-1})))
 lookup proof       VRF proof + C_j + VC root + VC opening of leaf_j + the shard's own proof
-audit of g → g+1   all C_j at g+1 + the shard's own audit proof for each shard that changed
+audit of g → g+1   all C_j at g+1 + each shard's own audit proof
 ```
 
-Shards that receive no updates in an epoch keep their commitment (and epoch).
-An epoch with no updates at all keeps the vector commitment and gets a new
-posted digest.
+Every shard advances one epoch per global epoch, including shards that
+receive no updates (they publish an empty batch), so shard epoch and global
+epoch move in lockstep.
 
 **Soundness** reduces to the inner directory's: VRF uniqueness pins each label
 to one shard, position binding of the VC pins each shard's commitment, and

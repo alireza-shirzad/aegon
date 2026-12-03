@@ -116,17 +116,14 @@ async fn end_to_end_for_several_shard_counts() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn shards_without_updates_do_not_advance() {
+async fn every_shard_advances_every_epoch() {
     let dir = build(8).await;
-    // One label touches exactly one shard.
+    // One label touches one shard; all eight advance.
     dir.publish(vec![(label(1), value(1, 0))]).await.unwrap();
     let cs = dir.commitments_at(1).await.unwrap();
-    let j = dir.shard_of(&label(1)) as usize;
-    for (k, c) in cs.iter().enumerate() {
-        assert_eq!(ToyScheme::commitment_epoch(c), (k == j) as u64);
-    }
-    // The audit carries exactly one inner proof.
-    assert_eq!(dir.audit(0).await.unwrap().inner.len(), 1);
+    assert!(cs.iter().all(|c| ToyScheme::commitment_epoch(c) == 1));
+    // The audit carries one inner proof per shard.
+    assert_eq!(dir.audit(0).await.unwrap().inner.len(), 8);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -267,7 +264,7 @@ async fn tampered_audits_rejected() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn empty_epochs_keep_the_root_and_change_the_digest() {
+async fn empty_epochs_advance_every_shard() {
     let dir = build(4).await;
     let params = dir.params();
     let genesis = dir.top().await;
@@ -291,31 +288,26 @@ async fn empty_epochs_keep_the_root_and_change_the_digest() {
         "digest must bind the epoch"
     );
 
-    // Same shard commitments, same vector commitment underneath.
+    // Every shard moved to epoch 3, so the vector commitment changed.
+    let cs = dir.commitments_at(3).await.unwrap();
+    assert!(cs.iter().all(|c| ToyScheme::commitment_epoch(c) == 3));
     let p3 = dir.lookup(&label(3)).await.unwrap();
-    assert_eq!(p1.at.vc_root, p3.at.vc_root);
+    assert_ne!(p1.at.vc_root, p3.at.vc_root);
     assert_eq!(
         params.verify_lookup(&t3, &label(3), &p3).unwrap(),
         value(3, 0)
     );
 
-    // The epoch-1 proof, unchanged, is rejected at epoch 3: it names epoch 1.
+    // The epoch-1 proof is rejected at epoch 3, also relabelled as epoch 3.
     assert!(params.verify_lookup(&t3, &label(3), &p1).is_err());
-    // Relabelled as epoch 3 it verifies, correctly: nothing changed, so the
-    // shard state it proves is the current one.
     let mut q = sharded_kd::ShardedLookupProof::from_wire(&p1.to_wire()).unwrap();
     q.at.global_epoch = 3;
-    params.verify_lookup(&t3, &label(3), &q).unwrap();
-    // Relabelled as an epoch whose root differs (genesis: empty shards), it fails.
-    q.at.global_epoch = 0;
-    assert!(params.verify_lookup(&genesis, &label(3), &q).is_err());
+    assert!(params.verify_lookup(&t3, &label(3), &q).is_err());
 
-    // The auditor accepts empty epochs (no inner proofs, shards unchanged).
+    // The auditor checks every shard's step through the empty epochs.
     for e in 0..3 {
         let proof = dir.audit(e).await.unwrap();
-        if e > 0 {
-            assert!(proof.inner.is_empty());
-        }
+        assert_eq!(proof.inner.len(), 4);
         auditor
             .verify_next(&dir.top_at(e + 1).await.unwrap(), &proof)
             .await

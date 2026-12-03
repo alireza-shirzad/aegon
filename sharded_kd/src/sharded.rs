@@ -37,8 +37,8 @@ fn leaves<S: VkdScheme>(cs: &[S::Commitment]) -> Vec<Vec<u8>> {
 ///
 /// `digest = H("sharded_kd.top.v1" ‖ epoch ‖ vc)` binds the global epoch to
 /// the vector commitment over the shard leaves, so the posted value is
-/// self-describing like an unsharded AKD root. An epoch with no updates keeps
-/// the same vector commitment but gets a new digest.
+/// self-describing like an unsharded AKD root. Every shard advances one epoch
+/// per global epoch, whether or not it received updates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TopCommitment {
     /// Global epoch; advances by one per sharded publish.
@@ -149,8 +149,8 @@ pub struct ShardedAuditProof<S: VkdScheme> {
     pub epoch: u64,
     /// Every shard's commitment at the new epoch.
     pub commitments: Vec<S::Commitment>,
-    /// Inner audit proofs of the shards that changed, by shard index (ascending).
-    pub inner: Vec<(u32, S::AuditProof)>,
+    /// Each shard's inner audit proof, by shard index.
+    pub inner: Vec<S::AuditProof>,
 }
 
 // ------------------------------------------------------------------ server
@@ -173,8 +173,8 @@ struct State<S: VkdScheme, V: VectorCommitment> {
 pub struct PublishReport {
     /// Time to route the batch (one VRF evaluation per label, in parallel).
     pub route_ns: u64,
-    /// Wall time of each shard's publish (`None` if it got no updates).
-    pub shard_ns: Vec<Option<u64>>,
+    /// Wall time of each shard's publish.
+    pub shard_ns: Vec<u64>,
     /// Time to recompute the vector commitment.
     pub vc_ns: u64,
     /// End-to-end time.
@@ -325,11 +325,10 @@ impl<D: VkdServer, R: ShardRouter, V: VectorCommitment> ShardedDirectory<D, R, V
             groups[j as usize].push(u);
         }
 
+        // Every shard publishes, an empty group included: all shards advance
+        // one epoch per global epoch.
         let mut tasks = Vec::new();
         for (j, group) in groups.into_iter().enumerate() {
-            if group.is_empty() {
-                continue;
-            }
             let shard = Arc::clone(&self.shards[j]);
             tasks.push(tokio::spawn(async move {
                 let t = Instant::now();
@@ -340,13 +339,13 @@ impl<D: VkdServer, R: ShardRouter, V: VectorCommitment> ShardedDirectory<D, R, V
 
         let last = st.epochs.last().unwrap();
         let mut commitments = last.commitments.clone();
-        let mut shard_ns = vec![None; self.shards.len()];
+        let mut shard_ns = vec![0; self.shards.len()];
         let mut first_err = None;
         for t in tasks {
             let (j, r, ns) = t
                 .await
                 .map_err(|e| VkdError::Directory(format!("shard task failed: {e}")))?;
-            shard_ns[j] = Some(ns);
+            shard_ns[j] = ns;
             match r {
                 Ok(c) => {
                     let (old, new) = (
@@ -471,23 +470,19 @@ impl<D: VkdServer, R: ShardRouter, V: VectorCommitment> ShardedDirectory<D, R, V
                 prev_epoch + 1
             )));
         };
-        let mut tasks = Vec::new();
-        for j in 0..self.shards.len() {
-            let (a, b) = (&prev.commitments[j], &next.commitments[j]);
-            if D::Scheme::commitment_epoch(a) != D::Scheme::commitment_epoch(b) {
+        let tasks: Vec<_> = (0..self.shards.len())
+            .map(|j| {
                 let shard = Arc::clone(&self.shards[j]);
-                let e = D::Scheme::commitment_epoch(a);
-                tasks.push(tokio::spawn(
-                    async move { (j as u32, shard.audit(e).await) },
-                ));
-            }
-        }
+                let e = D::Scheme::commitment_epoch(&prev.commitments[j]);
+                tokio::spawn(async move { shard.audit(e).await })
+            })
+            .collect();
         let mut inner = Vec::with_capacity(tasks.len());
         for t in tasks {
-            let (j, r) = t
-                .await
-                .map_err(|e| VkdError::Directory(format!("audit task failed: {e}")))?;
-            inner.push((j, r?));
+            inner.push(
+                t.await
+                    .map_err(|e| VkdError::Directory(format!("audit task failed: {e}")))??,
+            );
         }
         Ok(ShardedAuditProof {
             epoch: prev_epoch + 1,
@@ -728,35 +723,21 @@ impl<S: VkdScheme, R: ShardRouter, V: VectorCommitment> ShardedAuditor<S, R, V> 
                 "shard commitments do not match the top commitment",
             ));
         }
-        if !proof.inner.windows(2).all(|w| w[0].0 < w[1].0) {
-            return Err(VkdError::verify("inner audit proofs not sorted by shard"));
+        if proof.inner.len() != self.params.n() {
+            return Err(VkdError::verify("wrong number of inner audit proofs"));
         }
-        let mut inner = proof.inner.iter().peekable();
+        // Every shard advances exactly one epoch per global epoch.
         let mut states = self.states.clone();
-        for j in 0..self.params.n() {
+        for (j, p) in proof.inner.iter().enumerate() {
             let (old, new) = (&self.commitments[j], &proof.commitments[j]);
-            let p = inner.next_if(|(k, _)| *k as usize == j).map(|(_, p)| p);
-            if old.to_wire() == new.to_wire() {
-                if p.is_some() {
-                    return Err(VkdError::verify(format!(
-                        "audit proof for unchanged shard {j}"
-                    )));
-                }
-                continue;
-            }
             if S::commitment_epoch(new) != S::commitment_epoch(old) + 1 {
-                return Err(VkdError::verify(format!("shard {j} skipped an epoch")));
+                return Err(VkdError::verify(format!(
+                    "shard {j} did not advance exactly one epoch"
+                )));
             }
-            let p =
-                p.ok_or_else(|| VkdError::verify(format!("missing audit proof for shard {j}")))?;
             S::verify_audit(&self.params.inner, &mut states[j], old, new, p)
                 .await
                 .map_err(|e| VkdError::verify(format!("shard {j}: {e}")))?;
-        }
-        if inner.next().is_some() {
-            return Err(VkdError::verify(
-                "audit proof for a shard index out of range",
-            ));
         }
         self.epoch = next.epoch;
         self.commitments = proof.commitments.clone();
@@ -896,8 +877,8 @@ impl<S: VkdScheme> Wire for ShardedAuditProof<S> {
             w.bytes(&c.to_wire());
         }
         w.u32(self.inner.len() as u32);
-        for (j, p) in &self.inner {
-            w.u32(*j).bytes(&p.to_wire());
+        for p in &self.inner {
+            w.bytes(&p.to_wire());
         }
         w.0
     }
@@ -910,7 +891,7 @@ impl<S: VkdScheme> Wire for ShardedAuditProof<S> {
             .collect::<Result<_>>()?;
         let k = r.u32()?;
         let inner = (0..k)
-            .map(|_| Ok((r.u32()?, S::AuditProof::from_wire(r.bytes()?)?)))
+            .map(|_| S::AuditProof::from_wire(r.bytes()?))
             .collect::<Result<_>>()?;
         r.finish()?;
         Ok(Self {

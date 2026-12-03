@@ -380,7 +380,7 @@ impl<S: BenchScheme> ShardedTarget<S> {
         let (top, r) = self.dir.publish_with_report(batch).await.expect("publish");
         self.board.push(top);
         self.follow(top).await;
-        let max_shard = r.shard_ns.iter().flatten().max().copied().unwrap_or(0);
+        let max_shard = r.shard_ns.iter().max().copied().unwrap_or(0);
         PublishTiming {
             total_ms: r.total_ns as f64 / 1e6,
             route_ms: r.route_ns as f64 / 1e6,
@@ -450,11 +450,12 @@ impl<S: BenchScheme> ShardedTarget<S> {
         s.audit_invariance_ns = p
             .inner
             .iter()
-            .filter_map(|(j, _)| dir.shard(*j as usize).last_server_ns())
+            .enumerate()
+            .filter_map(|(j, _)| dir.shard(j).last_server_ns())
             .max()
             .unwrap_or(0);
         s.audit_proof_bytes = p.to_wire().len() as u64;
-        s.audit_shards_changed = p.inner.len() as u32;
+        s.audit_shards = p.inner.len() as u32;
         let mut auditor = match &self.before_last {
             Some(a) if a.epoch() == g - 1 => a.clone(),
             _ => ShardedAuditor::new(
@@ -676,7 +677,7 @@ impl Target {
                         .is_ok()
                 })
                 .await;
-                (s.prev_epoch, s.next_epoch, s.audit_shards_changed) = (prev.epoch, cur.epoch, 1);
+                (s.prev_epoch, s.next_epoch, s.audit_shards) = (prev.epoch, cur.epoch, 1);
                 true
             }
             Self::ShardedAkd(t) => t.audit_sample(&mut s).await,
@@ -923,7 +924,7 @@ async fn main() {
             eprintln!(
                 "  audit ({} updates, {} shards): gen {:.1} ms, verify {:.1} ms, {} B, ok={}",
                 a.audit_epoch_updates,
-                a.audit_shards_changed,
+                a.audit_shards,
                 a.audit_invariance_ns as f64 / 1e6,
                 a.audit_verify_ns as f64 / 1e6,
                 a.audit_proof_bytes,

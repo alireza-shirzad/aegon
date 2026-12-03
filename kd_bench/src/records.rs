@@ -100,7 +100,8 @@ pub struct AuditSample {
     pub audit_verify_ok: bool,
     /// Updates published in the audited epoch.
     pub audit_epoch_updates: u64,
-    pub audit_shards_changed: u32,
+    /// Shards audited (every shard, once sharded).
+    pub audit_shards: u32,
 }
 
 /// One fast-forward check: a client verifies that its label's shard

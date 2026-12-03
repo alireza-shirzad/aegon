@@ -47,6 +47,7 @@ async fn sharded_akd_end_to_end() {
         dir.publish((64..96).map(|i| (label(i), value(i, 0))).collect())
             .await
             .unwrap();
+        dir.publish(vec![]).await.unwrap(); // every shard still advances
         dir.publish((0..8).map(|i| (label(i), value(i, 1))).collect())
             .await
             .unwrap();
