@@ -50,6 +50,12 @@ trait BenchScheme: VkdScheme {
     fn history_bytes(p: &Self::HistoryProof) -> u64;
     /// Versions a history proof covers.
     fn history_entries(p: &Self::HistoryProof) -> u64;
+    /// Whether an audit depends on every earlier epoch (Aegon's
+    /// Fiat-Shamir chain). If so, the benchmark keeps an auditor that
+    /// follows every epoch from genesis, and audit samples check the last
+    /// epoch from its state; otherwise each sample starts a fresh auditor
+    /// at the previous epoch.
+    const CHAINED_AUDIT: bool = false;
 }
 
 impl BenchScheme for AkdScheme {
@@ -100,6 +106,7 @@ impl BenchScheme for AegonScheme {
     fn history_entries(p: &aegon::vkd::AegonHistoryProof) -> u64 {
         p.0.changes.len() as u64
     }
+    const CHAINED_AUDIT: bool = true;
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -275,7 +282,14 @@ struct ShardedTarget<S: BenchScheme> {
     dir: Arc<Sharded<S>>,
     params: ShardedParams<S, EcVrfRouter, MerkleVc>,
     board: Vec<TopCommitment>,
+    /// For chained audits: an auditor that has verified every epoch
+    /// published so far, and its state one epoch earlier (where audit
+    /// samples start). `None` if the chain broke (reported when it did).
+    follower: Option<Auditor<S>>,
+    before_last: Option<Auditor<S>>,
 }
+
+type Auditor<S> = ShardedAuditor<S, EcVrfRouter, MerkleVc>;
 
 /// One lookup sample's measurements, before they are spread over the
 /// (legacy and new) record fields.
@@ -314,10 +328,41 @@ impl<S: BenchScheme> ShardedTarget<S> {
             .expect("sharded directory");
         let params = dir.params();
         let board = vec![dir.top().await];
+        let follower = if S::CHAINED_AUDIT {
+            let genesis = dir.commitments_at(0).await.expect("genesis commitments");
+            Some(Auditor::new(params.clone(), &board[0], genesis).expect("auditor at genesis"))
+        } else {
+            None
+        };
         Self {
             dir: Arc::new(dir),
             params,
             board,
+            follower,
+            before_last: None,
+        }
+    }
+
+    /// Advances the follower over the epoch just published.
+    async fn follow(&mut self, top: TopCommitment) {
+        let Some(follower) = self.follower.as_mut() else {
+            return;
+        };
+        let before = follower.clone();
+        let result = match self.dir.audit(top.epoch - 1).await {
+            Ok(p) => follower.verify_next(&top, &p).await,
+            Err(e) => Err(e),
+        };
+        match result {
+            Ok(()) => self.before_last = Some(before),
+            Err(e) => {
+                eprintln!(
+                    "  WARNING: audit of epoch {} failed: {e}; later audit samples start fresh",
+                    top.epoch
+                );
+                self.follower = None;
+                self.before_last = None;
+            }
         }
     }
 
@@ -334,6 +379,7 @@ impl<S: BenchScheme> ShardedTarget<S> {
     async fn publish(&mut self, batch: Vec<(Vec<u8>, Vec<u8>)>) -> PublishTiming {
         let (top, r) = self.dir.publish_with_report(batch).await.expect("publish");
         self.board.push(top);
+        self.follow(top).await;
         let max_shard = r.shard_ns.iter().flatten().max().copied().unwrap_or(0);
         PublishTiming {
             total_ms: r.total_ns as f64 / 1e6,
@@ -409,13 +455,15 @@ impl<S: BenchScheme> ShardedTarget<S> {
             .unwrap_or(0);
         s.audit_proof_bytes = p.to_wire().len() as u64;
         s.audit_shards_changed = p.inner.len() as u32;
-        let start = self.board[g as usize - 1];
-        let mut auditor = ShardedAuditor::new(
-            self.params.clone(),
-            &start,
-            dir.commitments_at(g - 1).await.unwrap(),
-        )
-        .expect("auditor");
+        let mut auditor = match &self.before_last {
+            Some(a) if a.epoch() == g - 1 => a.clone(),
+            _ => ShardedAuditor::new(
+                self.params.clone(),
+                &self.board[g as usize - 1],
+                dir.commitments_at(g - 1).await.unwrap(),
+            )
+            .expect("auditor"),
+        };
         let next = self.board[g as usize];
         (s.audit_verify_ok, s.audit_verify_ns) =
             on_one_thread(async move { auditor.verify_next(&next, &p).await.is_ok() }).await;
@@ -989,6 +1037,9 @@ fn write_output(
             "publish_batch_sizes": args.publish_batch_sizes,
             "publish_samples_per_batch": args.publish_samples_per_batch,
             "audit_samples": args.audit_samples,
+            // Aegon: audit samples check the last epoch from an auditor that
+            // followed every epoch since genesis (its Fiat-Shamir chain).
+            "audit_follows_chain": args.dict == Dict::Aegon,
             "initial_prefill_count": 0,
             "prefill_seed": args.prefill_seed,
             "endpoints": Vec::<String>::new(),

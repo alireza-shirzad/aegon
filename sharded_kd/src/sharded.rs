@@ -656,6 +656,17 @@ pub struct ShardedAuditor<S: VkdScheme, R: ShardRouter, V: VectorCommitment> {
     states: Vec<S::AuditorState>,
 }
 
+impl<S: VkdScheme, R: ShardRouter, V: VectorCommitment> Clone for ShardedAuditor<S, R, V> {
+    fn clone(&self) -> Self {
+        Self {
+            params: self.params.clone(),
+            epoch: self.epoch,
+            commitments: self.commitments.clone(),
+            states: self.states.clone(),
+        }
+    }
+}
+
 impl<S: VkdScheme, R: ShardRouter, V: VectorCommitment> ShardedAuditor<S, R, V> {
     /// Starts from a top commitment and the shard commitments it commits to.
     ///
