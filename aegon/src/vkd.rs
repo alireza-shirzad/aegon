@@ -29,6 +29,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, RwLock};
 
+use crate::hash::VRF_PROOF_BYTES;
 use crate::ivc::adapter::{
     epoch_commitments, epoch_sigma_witnesses, fs_params, hiding_generator, poseidon_audit_fs,
 };
@@ -40,9 +41,10 @@ use crate::ivc::verifier::{initial_state, verify_compressed_ivc_audit};
 use crate::masking::MaskingSet;
 pub use crate::server::DEFAULT_HISTORY_RETENTION;
 use crate::{
-    presets, verify_history, verify_invariance, verify_lookup, Aegon, AuditState, EpochCommitment,
-    HashSuite, HistoryProof, HistoryStore, LookupProof, Sha256Hash, VerifierContext, VrfProver,
-    VrfVerifier,
+    presets, verify_history, verify_history_label, verify_history_value, verify_invariance,
+    verify_lookup, verify_lookup_label, verify_lookup_value, Aegon, AuditState, EpochCommitment,
+    HashSuite, HistoryProof, HistoryStore, LookupCost, LookupProof, Sha256Hash, VerifierContext,
+    VrfProver, VrfVerifier,
 };
 use aegon_crypto::pcs::kzhk::KZHK;
 use aegon_crypto::pcs::{PCSGlobalParam, PolynomialCommitmentScheme};
@@ -315,6 +317,117 @@ pub fn canonical_genesis() -> Vec<crate::ivc::fs_poseidon::EpochPoints> {
     }]
 }
 
+// ---------- cost breakdowns (benchmarks) -------------------------------
+
+fn lookup_cost_parts(prefix: &str, c: &LookupCost) -> Vec<(String, u64)> {
+    vec![
+        (format!("{prefix}label.vrf_ns"), c.label_vrf_ns),
+        (format!("{prefix}label.open_ns"), c.label_open_ns),
+        (format!("{prefix}value.open_ns"), c.value_open_ns),
+    ]
+}
+
+fn size<T: CanonicalSerialize>(t: &T) -> u64 {
+    t.compressed_size() as u64
+}
+
+fn timed<T>(f: impl FnOnce() -> T) -> (T, u64) {
+    let t = std::time::Instant::now();
+    let r = f();
+    (r, t.elapsed().as_nanos() as u64)
+}
+
+/// The client side of a lookup's cost, by part: verification time and
+/// proof bytes of the label part (the probe walk: slot-VRF proofs and
+/// `index` openings) and of the value part (the `value` opening).
+/// Verifies the proof again, part by part; errors if it does not verify.
+pub fn lookup_client_breakdown<H: HashSuite<Fr>>(
+    pp: &AegonParams,
+    c: &AegonCommitment,
+    label: &[u8],
+    p: &AegonLookupProof,
+) -> Result<Vec<(String, u64)>> {
+    let mut out = Vec::new();
+    lookup_client_parts::<H>(pp, c, label, &p.value, &p.proof, "", &mut out)?;
+    out.push(("value.data_bytes".into(), p.value.len() as u64));
+    Ok(out)
+}
+
+fn lookup_client_parts<H: HashSuite<Fr>>(
+    pp: &AegonParams,
+    c: &AegonCommitment,
+    label: &[u8],
+    value: &Value,
+    p: &LookupProof<Bn254, Pcs>,
+    prefix: &str,
+    out: &mut Vec<(String, u64)>,
+) -> Result<Vec<Vec<bool>>> {
+    let label = label.to_vec();
+    let (probes, label_ns) = timed(|| verify_lookup_label::<Bn254, Pcs, H>(&pp.ctx, c, &label, p));
+    let probes = probes
+        .map_err(dir_err)?
+        .ok_or_else(|| VkdError::verify("Aegon lookup: index opening"))?;
+    let slot = &probes[p.ctr0 as usize];
+    let (ok, value_ns) = timed(|| verify_lookup_value::<Bn254, Pcs, H>(&pp.ctx, c, slot, value, p));
+    if !ok.map_err(dir_err)? {
+        return Err(VkdError::verify("Aegon lookup: value opening"));
+    }
+    let label_bytes = 8 + size(&p.probes) + p.vrf_proofs.len() as u64 * VRF_PROOF_BYTES as u64;
+    let value_bytes = size(&p.value_evaluation) + size(&p.value_proof);
+    out.extend([
+        (format!("{prefix}label.verify_ns"), label_ns),
+        (format!("{prefix}label.bytes"), label_bytes),
+        (format!("{prefix}label.probes"), p.probes.len() as u64),
+        (format!("{prefix}value.verify_ns"), value_ns),
+        (format!("{prefix}value.bytes"), value_bytes),
+    ]);
+    Ok(probes)
+}
+
+/// The client side of a history query's cost, by part: the embedded
+/// lookup (`lookup.*`), the label history (`label.*`: the registration
+/// openings) and the value history (`value.*`: the listed changes and the
+/// current `rand_value` opening). `cs` are as for
+/// [`VkdScheme::verify_history`]. Verifies the proof again, part by part;
+/// errors if it does not verify.
+pub fn history_client_breakdown<H: HashSuite<Fr>>(
+    pp: &AegonParams,
+    cs: &[AegonCommitment],
+    label: &[u8],
+    p: &AegonHistoryProof,
+) -> Result<Vec<(String, u64)>> {
+    let h = &p.0;
+    let now = cs
+        .last()
+        .ok_or_else(|| VkdError::verify("no commitments"))?;
+    let last = h
+        .changes
+        .last()
+        .ok_or_else(|| VkdError::verify("no value changes"))?;
+    let mut out = Vec::new();
+    let probes =
+        lookup_client_parts::<H>(pp, now, label, &last.value, &h.lookup, "lookup.", &mut out)?;
+    let (r, label_ns) = timed(|| verify_history_label(&pp.ctx, cs, &probes, h));
+    r.map_err(dir_err)?;
+    let slot = &probes[h.lookup.ctr0 as usize];
+    let (r, value_ns) = timed(|| verify_history_value::<Bn254, Pcs, H>(&pp.ctx, cs, slot, h));
+    r.map_err(dir_err)?;
+    let label_bytes = 8
+        + size(&h.index_before_registration)
+        + size(&h.index_at_registration)
+        + size(&h.index_now);
+    let value_bytes = 1 + size(&h.changes) + size(&h.value_now);
+    out.extend([
+        ("label.verify_ns".to_string(), label_ns),
+        ("label.bytes".to_string(), label_bytes),
+        ("label.openings".to_string(), 1 + 2 * probes.len() as u64),
+        ("value.verify_ns".to_string(), value_ns),
+        ("value.bytes".to_string(), value_bytes),
+        ("value.changes".to_string(), h.changes.len() as u64),
+    ]);
+    Ok(out)
+}
+
 // ---------- server ------------------------------------------------------
 
 /// The dictionary's IVC prover and the folded states it keeps.
@@ -340,6 +453,8 @@ pub struct AegonVkd<H: HashSuite<Fr> = Sha256Hash> {
     params: AegonParams,
     masking: Option<Arc<MaskingSet<Bn254, Pcs>>>,
     ivc: Option<Arc<Mutex<IvcState>>>,
+    /// Server time by part of the most recent lookup or history call.
+    last_breakdown: Arc<Mutex<Vec<(String, u64)>>>,
 }
 
 /// The verifier context for `log_capacity` slots, verifier key `vk` and
@@ -383,6 +498,7 @@ impl<H: HashSuite<Fr> + Send + Sync + 'static> AegonVkd<H> {
             },
             aegon: Arc::new(RwLock::new(aegon)),
             values: Default::default(),
+            last_breakdown: Default::default(),
             masking,
             ivc: None,
         })
@@ -503,9 +619,10 @@ impl<H: HashSuite<Fr> + Send + Sync + 'static> AegonVkd<H> {
     async fn lookup_inner(&self, label: &[u8]) -> Result<AegonLookupProof> {
         let value = self.value_of(label)?;
         let l = label.to_vec();
-        let proof = self
-            .blocking(move |a| a.read().unwrap().lookup(&l).map_err(dir_err))
+        let (proof, cost) = self
+            .blocking(move |a| a.read().unwrap().lookup_with_cost(&l).map_err(dir_err))
             .await?;
+        *self.last_breakdown.lock().unwrap() = lookup_cost_parts("", &cost);
         Ok(AegonLookupProof { value, proof })
     }
 }
@@ -558,17 +675,29 @@ where
 
     async fn history(&self, label: &[u8], n: &u64) -> Result<AegonHistoryProof> {
         let (l, n) = (label.to_vec(), *n as usize);
-        self.blocking(move |a| {
-            a.read()
-                .unwrap()
-                .history(&l, n)
-                .map(AegonHistoryProof)
-                .map_err(|e| match e {
-                    crate::AegonError::UnknownLabel(_) => VkdError::NotFound("label".into()),
-                    e => dir_err(e),
-                })
-        })
-        .await
+        let (proof, cost) = self
+            .blocking(move |a| {
+                a.read()
+                    .unwrap()
+                    .history_with_cost(&l, n)
+                    .map_err(|e| match e {
+                        crate::AegonError::UnknownLabel(_) => VkdError::NotFound("label".into()),
+                        e => dir_err(e),
+                    })
+            })
+            .await?;
+        let mut parts = lookup_cost_parts("lookup.", &cost.lookup);
+        parts.extend([
+            ("record_read_ns".to_string(), cost.record_read_ns),
+            ("label.open_ns".to_string(), cost.label_ns),
+            ("value.mask_open_ns".to_string(), cost.value_ns),
+        ]);
+        *self.last_breakdown.lock().unwrap() = parts;
+        Ok(AegonHistoryProof(proof))
+    }
+
+    fn last_server_breakdown(&self) -> Vec<(String, u64)> {
+        self.last_breakdown.lock().unwrap().clone()
     }
 
     async fn audit(&self, prev_epoch: u64) -> Result<AegonAuditProof> {

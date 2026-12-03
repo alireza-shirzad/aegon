@@ -36,6 +36,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::marker::PhantomData;
+use std::time::Instant;
 
 use aegon_crypto::pcs::PCSGlobalParam;
 use aegon_crypto::poly::{DenseOrSparseMLE, DenseOrSparseMLERef};
@@ -54,7 +55,8 @@ use super::hash::{
 use super::history_store::{HistoryStore, MemoryHistoryStore};
 use super::instrument::log_rss_ctx;
 use super::types::{
-    AegonPcs, EpochCommitment, HistoryProof, Label, LookupProof, Opening, Value, ValueChange,
+    AegonPcs, EpochCommitment, HistoryCost, HistoryProof, Label, LookupCost, LookupProof, Opening,
+    Value, ValueChange,
 };
 
 /// Value changes kept per label by default (the paper's window).
@@ -1604,14 +1606,26 @@ where
     /// Prove the current value of `label`: the
     /// open-addressing probe walk plus the opening at the resolved slot.
     pub fn lookup(&self, label: &Label) -> Result<LookupProof<E, P>, AegonError> {
+        self.lookup_with_cost(label).map(|(p, _)| p)
+    }
+
+    /// [`Self::lookup`], also returning its server time by part.
+    pub fn lookup_with_cost(
+        &self,
+        label: &Label,
+    ) -> Result<(LookupProof<E, P>, LookupCost), AegonError> {
         let (bool_index, ctr0) = self
             .label_table
             .get(label)
             .ok_or_else(|| AegonError::UnknownLabel(label.clone()))?;
+        let mut cost = LookupCost::default();
 
         // Label-side: plain commit ⇒ plain index-probe openings.
+        let t = Instant::now();
         let vrf = self.prove_probes(label, *ctr0);
+        cost.label_vrf_ns = ns(t);
         debug_assert_eq!(&vrf[*ctr0 as usize].0, bool_index);
+        let t = Instant::now();
         let mut probes = Vec::with_capacity(vrf.len());
         for (probe_bits, _) in &vrf {
             let (evaluation, proof) = open_at_point_non_zk::<E, P>(
@@ -1624,9 +1638,11 @@ where
             )?;
             probes.push((evaluation, proof));
         }
+        cost.label_open_ns = ns(t);
 
         // Value-side: the value-poly opening goes to the user, so
         // it's hiding (ZK) via the masking-server protocol.
+        let t = Instant::now();
         let (value_evaluation, value_proof) = self.open_value_side_at_point(
             &self.value_poly,
             &self.value_commitment,
@@ -1634,14 +1650,16 @@ where
             bool_index,
             b"aegon.value.open",
         )?;
+        cost.value_open_ns = ns(t);
 
-        Ok(LookupProof {
+        let proof = LookupProof {
             ctr0: *ctr0,
             probes,
             vrf_proofs: vrf.into_iter().map(|(_, p)| p).collect(),
             value_evaluation,
             value_proof,
-        })
+        };
+        Ok((proof, cost))
     }
 
     /// Writes the history records of one publish (paper §7.2), at the
@@ -1730,18 +1748,32 @@ where
     /// [`AegonError::HistoryNotRetained`] if `n` reaches past the
     /// changes kept.
     pub fn history(&self, label: &Label, n: usize) -> Result<HistoryProof<E, P>, AegonError> {
+        self.history_with_cost(label, n).map(|(p, _)| p)
+    }
+
+    /// [`Self::history`], also returning its server time by part.
+    pub fn history_with_cost(
+        &self,
+        label: &Label,
+        n: usize,
+    ) -> Result<(HistoryProof<E, P>, HistoryCost), AegonError> {
         if n == 0 {
             return Err(AegonError::Config("history of 0 changes".into()));
         }
-        let lookup = self.lookup(label)?;
+        let mut cost = HistoryCost::default();
+        let (lookup, lookup_cost) = self.lookup_with_cost(label)?;
+        cost.lookup = lookup_cost;
         let (slot_bits, ctr0) = self.label_table[label].clone();
+        let t = Instant::now();
         let record = decode_record::<E, P>(self.history.get(label)?, label)?;
+        cost.record_read_ns = ns(t);
         let kept = record.changes.len();
         if n > kept && record.truncated {
             return Err(AegonError::HistoryNotRetained { requested: n, kept });
         }
         let complete = n >= kept && !record.truncated;
 
+        let t = Instant::now();
         let mut changes = record.changes;
         changes.drain(..kept.saturating_sub(n));
         for c in &mut changes {
@@ -1756,7 +1788,9 @@ where
             c.before = self.mask(c.epoch - 1, true, &slot_bits, c.before.clone())?;
             c.after = self.mask(c.epoch, true, &slot_bits, c.after.clone())?;
         }
+        let mut value_ns = ns(t);
 
+        let t = Instant::now();
         let index_now = if record.registered < self.epoch {
             (0..=ctr0)
                 .map(|ctr| {
@@ -1767,6 +1801,8 @@ where
         } else {
             Vec::new()
         };
+        cost.label_ns = ns(t);
+        let t = Instant::now();
         let last = changes
             .last()
             .expect("a registered label has a change")
@@ -1776,7 +1812,9 @@ where
         } else {
             None
         };
-        Ok(HistoryProof {
+        value_ns += ns(t);
+        cost.value_ns = value_ns;
+        let proof = HistoryProof {
             lookup,
             registered: record.registered,
             index_before_registration: record.index_before_registration,
@@ -1785,7 +1823,8 @@ where
             complete,
             changes,
             value_now,
-        })
+        };
+        Ok((proof, cost))
     }
 
     /// Masks a stored plain value-side opening at `slot_bits`, made at
@@ -1840,6 +1879,10 @@ where
         )?;
         Ok((evaluation, proof))
     }
+}
+
+fn ns(t: Instant) -> u64 {
+    t.elapsed().as_nanos() as u64
 }
 
 /// Decodes a stored history record (written by this process, so not

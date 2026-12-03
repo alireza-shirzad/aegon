@@ -58,13 +58,13 @@ pub use hash::{
     vrf_key_source, HashSuite, Sha256Hash, VrfProver, VrfVerifier, VrfVerifyError, BENCH_VRF_SEED,
     VRF_PROOF_BYTES, VRF_PUBLIC_KEY_BYTES,
 };
-pub use history::verify_history;
+pub use history::{verify_history, verify_history_label, verify_history_value};
 pub use history_store::{FileHistoryStore, HistoryStore, MemoryHistoryStore};
 pub use presets::optimal_kzh_k;
 pub use server::Aegon;
 pub use sigma::BlindingEqProof;
 pub use types::{
-    AegonPcs, AuditState, EpochCommitment, HistoryProof, Label, LookupProof, Opening, Value,
-    ValueChange,
+    AegonPcs, AuditState, EpochCommitment, HistoryCost, HistoryProof, Label, LookupCost,
+    LookupProof, Opening, Value, ValueChange,
 };
-pub use verify::verify_lookup;
+pub use verify::{verify_lookup, verify_lookup_label, verify_lookup_value};

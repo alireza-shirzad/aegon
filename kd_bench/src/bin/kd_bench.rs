@@ -56,6 +56,25 @@ trait BenchScheme: VkdScheme {
     /// epoch from its state; otherwise each sample starts a fresh auditor
     /// at the previous epoch.
     const CHAINED_AUDIT: bool = false;
+    /// The client side of a lookup's cost by part (verify time, bytes),
+    /// for directories whose proofs split into a label and a value part.
+    fn lookup_client_breakdown(
+        _pp: &Self::PublicParams,
+        _c: &Self::Commitment,
+        _label: &[u8],
+        _p: &Self::LookupProof,
+    ) -> Vec<(String, u64)> {
+        Vec::new()
+    }
+    /// The same for a history proof; `cs` as for `verify_history`.
+    fn history_client_breakdown(
+        _pp: &Self::PublicParams,
+        _cs: &[Self::Commitment],
+        _label: &[u8],
+        _p: &Self::HistoryProof,
+    ) -> Vec<(String, u64)> {
+        Vec::new()
+    }
 }
 
 impl BenchScheme for AkdScheme {
@@ -107,6 +126,37 @@ impl BenchScheme for AegonScheme {
         p.0.changes.len() as u64
     }
     const CHAINED_AUDIT: bool = true;
+    fn lookup_client_breakdown(
+        pp: &aegon::vkd::AegonParams,
+        c: &aegon::vkd::AegonCommitment,
+        label: &[u8],
+        p: &aegon::vkd::AegonLookupProof,
+    ) -> Vec<(String, u64)> {
+        aegon::vkd::lookup_client_breakdown::<aegon::Sha256Hash>(pp, c, label, p)
+            .expect("lookup breakdown")
+    }
+    fn history_client_breakdown(
+        pp: &aegon::vkd::AegonParams,
+        cs: &[aegon::vkd::AegonCommitment],
+        label: &[u8],
+        p: &aegon::vkd::AegonHistoryProof,
+    ) -> Vec<(String, u64)> {
+        aegon::vkd::history_client_breakdown::<aegon::Sha256Hash>(pp, cs, label, p)
+            .expect("history breakdown")
+    }
+}
+
+/// Merges a shard's server-time parts (`label.open_ns` becomes
+/// `label.server_open_ns`) and the client's parts into one map.
+fn breakdown(
+    server: Vec<(String, u64)>,
+    client: Vec<(String, u64)>,
+) -> std::collections::BTreeMap<String, u64> {
+    let server = server.into_iter().map(|(k, v)| match k.rsplit_once('.') {
+        Some((path, leaf)) => (format!("{path}.server_{leaf}"), v),
+        None => (format!("server_{k}"), v),
+    });
+    server.chain(client).collect()
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -184,6 +234,11 @@ struct Args {
     throughput_lookup_kind: String,
     #[arg(long, default_value_t = 1)]
     prefill_seed: u64,
+    /// Aegon: value changes given to each sampled label before its level's
+    /// last preload batch (one publish per change), so the history query
+    /// (the last 5 changes) returns that many.
+    #[arg(long, default_value_t = 5)]
+    history_changes: u32,
     #[arg(long)]
     output: String,
     /// Unsharded mode: the MySQL to use.
@@ -413,10 +468,19 @@ impl<S: BenchScheme> ShardedTarget<S> {
         let p = dir.lookup(label).await.expect("lookup");
         m.value_ns = ns(t);
         s.shard_idx = p.shard;
-        s.shard_server_value_ns = dir.shard(p.shard as usize).last_server_ns().unwrap_or(0);
+        let shard = dir.shard(p.shard as usize);
+        s.shard_server_value_ns = shard.last_server_ns().unwrap_or(0);
+        let server_parts = shard.last_server_breakdown();
         let t = Instant::now();
         m.ok_v = params.verify_lookup(&top, label, &p).is_ok();
         m.value_verify_ns = ns(t);
+        if m.ok_v {
+            let client =
+                S::lookup_client_breakdown(&params.inner, &p.at.commitment, label, &p.inner);
+            if !client.is_empty() {
+                s.lookup_breakdown = breakdown(server_parts, client);
+            }
+        }
         m.value_bytes = p.to_wire().len() as u64;
         m.inner_value_bytes = p.inner.to_wire().len() as u64;
         m.data_bytes = S::value_len(&p.inner);
@@ -426,11 +490,20 @@ impl<S: BenchScheme> ShardedTarget<S> {
         let t = Instant::now();
         let h = dir.history(label, &q).await.expect("history");
         m.hist_ns = ns(t);
-        s.shard_server_history_ns = dir.shard(h.shard as usize).last_server_ns().unwrap_or(0);
+        let shard = dir.shard(h.shard as usize);
+        s.shard_server_history_ns = shard.last_server_ns().unwrap_or(0);
+        let server_parts = shard.last_server_breakdown();
         let board = |e: u64| self.board.get(e as usize).cloned();
         let t = Instant::now();
         m.ok_h = params.verify_history(&top, board, label, &q, &h).is_ok();
         m.hist_verify_ns = ns(t);
+        if m.ok_h {
+            let cs: Vec<_> = h.at.iter().map(|o| o.commitment.clone()).collect();
+            let client = S::history_client_breakdown(&params.inner, &cs, label, &h.inner);
+            if !client.is_empty() {
+                s.history_breakdown = breakdown(server_parts, client);
+            }
+        }
         m.hist_bytes = h.to_wire().len() as u64;
         m.inner_hist_bytes = S::history_bytes(&h.inner);
         m.entries = S::history_entries(&h.inner);
@@ -865,6 +938,13 @@ async fn main() {
     let mut current = 0u64;
     let mut last_batch = 0u64;
     let mut levels = Vec::new();
+    // Value versions of the history-change publishes (0 is the preload).
+    let mut version = 0u32;
+    let history_changes = if args.dict == Dict::Aegon {
+        args.history_changes
+    } else {
+        0
+    };
 
     for (level, &target_count) in preload_counts.iter().enumerate() {
         eprintln!(
@@ -874,8 +954,38 @@ async fn main() {
         );
         let t_pre = Instant::now();
         let mut preload_ms = 0f64;
+        let mut rng = StdRng::seed_from_u64(args.prefill_seed + level as u64);
+        let mut sampled: Option<Vec<u64>> = None;
+        let mut history_ms = 0f64;
         while current < target_count {
-            let n = (args.publish_batch_size as u64).min(target_count - current);
+            let mut n = (args.publish_batch_size as u64).min(target_count - current);
+            if history_changes > 0 && current + n == target_count {
+                // The last batch. Sample labels registered before it and
+                // change their values, so their history has changes and the
+                // audited epoch is still this batch. A level loaded in one
+                // batch is split in two to have such labels.
+                if current == 0 {
+                    n = (n / 2).max(1);
+                }
+                if current > 0 {
+                    let ids: Vec<u64> = (0..args.samples_per_level)
+                        .map(|_| rng.random_range(0..current))
+                        .collect();
+                    let mut unique = ids.clone();
+                    unique.sort_unstable();
+                    unique.dedup();
+                    for _ in 0..history_changes {
+                        version += 1;
+                        let batch = unique.iter().map(|&i| (label_of(i), value_of(i, version)));
+                        history_ms += target.publish(batch.collect()).await.total_ms;
+                    }
+                    eprintln!(
+                        "  history: {} labels x {history_changes} value changes in {history_ms:.0} ms",
+                        unique.len()
+                    );
+                    sampled = Some(ids);
+                }
+            }
             let batch = (current..current + n)
                 .map(|i| (label_of(i), value_of(i, 0)))
                 .collect();
@@ -893,7 +1003,6 @@ async fn main() {
         }
         eprintln!("  preload wall {:.1}s", t_pre.elapsed().as_secs_f64());
 
-        let mut rng = StdRng::seed_from_u64(args.prefill_seed + level as u64);
         // IronDict's history query is "unchanged since the shard's previous
         // epoch", so sample labels that already existed then (registered
         // before the last preload batch). AKD samples every label.
@@ -903,7 +1012,11 @@ async fn main() {
         };
         let mut lookups = Vec::with_capacity(args.samples_per_level);
         for i in 0..args.samples_per_level {
-            lookups.push(target.lookup_sample(i, rng.random_range(0..pool)).await);
+            let idx = match &sampled {
+                Some(ids) => ids[i],
+                None => rng.random_range(0..pool),
+            };
+            lookups.push(target.lookup_sample(i, idx).await);
         }
         let bad = lookups.iter().filter(|s| !s.verify_ok).count();
         eprintln!(
@@ -979,6 +1092,7 @@ async fn main() {
             "preload_count": target_count,
             "current_count_after_topup": current,
             "preload_publish_ms_total": preload_ms as u64,
+            "history_changes_publish_ms_total": history_ms as u64,
             "rss_kb": rss_kb(),
             "lookup": { "sample_count": lookups.len(), "samples": lookups },
             "publish_bench": { "batches": publish_batches },
@@ -1052,8 +1166,10 @@ fn write_output(
                 Dict::Irondict => "self-audit: unchanged since the shard's previous epoch \
                                    (labels sampled from before the last preload batch)",
                 Dict::Aegon => "the last 5 value changes (fewer if that is the whole \
-                                history; labels sampled from before the last preload batch)",
+                                history; labels sampled from before the last preload batch, \
+                                each given history_changes value changes before it)",
             },
+            "history_changes": if args.dict == Dict::Aegon { args.history_changes } else { 0 },
         },
         "setup_ms": setup_ms,
         "initial_prefill_ms": 0,

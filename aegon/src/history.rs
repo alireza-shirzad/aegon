@@ -32,7 +32,7 @@ use super::config::VerifierContext;
 use super::error::AegonError;
 use super::hash::{bool_index_to_point, HashSuite};
 use super::types::{AegonPcs, EpochCommitment, HistoryProof, Label, Opening, Value};
-use super::verify::{probe_positions, verify_lookup};
+use super::verify::{verify_lookup_label, verify_lookup_value};
 
 const INDEX: &[u8] = b"aegon.rand_index.open";
 const RAND_VALUE: &[u8] = b"aegon.rand_value.open";
@@ -49,6 +49,10 @@ fn fail<T>(why: &'static str) -> Result<T, AegonError> {
 /// Returns the changes as `(epoch, value)`, oldest first: the value was
 /// `value` from `epoch` until the next change (or now). If fewer than
 /// `requested` come back, they are the label's whole history.
+///
+/// The work splits into the embedded lookup ([`verify_lookup_label`],
+/// [`verify_lookup_value`]), the label history ([`verify_history_label`])
+/// and the value history ([`verify_history_value`]).
 pub fn verify_history<E, P, H>(
     ctx: &VerifierContext<E, P>,
     commitments: &[EpochCommitment<E, P>],
@@ -71,12 +75,6 @@ where
     {
         return fail("commitments do not match the history's epochs");
     }
-    let at = |e: u64| {
-        commitments
-            .iter()
-            .find(|c| c.epoch == e)
-            .expect("checked above")
-    };
 
     // Shape: exactly the requested number of changes, or fewer if the
     // history is complete.
@@ -101,22 +99,43 @@ where
     }
 
     // The label's slot now, and the last listed value as its current value.
-    if !verify_lookup::<E, P, H>(ctx, now, label, &last.value, &proof.lookup)? {
+    let Some(probes) = verify_lookup_label::<E, P, H>(ctx, now, label, &proof.lookup)? else {
+        return fail("current lookup");
+    };
+    let slot = &probes[proof.lookup.ctr0 as usize];
+    if !verify_lookup_value::<E, P, H>(ctx, now, slot, &last.value, &proof.lookup)? {
         return fail("current lookup");
     }
-    let probes = probe_positions(ctx, label, &proof.lookup.vrf_proofs)?;
-    let points: Vec<Vec<E::ScalarField>> = probes.iter().map(|b| bool_index_to_point(b)).collect();
 
-    // Label: registered at `registered` (the slot was empty just before
-    // and occupied at it), and nothing on the probe walk changed since.
-    if proof.index_at_registration.len() != points.len() {
+    verify_history_label(ctx, commitments, &probes, proof)?;
+    verify_history_value::<E, P, H>(ctx, commitments, slot, proof)?;
+    Ok(changes.iter().map(|c| (c.epoch, c.value.clone())).collect())
+}
+
+/// The label history: the label was registered at `proof.registered` (its
+/// slot was empty just before and occupied at it), and nothing on its
+/// probe walk changed since. `probes` are the walk's positions, from
+/// [`verify_lookup_label`] on the embedded lookup.
+pub fn verify_history_label<E, P>(
+    ctx: &VerifierContext<E, P>,
+    commitments: &[EpochCommitment<E, P>],
+    probes: &[Vec<bool>],
+    proof: &HistoryProof<E, P>,
+) -> Result<(), AegonError>
+where
+    E: Pairing,
+    P: AegonPcs<E>,
+{
+    let now = now(commitments)?;
+    let points: Vec<Vec<E::ScalarField>> = probes.iter().map(|b| bool_index_to_point(b)).collect();
+    if proof.registered == 0 || proof.index_at_registration.len() != points.len() {
         return fail("index openings do not match the probe walk");
     }
     let x = &points[proof.lookup.ctr0 as usize];
     let empty = &proof.index_before_registration;
     check(
         ctx,
-        &at(proof.registered - 1).rand_index_commitment,
+        &at(commitments, proof.registered - 1)?.rand_index_commitment,
         x,
         empty,
         INDEX,
@@ -124,7 +143,7 @@ where
     if !empty.0.is_zero() {
         return fail("the label's slot was not empty before registration");
     }
-    let reg = at(proof.registered);
+    let reg = at(commitments, proof.registered)?;
     for (o, x) in proof.index_at_registration.iter().zip(&points) {
         check(ctx, &reg.rand_index_commitment, x, o, INDEX)?;
     }
@@ -152,14 +171,44 @@ where
     } else if !proof.index_now.is_empty() {
         return fail("unexpected index openings");
     }
+    Ok(())
+}
 
-    // Values: each change is real and sets its value; nothing in between.
+/// The value history: each listed change happened at its epoch and set its
+/// value, and nothing changed in between or since. `slot` is the label's
+/// slot, from [`verify_lookup_label`] on the embedded lookup.
+pub fn verify_history_value<E, P, H>(
+    ctx: &VerifierContext<E, P>,
+    commitments: &[EpochCommitment<E, P>],
+    slot: &[bool],
+    proof: &HistoryProof<E, P>,
+) -> Result<(), AegonError>
+where
+    E: Pairing,
+    P: AegonPcs<E>,
+    H: HashSuite<E::ScalarField>,
+{
+    let now = now(commitments)?;
+    let x = bool_index_to_point::<E::ScalarField>(slot);
+    let changes = &proof.changes;
+    let Some(last) = changes.last() else {
+        return fail("no value changes");
+    };
     for c in changes {
-        let (before, after) = (at(c.epoch - 1), at(c.epoch));
+        if c.epoch == 0 {
+            return fail("change epochs out of range");
+        }
+        let (before, after) = (at(commitments, c.epoch - 1)?, at(commitments, c.epoch)?);
         let v = (H::h_f(&c.value), c.value_opening.clone());
-        check(ctx, &after.value_commitment, x, &v, VALUE)?;
-        check(ctx, &before.rand_value_commitment, x, &c.before, RAND_VALUE)?;
-        check(ctx, &after.rand_value_commitment, x, &c.after, RAND_VALUE)?;
+        check(ctx, &after.value_commitment, &x, &v, VALUE)?;
+        check(
+            ctx,
+            &before.rand_value_commitment,
+            &x,
+            &c.before,
+            RAND_VALUE,
+        )?;
+        check(ctx, &after.rand_value_commitment, &x, &c.after, RAND_VALUE)?;
         if c.before.0 == c.after.0 {
             return fail("a listed change did not change the value");
         }
@@ -169,7 +218,7 @@ where
     }
     match (&proof.value_now, last.epoch < now.epoch) {
         (Some(o), true) => {
-            check(ctx, &now.rand_value_commitment, x, o, RAND_VALUE)?;
+            check(ctx, &now.rand_value_commitment, &x, o, RAND_VALUE)?;
             if o.0 != last.after.0 {
                 return fail("the value changed after the last listed change");
             }
@@ -177,8 +226,25 @@ where
         (None, false) => {}
         _ => return fail("current value opening missing or unexpected"),
     }
+    Ok(())
+}
 
-    Ok(changes.iter().map(|c| (c.epoch, c.value.clone())).collect())
+fn now<E: Pairing, P: AegonPcs<E>>(
+    commitments: &[EpochCommitment<E, P>],
+) -> Result<&EpochCommitment<E, P>, AegonError> {
+    commitments
+        .last()
+        .ok_or(AegonError::Verification("no commitments"))
+}
+
+fn at<E: Pairing, P: AegonPcs<E>>(
+    commitments: &[EpochCommitment<E, P>],
+    epoch: u64,
+) -> Result<&EpochCommitment<E, P>, AegonError> {
+    commitments
+        .iter()
+        .find(|c| c.epoch == epoch)
+        .ok_or(AegonError::Verification("missing commitment for an epoch"))
 }
 
 /// Verifies one opening.

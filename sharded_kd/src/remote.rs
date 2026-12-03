@@ -59,6 +59,7 @@ async fn read_frame(s: &mut TcpStream) -> std::io::Result<Vec<u8>> {
 #[async_trait]
 trait Handler: Send + Sync + 'static {
     async fn handle(&self, req: &[u8]) -> Result<Vec<u8>>;
+    fn breakdown(&self) -> Vec<(String, u64)>;
 }
 
 struct Plain<D>(Arc<D>);
@@ -68,6 +69,9 @@ struct WithFastForward<D>(Arc<D>);
 impl<D: VkdServer> Handler for Plain<D> {
     async fn handle(&self, req: &[u8]) -> Result<Vec<u8>> {
         handle(&*self.0, req).await
+    }
+    fn breakdown(&self) -> Vec<(String, u64)> {
+        self.0.last_server_breakdown()
     }
 }
 
@@ -81,6 +85,9 @@ impl<D: FastForwardServer> Handler for WithFastForward<D> {
             }
             _ => handle(&*self.0, req).await,
         }
+    }
+    fn breakdown(&self) -> Vec<(String, u64)> {
+        self.0.last_server_breakdown()
     }
 }
 
@@ -128,10 +135,24 @@ async fn serve_conn<H: Handler>(dir: Arc<H>, mut s: TcpStream) -> std::io::Resul
         let res = dir.handle(&req).await;
         let ns = t.elapsed().as_nanos() as u64;
         let mut w = Writer::new();
-        match res {
-            Ok(payload) => w.u32(0).u64(ns).bytes(&payload),
-            Err(e) => w.u32(1).u64(ns).bytes(e.to_string().as_bytes()),
+        let parts = match res {
+            Ok(payload) => {
+                w.u32(0).u64(ns).bytes(&payload);
+                // Lookup and history report their server time by part.
+                match req.first() {
+                    Some(&OP_LOOKUP | &OP_HISTORY) => dir.breakdown(),
+                    _ => Vec::new(),
+                }
+            }
+            Err(e) => {
+                w.u32(1).u64(ns).bytes(e.to_string().as_bytes());
+                Vec::new()
+            }
         };
+        w.u32(parts.len() as u32);
+        for (name, ns) in &parts {
+            w.bytes(name.as_bytes()).u64(*ns);
+        }
         write_frame(&mut s, &w.0).await?;
     }
 }
@@ -187,6 +208,7 @@ pub struct RemoteShard<S: VkdScheme> {
     permits: Semaphore,
     last_server_ns: AtomicU64,
     last_response_bytes: AtomicU64,
+    last_breakdown: std::sync::Mutex<Vec<(String, u64)>>,
 }
 
 impl<S: VkdScheme> RemoteShard<S> {
@@ -205,6 +227,7 @@ impl<S: VkdScheme> RemoteShard<S> {
             permits: Semaphore::new(max_conns.max(1)),
             last_server_ns: AtomicU64::new(0),
             last_response_bytes: AtomicU64::new(0),
+            last_breakdown: Default::default(),
         };
         shard.commitment().await?; // fail fast if unreachable
         Ok(shard)
@@ -234,6 +257,13 @@ impl<S: VkdScheme> RemoteShard<S> {
         let status = r.u32()?;
         self.last_server_ns.store(r.u64()?, Ordering::Relaxed);
         let payload = r.bytes()?;
+        let n = r.u32()?;
+        let mut parts = Vec::with_capacity((n as usize).min(64));
+        for _ in 0..n {
+            let name = String::from_utf8_lossy(r.bytes()?).into_owned();
+            parts.push((name, r.u64()?));
+        }
+        *self.last_breakdown.lock().unwrap() = parts;
         self.last_response_bytes
             .store(resp.len() as u64 + 8, Ordering::Relaxed);
         if status == 0 {
@@ -293,6 +323,10 @@ impl<S: VkdScheme> VkdServer for RemoteShard<S> {
 
     fn last_server_ns(&self) -> Option<u64> {
         Some(self.last_server_ns.load(Ordering::Relaxed))
+    }
+
+    fn last_server_breakdown(&self) -> Vec<(String, u64)> {
+        self.last_breakdown.lock().unwrap().clone()
     }
 }
 

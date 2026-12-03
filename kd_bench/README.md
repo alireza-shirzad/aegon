@@ -15,6 +15,13 @@ MySQL storage as in WhatsApp's deployment, and IronDict sharded the same way.
     over remote shards; this process is the coordinator and the client.
     IronDict's client derives the shards' SRS from the same `--iron-seed`.
 
+Aegon: before each level's last preload batch, the labels to be sampled get
+`--history-changes` (default 5) value changes, one publish each
+(`history_changes_publish_ms_total`), so the history query returns the last
+5 changes; the audited epoch is still the last preload batch. A level
+preloaded in one batch is split in two, so there are labels registered
+before its last batch.
+
 History queries: AKD's complete key history. IronDict's self-audit,
 "unchanged since the shard's previous epoch" (two openings whatever the
 start epoch), on labels registered before the last preload batch.
@@ -32,6 +39,38 @@ The JSON schema of `bench-results/akd-mysql/*.json` (nothing removed), plus:
 | `shard_overhead_bytes`, `akd_*_proof_bytes` | sharded: bytes added by sharding, and the directory's own proofs (named for AKD; IronDict's for IronDict) |
 | `audit_epoch_updates`, `audit_shards` | size of the audited epoch |
 | `verify_ok`, `audit_verify_ok` | every proof is checked |
+
+### Aegon cost breakdowns
+
+Each Aegon lookup sample also has `lookup_breakdown` and `history_breakdown`,
+maps from part to number. `server_*` times are the shard's own proving time
+for that part; `verify_ns` is the client's verification of that part alone;
+`bytes` is that part's share of the proof.
+
+`lookup_breakdown`:
+
+| Key | Meaning |
+| :--- | :--- |
+| `label.server_vrf_ns`, `label.server_open_ns` | label part: slot-VRF proof and `index` opening at each probe |
+| `label.verify_ns`, `label.bytes`, `label.probes` | client check of the probe walk; its size; number of probes |
+| `value.server_open_ns` | value part: the hiding `value` opening (masking included) |
+| `value.verify_ns`, `value.bytes`, `value.data_bytes` | client check of the value opening; its size; the value itself |
+
+`history_breakdown` (the last 5 value changes and the label's one change,
+its registration):
+
+| Key | Meaning |
+| :--- | :--- |
+| `lookup.*` | the lookup at the current epoch the history embeds, keys as above |
+| `server_record_read_ns` | reading the label's history record |
+| `label.server_open_ns` | label history: `rand_index` opened now at each probe (the registration openings are stored) |
+| `label.verify_ns`, `label.bytes`, `label.openings` | client check of the registration proof; its size; number of openings |
+| `value.server_mask_open_ns` | value history: masking the stored openings of each change, and opening `rand_value` now |
+| `value.verify_ns`, `value.bytes`, `value.changes` | client check of the changes; their size; number of changes |
+
+The parts' verify times add up to about the whole proof's (`verify_*_ns`,
+which also covers the sharding layer); the parts are verified a second time,
+separately, to time them.
 
 Legacy fields keep their original meaning: `client_lookup_*_ns` is the
 server call only, and `audit_invariance_ns` is audit-proof *generation*.

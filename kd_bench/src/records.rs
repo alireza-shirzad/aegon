@@ -83,6 +83,12 @@ pub struct LookupSample {
     /// Sharded: the shard's own proving time (no routing, no network).
     pub shard_server_value_ns: u64,
     pub shard_server_history_ns: u64,
+    /// Aegon: the lookup's cost by part (see the README).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub lookup_breakdown: std::collections::BTreeMap<String, u64>,
+    /// Aegon: the history query's cost by part (see the README).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub history_breakdown: std::collections::BTreeMap<String, u64>,
 }
 
 #[derive(Serialize, Deserialize, Default)]

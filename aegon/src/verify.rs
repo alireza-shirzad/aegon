@@ -47,6 +47,33 @@ where
     P: AegonPcs<E>,
     H: HashSuite<E::ScalarField>,
 {
+    let Some(probe_bits) = verify_lookup_label::<E, P, H>(ctx, commitment, label, proof)? else {
+        return Ok(false);
+    };
+    verify_lookup_value::<E, P, H>(
+        ctx,
+        commitment,
+        &probe_bits[proof.ctr0 as usize],
+        value,
+        proof,
+    )
+}
+
+/// The label part of [`verify_lookup`]: recovers the probe positions from
+/// the slot-VRF proofs and checks the `index` opening and open-addressing
+/// constraint at each. Returns the probe positions (the label's slot is
+/// the last), or `None` if an opening does not verify.
+pub fn verify_lookup_label<E, P, H>(
+    ctx: &VerifierContext<E, P>,
+    commitment: &EpochCommitment<E, P>,
+    label: &Label,
+    proof: &LookupProof<E, P>,
+) -> Result<Option<Vec<Vec<bool>>>, AegonError>
+where
+    E: Pairing,
+    P: AegonPcs<E>,
+    H: HashSuite<E::ScalarField>,
+{
     let expected_probe_count = proof.ctr0 as usize + 1;
     if proof.probes.len() != expected_probe_count || proof.vrf_proofs.len() != expected_probe_count
     {
@@ -58,7 +85,6 @@ where
 
     let h_label = H::h_f(label);
 
-    // 1. Probe openings + open-addressing constraints.
     for (ctr, (evaluation, opening)) in proof.probes.iter().enumerate() {
         let probe_point = bool_index_to_point::<E::ScalarField>(&probe_bits[ctr]);
 
@@ -72,7 +98,7 @@ where
             &mut tr,
         )?;
         if !ok {
-            return Ok(false);
+            return Ok(None);
         }
 
         if (ctr as u64) < proof.ctr0 {
@@ -92,9 +118,25 @@ where
             ));
         }
     }
+    Ok(Some(probe_bits))
+}
 
-    // 2. Value opening at the same point as the final probe.
-    let value_point = bool_index_to_point::<E::ScalarField>(&probe_bits[proof.ctr0 as usize]);
+/// The value part of [`verify_lookup`]: the `value` opening at `slot` (the
+/// label's slot, from [`verify_lookup_label`]) verifies and equals
+/// `H_F(value)`.
+pub fn verify_lookup_value<E, P, H>(
+    ctx: &VerifierContext<E, P>,
+    commitment: &EpochCommitment<E, P>,
+    slot: &[bool],
+    value: &Value,
+    proof: &LookupProof<E, P>,
+) -> Result<bool, AegonError>
+where
+    E: Pairing,
+    P: AegonPcs<E>,
+    H: HashSuite<E::ScalarField>,
+{
+    let value_point = bool_index_to_point::<E::ScalarField>(slot);
 
     let mut tr = P::Transcript::new(b"aegon.value.open");
     let ok = P::verify(

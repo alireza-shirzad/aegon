@@ -145,6 +145,34 @@ impl<F: Zero> Default for AuditState<F> {
     }
 }
 
+// ---------- cost breakdowns (benchmarks) -------------------------------
+
+/// Server time of one lookup, by part, in nanoseconds.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LookupCost {
+    /// Label part: proving the slot VRF at each probe.
+    pub label_vrf_ns: u64,
+    /// Label part: opening `index` at each probe.
+    pub label_open_ns: u64,
+    /// Value part: the hiding opening of `value` at the label's slot.
+    pub value_open_ns: u64,
+}
+
+/// Server time of one history query, by part, in nanoseconds.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HistoryCost {
+    /// The lookup at the current epoch that the history proof embeds.
+    pub lookup: LookupCost,
+    /// Reading and decoding the label's history record.
+    pub record_read_ns: u64,
+    /// Label history: opening `rand_index` now at each probe (the
+    /// registration openings are stored).
+    pub label_ns: u64,
+    /// Value history: masking the stored openings of each change, and
+    /// opening `rand_value` now.
+    pub value_ns: u64,
+}
+
 // ---------- user-facing history types ----------------------------------
 
 /// An evaluation and its opening proof.
