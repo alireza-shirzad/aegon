@@ -579,6 +579,12 @@ impl<S: BenchScheme + FastForwardScheme> ShardedTarget<S> {
         let part = |k: &str| parts.iter().find(|(n, _)| n == k).map(|(_, v)| *v);
         s.cached = part("cached") == Some(1);
         s.compress_ns = part("compress_ns").unwrap_or(0);
+        s.wait_fold_ns = part("wait_fold_ns").unwrap_or(0);
+        s.fold_ns = part("fold_ns").unwrap_or(0);
+        s.fold_backlog = part("fold_backlog").unwrap_or(0);
+        s.folds = part("folds").unwrap_or(0);
+        s.fold_median_ns = part("fold_median_ns").unwrap_or(0);
+        s.fold_max_ns = part("fold_max_ns").unwrap_or(0);
         let (params, label) = (self.params.clone(), label.to_vec());
         (s.verify_ok, s.verify_ns) =
             on_one_thread(
@@ -1078,10 +1084,14 @@ async fn main() {
                 let ((nc, compress), (nh, hit)) = (ms(false), ms(true));
                 eprintln!(
                     "  fast-forward: compress median {compress:.1} ms ({nc} samples), \
-                     cached median {hit:.1} ms ({nh}); verify {:.1} ms, {} B, ok={}",
+                     cached median {hit:.1} ms ({nh}); verify {:.1} ms, {} B, ok={}; \
+                     fold median {:.1} ms, max {:.1} ms over {} epochs",
                     f.verify_ns as f64 / 1e6,
                     f.proof_bytes,
-                    fast_forwards.iter().all(|f| f.verify_ok)
+                    fast_forwards.iter().all(|f| f.verify_ok),
+                    f.fold_median_ns as f64 / 1e6,
+                    f.fold_max_ns as f64 / 1e6,
+                    f.folds,
                 );
             }
         }

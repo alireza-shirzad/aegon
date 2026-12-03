@@ -430,14 +430,132 @@ pub fn history_client_breakdown<H: HashSuite<Fr>>(
 
 // ---------- server ------------------------------------------------------
 
-/// The dictionary's IVC prover and the folded states it keeps.
-struct IvcState {
+/// Epochs whose fold time is kept, for statistics.
+const FOLD_TIMES_KEPT: usize = 4096;
+
+/// The dictionary's IVC: publishes queue each epoch to a worker thread that
+/// folds them in order, off the publish path; fast-forward proofs compress
+/// a folded state, waiting for its fold if need be.
+struct Ivc {
     ivc: Arc<AegonIvc>,
-    prover: IvcAuditProver,
+    /// Epochs to fold, in publish order.
+    queue: Mutex<std::sync::mpsc::Sender<FoldJob>>,
+    state: Mutex<IvcState>,
+    /// Signalled after every fold.
+    folded_cv: std::sync::Condvar,
+}
+
+/// One epoch for the fold worker.
+struct FoldJob {
+    epoch: u64,
+    points: Vec<crate::ivc::fs_poseidon::EpochPoints>,
+    sigma: Vec<crate::ivc::fs_poseidon::SigmaWitness>,
+}
+
+struct IvcState {
+    /// Last epoch published (queued for folding).
+    queued: u64,
+    /// Last epoch folded.
+    folded_to: u64,
+    /// Set if a fold failed; the IVC cannot continue past it.
+    failed: Option<String>,
     /// Folded (uncompressed) proof after each recent epoch.
     folded: BTreeMap<u64, AuditProof>,
     /// Compressed proofs already produced, by epoch.
     compressed: BTreeMap<u64, Arc<Vec<u8>>>,
+    /// Time each recent epoch took to fold.
+    fold_ns: BTreeMap<u64, u64>,
+}
+
+impl Ivc {
+    /// Starts the fold worker for a prover at `epoch`.
+    fn start(ivc: Arc<AegonIvc>, mut prover: IvcAuditProver, epoch: u64) -> Arc<Self> {
+        let (tx, rx) = std::sync::mpsc::channel::<FoldJob>();
+        let this = Arc::new(Self {
+            ivc,
+            queue: Mutex::new(tx),
+            state: Mutex::new(IvcState {
+                queued: epoch,
+                folded_to: epoch,
+                failed: None,
+                folded: BTreeMap::new(),
+                compressed: BTreeMap::new(),
+                fold_ns: BTreeMap::new(),
+            }),
+            folded_cv: std::sync::Condvar::new(),
+        });
+        // The worker holds a weak reference, so dropping the dictionary
+        // closes the queue and ends it.
+        let weak = Arc::downgrade(&this);
+        std::thread::Builder::new()
+            .name("aegon-ivc-fold".into())
+            .spawn(move || {
+                for job in rx {
+                    let t = std::time::Instant::now();
+                    let r = prover
+                        .fold_epoch(&job.points, &job.sigma)
+                        .map(|()| prover.proof().expect("folded").clone());
+                    let ns = t.elapsed().as_nanos() as u64;
+                    let Some(this) = weak.upgrade() else { return };
+                    let mut st = this.state.lock().unwrap();
+                    match r {
+                        Ok(proof) => {
+                            st.folded.insert(job.epoch, proof);
+                            keep_last(&mut st.folded, IVC_RETAIN);
+                            st.fold_ns.insert(job.epoch, ns);
+                            keep_last(&mut st.fold_ns, FOLD_TIMES_KEPT);
+                            st.folded_to = job.epoch;
+                        }
+                        Err(e) => {
+                            st.failed = Some(format!("IVC fold of epoch {}: {e}", job.epoch));
+                        }
+                    }
+                    drop(st);
+                    this.folded_cv.notify_all();
+                    if this.state.lock().unwrap().failed.is_some() {
+                        return;
+                    }
+                }
+            })
+            .expect("spawn IVC fold worker");
+        this
+    }
+
+    /// Queues epoch `c` for folding. Called in publish order.
+    fn enqueue(&self, c: &EpochCommitment<Bn254, Pcs>) -> Result<()> {
+        let job = FoldJob {
+            epoch: c.epoch,
+            points: epoch_commitments(c),
+            sigma: epoch_sigma_witnesses(c).map_err(dir_err)?,
+        };
+        self.state.lock().unwrap().queued = c.epoch;
+        self.queue
+            .lock()
+            .unwrap()
+            .send(job)
+            .map_err(|_| VkdError::Directory("IVC fold worker stopped".into()))
+    }
+
+    /// Waits until `epoch` is folded; returns its folded proof.
+    fn wait_folded(&self, epoch: u64) -> Result<AuditProof> {
+        let mut st = self.state.lock().unwrap();
+        loop {
+            if let Some(e) = &st.failed {
+                return Err(VkdError::Directory(e.clone()));
+            }
+            if epoch > st.queued {
+                return Err(VkdError::NotFound(format!(
+                    "epoch {epoch} is not published"
+                )));
+            }
+            if st.folded_to >= epoch {
+                return st.folded.get(&epoch).cloned().ok_or_else(|| {
+                    VkdError::NotFound(format!("IVC state for epoch {epoch} is not kept"))
+                });
+            }
+            st = self.folded_cv.wait(st).unwrap();
+        }
+    }
 }
 
 fn keep_last<V>(m: &mut BTreeMap<u64, V>, n: usize) {
@@ -452,7 +570,7 @@ pub struct AegonVkd<H: HashSuite<Fr> = Sha256Hash> {
     values: Arc<RwLock<HashMap<Label, Value>>>,
     params: AegonParams,
     masking: Option<Arc<MaskingSet<Bn254, Pcs>>>,
-    ivc: Option<Arc<Mutex<IvcState>>>,
+    ivc: Option<Arc<Ivc>>,
     /// Server time by part of the most recent lookup or history call.
     last_breakdown: Arc<Mutex<Vec<(String, u64)>>>,
 }
@@ -575,12 +693,7 @@ impl<H: HashSuite<Fr> + Send + Sync + 'static> AegonVkd<H> {
         }
         let prover = IvcAuditProver::new(Arc::clone(&ivc.params), &genesis).map_err(dir_err)?;
         self.params.ivc = Some(Arc::clone(&ivc));
-        self.ivc = Some(Arc::new(Mutex::new(IvcState {
-            ivc,
-            prover,
-            folded: BTreeMap::new(),
-            compressed: BTreeMap::new(),
-        })));
+        self.ivc = Some(Ivc::start(ivc, prover, 0));
         Ok(self)
     }
 
@@ -643,19 +756,12 @@ where
         let ivc = self.ivc.clone();
         let c = self
             .blocking(move |a| {
-                // The IVC lock is taken first and held through the fold,
-                // so epochs are folded in publish order.
-                let mut ivc = ivc.as_ref().map(|m| m.lock().unwrap());
-                let c = a.write().unwrap().publish(&updates).map_err(dir_err)?;
-                if let Some(state) = ivc.as_deref_mut() {
-                    let sigma = epoch_sigma_witnesses(&c).map_err(dir_err)?;
-                    state
-                        .prover
-                        .fold_epoch(&epoch_commitments(&c), &sigma)
-                        .map_err(dir_err)?;
-                    let folded = state.prover.proof().expect("folded").clone();
-                    state.folded.insert(c.epoch, folded);
-                    keep_last(&mut state.folded, IVC_RETAIN);
+                let mut a = a.write().unwrap();
+                let c = a.publish(&updates).map_err(dir_err)?;
+                // Queued under the write lock, so in publish order. The
+                // fold runs on the IVC worker, not here.
+                if let Some(ivc) = &ivc {
+                    ivc.enqueue(&c)?;
                 }
                 Ok(c)
             })
@@ -721,17 +827,38 @@ where
             .ivc
             .clone()
             .ok_or_else(|| VkdError::Invalid("this dictionary does not run IVC".into()))?;
-        let (params, folded) = {
-            let state = ivc.lock().unwrap();
+        // Wait (off the async runtime) for the epoch's fold.
+        let t = std::time::Instant::now();
+        let waiter = Arc::clone(&ivc);
+        let folded = tokio::task::spawn_blocking(move || waiter.wait_folded(epoch))
+            .await
+            .map_err(|e| VkdError::Directory(format!("IVC wait failed: {e}")))??;
+        let wait_ns = t.elapsed().as_nanos() as u64;
+        let (params, mut parts) = {
+            let state = ivc.state.lock().unwrap();
+            let mut times: Vec<u64> = state.fold_ns.values().copied().collect();
+            times.sort_unstable();
+            let parts = vec![
+                ("wait_fold_ns".to_string(), wait_ns),
+                (
+                    "fold_ns".into(),
+                    state.fold_ns.get(&epoch).copied().unwrap_or(0),
+                ),
+                ("fold_backlog".into(), state.queued - state.folded_to),
+                ("folds".into(), times.len() as u64),
+                (
+                    "fold_median_ns".into(),
+                    times.get(times.len() / 2).copied().unwrap_or(0),
+                ),
+                ("fold_max_ns".into(), times.last().copied().unwrap_or(0)),
+            ];
             if let Some(p) = state.compressed.get(&epoch) {
-                *self.last_breakdown.lock().unwrap() =
-                    vec![("cached".into(), 1), ("compress_ns".into(), 0)];
+                let mut all = vec![("cached".to_string(), 1), ("compress_ns".into(), 0)];
+                all.extend(parts);
+                *self.last_breakdown.lock().unwrap() = all;
                 return Ok(AegonFastForwardProof(Arc::clone(p)));
             }
-            let folded = state.folded.get(&epoch).cloned().ok_or_else(|| {
-                VkdError::NotFound(format!("IVC state for epoch {epoch} is not kept"))
-            })?;
-            (Arc::clone(&state.ivc), folded)
+            (Arc::clone(&ivc.ivc), parts)
         };
         let t = std::time::Instant::now();
         let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
@@ -741,12 +868,14 @@ where
         })
         .await
         .map_err(|e| VkdError::Directory(format!("IVC compression failed: {e}")))??;
-        *self.last_breakdown.lock().unwrap() = vec![
-            ("cached".into(), 0),
+        let mut all = vec![
+            ("cached".to_string(), 0),
             ("compress_ns".into(), t.elapsed().as_nanos() as u64),
         ];
+        all.append(&mut parts);
+        *self.last_breakdown.lock().unwrap() = all;
         let bytes = Arc::new(bytes);
-        let mut state = ivc.lock().unwrap();
+        let mut state = ivc.state.lock().unwrap();
         state.compressed.insert(epoch, Arc::clone(&bytes));
         keep_last(&mut state.compressed, IVC_RETAIN);
         Ok(AegonFastForwardProof(bytes))

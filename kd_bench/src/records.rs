@@ -129,6 +129,17 @@ pub struct FastForwardSample {
     pub cached: bool,
     /// The shard's compression time; 0 when `cached`.
     pub compress_ns: u64,
+    /// IVC folding runs on a background worker per shard, fed by
+    /// publishes. How long this request waited for its epoch's fold.
+    pub wait_fold_ns: u64,
+    /// How long the shard took to fold this epoch.
+    pub fold_ns: u64,
+    /// Epochs published but not yet folded when the request arrived.
+    pub fold_backlog: u64,
+    /// The shard's recent folds (up to 4096 epochs): count, median, max.
+    pub folds: u64,
+    pub fold_median_ns: u64,
+    pub fold_max_ns: u64,
     /// Client verification time, single-threaded.
     pub verify_ns: u64,
     pub verify_ok: bool,

@@ -48,6 +48,13 @@ serves later requests at that epoch from cache. Each sample records
 `fast_forward.compress` and `fast_forward.cached` give the count and median
 time of each kind. A level has at most one uncached sample per shard.
 
+Folding each epoch into a shard's IVC runs on a background worker, fed by
+publishes, so publish times exclude it. Each sample also records the shard's
+fold time for that epoch (`fold_ns`), how long the request waited for that
+fold (`wait_fold_ns`), the backlog of unfolded epochs (`fold_backlog`), and
+the median and max fold time over the shard's recent epochs
+(`folds`, `fold_median_ns`, `fold_max_ns`).
+
 ### Aegon cost breakdowns
 
 Each Aegon lookup sample also has `lookup_breakdown` and `history_breakdown`,
