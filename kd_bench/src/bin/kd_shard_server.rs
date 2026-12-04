@@ -1,7 +1,7 @@
 //! One shard, served over TCP: AKD over a local MySQL (`--dict akd`), an
 //! in-memory IronDict (`--dict irondict`), or Aegon (`--dict aegon`), which
-//! keeps its tables in memory and its history records in the local MySQL
-//! (`--history-store`).
+//! keeps its tables in memory and its history records in one database of
+//! its choice (`--history-store`: an embedded RocksDB by default).
 //!
 //! A hiding Aegon shard also serves masking control (`--masking-control`):
 //! masking servers attach to and detach from it at runtime, and without
@@ -22,12 +22,15 @@ enum Dict {
     Aegon,
 }
 
-/// Where an Aegon shard keeps its history records.
+/// The one database an Aegon shard keeps its history records in. Any
+/// `aegon::HistoryStore` can be added here.
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum HistoryStoreKind {
-    /// The shard's MySQL (`--mysql-*`), table `aegon_history`.
+    /// An embedded RocksDB in directory `--history-path`.
+    Rocksdb,
+    /// A MySQL server (`--mysql-*`), table `aegon_history`.
     Mysql,
-    /// A file (`--history-file`).
+    /// An append-only file at `--history-path`.
     File,
     /// Memory: only for small dictionaries (records are 10–21 KB per label).
     Memory,
@@ -62,11 +65,12 @@ struct Args {
     #[arg(long, default_value_t = 1)]
     history_changes: usize,
     /// Aegon: where to keep history records (emptied at start).
-    #[arg(long, value_enum, default_value = "mysql")]
+    #[arg(long, value_enum, default_value = "rocksdb")]
     history_store: HistoryStoreKind,
-    /// Aegon with `--history-store file`: the file.
-    #[arg(long, required_if_eq("history_store", "file"))]
-    history_file: Option<std::path::PathBuf>,
+    /// Aegon with `--history-store rocksdb` or `file`: the database
+    /// directory or file (deleted and recreated at start).
+    #[arg(long, default_value = "aegon-history")]
+    history_path: std::path::PathBuf,
     /// Aegon: KZH-k's k (default: the preset for `--log-capacity`).
     #[arg(long)]
     kzh_k: Option<usize>,
@@ -161,13 +165,16 @@ async fn main() -> std::io::Result<()> {
                     .expect("Aegon dictionary")
                     .with_history_retention(args.history_changes);
             let store: Box<dyn aegon::HistoryStore> = match args.history_store {
+                HistoryStoreKind::Rocksdb => Box::new(
+                    kd_bench::RocksDbHistoryStore::create(&args.history_path)
+                        .expect("history store in RocksDB"),
+                ),
                 HistoryStoreKind::Mysql => Box::new(
                     kd_bench::MySqlHistoryStore::create(&args.mysql)
                         .expect("history store in MySQL"),
                 ),
                 HistoryStoreKind::File => Box::new(
-                    aegon::FileHistoryStore::create(args.history_file.as_ref().expect("required"))
-                        .expect("history file"),
+                    aegon::FileHistoryStore::create(&args.history_path).expect("history file"),
                 ),
                 HistoryStoreKind::Memory => Box::new(aegon::MemoryHistoryStore::default()),
             };
@@ -195,7 +202,8 @@ async fn main() -> std::io::Result<()> {
                 args.history_changes,
                 match args.history_store {
                     HistoryStoreKind::Mysql => format!("MySQL `{}`.aegon_history", args.mysql.mysql_db),
-                    HistoryStoreKind::File => format!("{:?}", args.history_file),
+                    HistoryStoreKind::Rocksdb => format!("RocksDB {:?}", args.history_path),
+                    HistoryStoreKind::File => format!("file {:?}", args.history_path),
                     HistoryStoreKind::Memory => "memory".into(),
                 },
                 if args.zk { args.masking_control.to_string() } else { "off".into() },

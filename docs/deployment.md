@@ -96,16 +96,22 @@ A query for more changes than are kept fails, unless the label never
 changed more often.
 
 Records take 10–21 KB per label (more as the table fills, since new labels
-probe more slots). `kd_shard_server` keeps them in the shard's MySQL by
-default (`--history-store mysql`, table `aegon_history` in `--mysql-db`,
-emptied at start), the same database an AKD shard keeps its tree in; the
-cluster script starts one on every Aegon shard (`HISTORY=mysql`). A publish
-reads the records it extends in one batch and writes its records with
-multi-row upserts. In InnoDB a 20 KB record fills two 16 KB pages, so the
-table is about 1.65x the records' size. `--history-store file
---history-file <path>` appends them to a file instead (not compacted: each
-change appends a new copy), and `--history-store memory` keeps them in
-memory, for small shards only.
+probe more slots). Each shard keeps them in one database, chosen with
+`kd_shard_server --history-store` and emptied at start:
+
+| `--history-store` | where | on disk |
+| :-- | :-- | :-- |
+| `rocksdb` (default) | embedded RocksDB in `--history-path`, records in blob files | 1.15–1.3x |
+| `mysql` | table `aegon_history` in a MySQL server (`--mysql-*`), as AKD's | 1.65–1.9x |
+| `file` | append-only file at `--history-path` (each change appends a copy) | 1.0x plus old copies |
+| `memory` | the shard's memory; small shards only | — |
+
+Any other database can be added by implementing `aegon::HistoryStore`
+(get, batched get, batched put, clear, size). A publish reads the records it
+extends in one batched get and writes its records in one batched put.
+Measured on one VM with 2 GB of 20 KB records: RocksDB writes 210–230 MB/s
+and reads one record in 19 µs; MySQL (the cluster's settings) writes 50–60
+MB/s and reads one in 190 µs.
 
 ## Benchmark cluster on GCE
 
