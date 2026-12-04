@@ -34,8 +34,13 @@ use sharded_kd::{
 type AegonScheme = aegon::vkd::AegonScheme<aegon::Sha256Hash>;
 /// AKD's verifiers for WhatsApp's configuration.
 type AkdScheme = akd::vkd::AkdScheme<akd::WhatsAppV1Configuration>;
-/// The complete key history, the query the original benchmark measured.
-const COMPLETE: AkdHistoryParams = AkdHistoryParams(HistoryParams::Complete);
+/// The history query measured for AKD and Aegon: the most recent value
+/// changes, as many as an Aegon shard keeps by default (the paper's window).
+/// Labels are immutable, so a label's history is its registration and its
+/// value changes.
+const HISTORY_CHANGES: usize = aegon::vkd::DEFAULT_HISTORY_RETENTION;
+/// AKD's form of that query.
+const AKD_HISTORY: AkdHistoryParams = AkdHistoryParams(HistoryParams::MostRecent(HISTORY_CHANGES));
 
 type Sharded<S> = ShardedDirectory<RemoteShard<S>, EcVrfRouter, MerkleVc>;
 
@@ -51,6 +56,16 @@ trait BenchScheme: VkdScheme {
     fn history_bytes(p: &Self::HistoryProof) -> u64;
     /// Versions a history proof covers.
     fn history_entries(p: &Self::HistoryProof) -> u64;
+    /// The query for the `n` most recent changes (`None`: the whole
+    /// history), for directories that answer it (`--history-depths`).
+    fn depth_query(_n: Option<u64>) -> Option<Self::HistoryParams> {
+        None
+    }
+    /// Whether a history proof says it is the label's whole history, for
+    /// directories whose proofs say so.
+    fn history_complete(_p: &Self::HistoryProof) -> Option<bool> {
+        None
+    }
     /// Whether an audit depends on every earlier epoch (Aegon's
     /// Fiat-Shamir chain). If so, the benchmark keeps an auditor that
     /// follows every epoch from genesis, and audit samples check the last
@@ -79,9 +94,16 @@ trait BenchScheme: VkdScheme {
 }
 
 impl BenchScheme for AkdScheme {
-    /// The complete history, as in the original benchmark.
+    /// The most recent changes, as for Aegon (with the default
+    /// `--history-updates`, a sampled label's whole history).
     fn history_query(_: u64) -> AkdHistoryParams {
-        COMPLETE
+        AKD_HISTORY
+    }
+    fn depth_query(n: Option<u64>) -> Option<AkdHistoryParams> {
+        Some(AkdHistoryParams(match n {
+            None => HistoryParams::Complete,
+            Some(n) => HistoryParams::MostRecent(n as usize),
+        }))
     }
     fn value_len(p: &akd::vkd::AkdLookupProof) -> u64 {
         p.0.value.0.len() as u64
@@ -115,7 +137,13 @@ impl BenchScheme for AegonScheme {
     /// The last value changes, as many as a shard keeps by default (the
     /// paper's window): the whole history if the label changed less often.
     fn history_query(_: u64) -> u64 {
-        aegon::vkd::DEFAULT_HISTORY_RETENTION as u64
+        HISTORY_CHANGES as u64
+    }
+    fn depth_query(n: Option<u64>) -> Option<u64> {
+        Some(n.unwrap_or(u64::MAX))
+    }
+    fn history_complete(p: &aegon::vkd::AegonHistoryProof) -> Option<bool> {
+        Some(p.0.complete)
     }
     fn value_len(p: &aegon::vkd::AegonLookupProof) -> u64 {
         p.value.len() as u64
@@ -243,18 +271,19 @@ struct Args {
     throughput_lookup_kind: String,
     #[arg(long, default_value_t = 1)]
     prefill_seed: u64,
-    /// Aegon: value updates given to each sampled label before its level's
-    /// last preload batch (one publish each). With its registration, a
+    /// Value updates given to each sampled label before its level's last
+    /// preload batch (one publish each), for every directory. With its registration, a
     /// label then has this many changes plus one: the default 4 gives 5,
     /// exactly what a shard keeps by default, so every history query
     /// (`--history-depths`) is answerable.
     #[arg(long, default_value_t = 4)]
     history_updates: u32,
-    /// Aegon: history queries measured per level, as numbers of most recent
-    /// changes, or `full` for the whole history. A depth beyond what the
-    /// shards keep (`kd_shard_server --history-changes`) is answered only if
-    /// the label's history is shorter; otherwise it is recorded as not
-    /// retained.
+    /// AKD and Aegon: history queries measured per level, as numbers of
+    /// most recent changes, or `full` for the whole history. For Aegon, a
+    /// depth beyond what the shards keep (`kd_shard_server
+    /// --history-changes`) is answered only if the label's history is
+    /// shorter; otherwise it is recorded as not retained. AKD keeps every
+    /// version. IronDict has no per-label change history, so it skips this.
     #[arg(long, value_delimiter = ',', default_value = "1,5,full")]
     history_depths: Vec<String>,
     #[arg(long)]
@@ -625,17 +654,18 @@ impl<S: BenchScheme> ShardedTarget<S> {
     }
 }
 
-impl ShardedTarget<AegonScheme> {
+impl<S: BenchScheme> ShardedTarget<S> {
     /// One history query of `depth` (a number of most recent changes, or
     /// `full`) for `label_idx`: coordinator and shard time, client
     /// verification, bytes, and the cost breakdown.
     async fn history_depth_sample(&self, label_idx: u64, depth: &str) -> serde_json::Value {
         let (dir, params) = (&self.dir, &self.params);
         let label = label_of(label_idx);
-        let n: u64 = match depth {
-            "full" => u64::MAX,
-            d => d.parse().expect("--history-depths: a number or `full`"),
-        };
+        let n = S::depth_query(match depth {
+            "full" => None,
+            d => Some(d.parse().expect("--history-depths: a number or `full`")),
+        })
+        .expect("this directory answers history depths");
         let top = dir.top().await;
         let t = Instant::now();
         let h = match dir.history(&label, &n).await {
@@ -657,7 +687,7 @@ impl ShardedTarget<AegonScheme> {
             let cs: Vec<_> = h.at.iter().map(|o| o.commitment.clone()).collect();
             breakdown(
                 server_parts,
-                AegonScheme::history_client_breakdown(&params.inner, &cs, &label, &h.inner),
+                S::history_client_breakdown(&params.inner, &cs, &label, &h.inner),
             )
         } else {
             BTreeMap::new()
@@ -666,8 +696,8 @@ impl ShardedTarget<AegonScheme> {
             "depth": depth,
             "label_idx": label_idx,
             "ok": ok,
-            "entries": h.inner.0.changes.len(),
-            "complete": h.inner.0.complete,
+            "entries": S::history_entries(&h.inner),
+            "complete": S::history_complete(&h.inner),
             "coordinator_ns": coordinator_ns,
             "shard_server_ns": shard_server_ns,
             "verify_ns": verify_ns,
@@ -769,7 +799,7 @@ impl LookupHandle {
     async fn run(&self, label: &[u8], history: bool) -> bool {
         match (self, history) {
             (Self::Unsharded(s), false) => s.lookup(label).await.is_ok(),
-            (Self::Unsharded(s), true) => s.history(label, &COMPLETE).await.is_ok(),
+            (Self::Unsharded(s), true) => s.history(label, &AKD_HISTORY).await.is_ok(),
             (Self::ShardedAkd(d), h) => ShardedTarget::run(d, label, h).await,
             (Self::ShardedIron(d), h) => ShardedTarget::run(d, label, h).await,
             (Self::ShardedAegon(d), h) => ShardedTarget::run(d, label, h).await,
@@ -860,12 +890,17 @@ impl Target {
                 m.data_bytes = AkdScheme::value_len(&p);
 
                 let t = Instant::now();
-                let h = shard.history(&label, &COMPLETE).await.expect("history");
+                let h = shard.history(&label, &AKD_HISTORY).await.expect("history");
                 m.hist_ns = ns(t);
                 let t = Instant::now();
-                m.ok_h =
-                    AkdScheme::verify_history(pp, std::slice::from_ref(cur), &label, &COMPLETE, &h)
-                        .is_ok();
+                m.ok_h = AkdScheme::verify_history(
+                    pp,
+                    std::slice::from_ref(cur),
+                    &label,
+                    &AKD_HISTORY,
+                    &h,
+                )
+                .is_ok();
                 m.hist_verify_ns = ns(t);
                 m.inner_hist_bytes = AkdScheme::history_bytes(&h);
                 m.hist_bytes = m.inner_hist_bytes;
@@ -1130,11 +1165,7 @@ async fn main() {
     let mut levels = Vec::new();
     // Value versions of the history-change publishes (0 is the preload).
     let mut version = 0u32;
-    let history_updates = if args.dict == Dict::Aegon {
-        args.history_updates
-    } else {
-        0
-    };
+    let history_updates = args.history_updates;
 
     for (level, &target_count) in preload_counts.iter().enumerate() {
         eprintln!(
@@ -1151,17 +1182,16 @@ async fn main() {
             (PublishTotals::default(), PublishTotals::default());
         while current < target_count {
             let mut n = (args.publish_batch_size as u64).min(target_count - current);
-            // Aegon and IronDict sample labels registered before the last
+            // Labels are sampled from those registered before the last
             // batch (see `pool` below), so a level loaded in one batch is
             // split in two to have such labels.
-            let samples_prior = matches!(args.dict, Dict::Aegon | Dict::Irondict);
-            if samples_prior && current == 0 && n == target_count && n > 1 {
+            if current == 0 && n == target_count && n > 1 {
                 n /= 2;
             }
             if history_updates > 0 && current + n == target_count {
-                // The last batch. Aegon: change the sampled labels' values
-                // first, so their history has changes and the audited epoch
-                // is still this batch.
+                // The last batch. Change the sampled labels' values first
+                // (labels are immutable; values change), so their history
+                // has changes and the audited epoch is still this batch.
                 if current > 0 {
                     let ids: Vec<u64> = (0..args.samples_per_level)
                         .map(|_| rng.random_range(0..current))
@@ -1201,12 +1231,13 @@ async fn main() {
         }
         eprintln!("  preload wall {:.1}s", t_pre.elapsed().as_secs_f64());
 
-        // IronDict's history query is "unchanged since the shard's previous
-        // epoch", so sample labels that already existed then (registered
-        // before the last preload batch). AKD samples every label.
-        let pool = match args.dict {
-            Dict::Irondict | Dict::Aegon if current > last_batch => current - last_batch,
-            _ => current.max(1),
+        // Sample labels registered before the last preload batch (the
+        // ones given value updates; IronDict's history query is "unchanged
+        // since the shard's previous epoch", so they must exist then).
+        let pool = if current > last_batch {
+            current - last_batch
+        } else {
+            current.max(1)
         };
         let mut lookups = Vec::with_capacity(args.samples_per_level);
         for i in 0..args.samples_per_level {
@@ -1225,15 +1256,19 @@ async fn main() {
             pct(lookups.iter().map(|s| s.verify_lookup_history_ns as f64 / 1e6).collect(), 50.0),
         );
 
-        // Aegon: history at several depths, on the same labels.
-        let history_depths = match &target {
-            Target::ShardedAegon(t) => {
-                let mut samples = Vec::new();
-                for d in &args.history_depths {
-                    for s in &lookups {
-                        samples.push(t.history_depth_sample(s.label_idx, d).await);
-                    }
-                }
+        // AKD and Aegon: history at several depths, on the same labels.
+        let mut samples = Vec::new();
+        for d in &args.history_depths {
+            for s in &lookups {
+                samples.push(match &target {
+                    Target::ShardedAegon(t) => t.history_depth_sample(s.label_idx, d).await,
+                    Target::ShardedAkd(t) => t.history_depth_sample(s.label_idx, d).await,
+                    _ => continue,
+                });
+            }
+        }
+        let history_depths = match samples.is_empty() {
+            false => {
                 let summary = history_depth_summary(&args.history_depths, &samples);
                 for d in summary.as_array().into_iter().flatten() {
                     eprintln!(
@@ -1249,7 +1284,7 @@ async fn main() {
                 }
                 json!({ "summary": summary, "samples": samples })
             }
-            _ => serde_json::Value::Null,
+            true => serde_json::Value::Null,
         };
 
         let mut audits = Vec::new();
@@ -1423,16 +1458,22 @@ fn write_output(
             "preload_counts": preload_counts,
             "fill_percents": args.fill_percents,
             "dict": format!("{:?}", args.dict).to_lowercase(),
+            // Labels are immutable (a label is never renamed, deleted or
+            // re-registered); values change. Every directory gets the same
+            // workload: labels sampled from before the last preload batch,
+            // each given history_updates value updates before it.
+            "labels_immutable": true,
             "history_query": match args.dict {
-                Dict::Akd => "complete key history",
+                Dict::Akd | Dict::Aegon => "the last 5 value changes (fewer if that is the \
+                                            whole history)",
                 Dict::Irondict => "self-audit: unchanged since the shard's previous epoch \
-                                   (labels sampled from before the last preload batch)",
-                Dict::Aegon => "the last 5 value changes (fewer if that is the whole \
-                                history; labels sampled from before the last preload batch, \
-                                each given history_updates value updates before it)",
+                                   (IronDict has no per-label change history)",
             },
-            "history_updates": if args.dict == Dict::Aegon { args.history_updates } else { 0 },
-            "history_depths": if args.dict == Dict::Aegon { args.history_depths.clone() } else { vec![] },
+            "history_updates": args.history_updates,
+            "history_depths": match (args.mode, args.dict) {
+                (Mode::Sharded, Dict::Akd | Dict::Aegon) => args.history_depths.clone(),
+                _ => vec![],
+            },
         },
         "setup_ms": setup_ms,
         "initial_prefill_ms": 0,

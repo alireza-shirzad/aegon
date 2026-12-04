@@ -15,18 +15,22 @@ MySQL storage as in WhatsApp's deployment, and IronDict sharded the same way.
     over remote shards; this process is the coordinator and the client.
     IronDict's client derives the shards' SRS from the same `--iron-seed`.
 
-Aegon: before each level's last preload batch, the labels to be sampled get
-`--history-updates` (default 4) value updates, one publish each
+Labels are immutable: a label is never renamed, deleted or re-registered;
+only its value changes. Every directory gets the same workload. Before each
+level's last preload batch, the labels to be sampled get `--history-updates`
+(default 4) value updates, one publish each
 (`history_updates_publish_ms_total`). With its registration a label then has
-5 changes, what a shard keeps by default (`kd_shard_server
---history-changes`), so the history query (the last 5) and every depth in
+5 versions, what an Aegon shard keeps by default (`kd_shard_server
+--history-changes`), so the history query and every depth in
 `--history-depths` are answerable. The audited epoch is still the last
-preload batch. Aegon and IronDict sample labels registered before a level's
+preload batch. Labels are sampled from those registered before a level's
 last batch, so a level preloaded in one batch is split in two.
 
-History queries: AKD's complete key history. IronDict's self-audit,
-"unchanged since the shard's previous epoch" (two openings whatever the
-start epoch), on labels registered before the last preload batch.
+History queries: AKD and Aegon, the last 5 value changes (AKD's
+`HistoryParams::MostRecent(5)`; with the default updates, a sampled label's
+whole history). IronDict has no per-label change history; its query is the
+self-audit "unchanged since the shard's previous epoch" (two openings
+whatever the start epoch).
 
 ## Output
 
@@ -58,14 +62,15 @@ statistics once per level after every timed phase.
 | `masking.inline_packages`, `inline_ns` | packages the shard built itself: count, total build time |
 | `masking.servers_packages_built`, `servers_build_ns` | what the attached masking servers built in total (a server shared by several shards is reported by each) |
 
-### Aegon history depths
+### History depths (AKD and Aegon, sharded)
 
 `history_depths.samples[]` has one query per sampled label per depth in
 `--history-depths` (default `1,5,full`): `entries`, `complete`,
 `coordinator_ns`, `shard_server_ns`, `verify_ns`, `bytes`, and the
 breakdown below. `history_depths.summary` gives per depth the number
-verified and the medians. A depth beyond what the shards keep fails with
-"not retained" unless the label's history is shorter; to measure, e.g.,
+verified and the medians. AKD's `full` is `HistoryParams::Complete`, and
+its `complete` is null. For Aegon, a depth beyond what the shards keep fails
+with "not retained" unless the label's history is shorter; to measure, e.g.,
 depth 10, start the shards with `--history-changes 10` and run with
 `--history-updates 9`.
 
