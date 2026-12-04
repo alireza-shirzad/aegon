@@ -28,14 +28,15 @@
 # Environment (defaults):
 #   PROJECT=aegon-507615  ZONE=us-central1-a  N_SHARDS=8  DICT=akd
 #   MACHINE_TYPE=n2-standard-16  SHARD_DISK_GB=500 (akd) / 100 (irondict) /
-#     Aegon: 200 up to 2^23 slots, 350 at 2^24, 600 at 2^25 (100 with HISTORY=memory)
-#   BENCH_DISK_GB=100  MYSQL_BUFFER_POOL=36G  RUN=run-<timestamp>
+#     Aegon: 350 up to 2^23 slots, 600 at 2^24, 1100 at 2^25 (100 with HISTORY=memory)
+#   BENCH_DISK_GB=100  MYSQL_BUFFER_POOL=36G (akd) / 4G (aegon)  RUN=run-<timestamp>
 #   IronDict, Aegon: SHARD_LOG_CAPACITY=23 (log2 slots per shard)
 #   IronDict: IRON_SEED=1
 #   Aegon: IVC=true (one IVC per shard)  KZH_K=<preset>
 #          MASKING=local|none  MASKING_PRODUCERS=4
-#          HISTORY=file|memory (where shards keep history records; file:
-#          ~/history.bin on the shard's disk)  HISTORY_CHANGES=1
+#          HISTORY=mysql|file|memory (where shards keep history records;
+#          mysql: the shard's MySQL, as AKD's tree; file: ~/history.bin on the
+#          shard's disk)  HISTORY_CHANGES=1
 #
 # Aegon shards are hiding. With MASKING=local each shard draws masking
 # packages from a masking server on its own VM (MASKING_PRODUCERS threads);
@@ -57,18 +58,19 @@ IVC="${IVC:-true}"
 KZH_K="${KZH_K:-}"
 MASKING="${MASKING:-local}"
 MASKING_PRODUCERS="${MASKING_PRODUCERS:-4}"
-HISTORY="${HISTORY:-file}"
+HISTORY="${HISTORY:-mysql}"
 HISTORY_CHANGES="${HISTORY_CHANGES:-1}"
-# Aegon with HISTORY=file keeps every label's history record on the shard's
-# disk: measured 117 GB at 90% of 2^23 slots (about 15.5 KB per label, 21 KB
-# near full), so the disk scales with SHARD_LOG_CAPACITY: 200 GB up to 2^23,
-# 350 GB at 2^24, 600 GB at 2^25, doubling per bit beyond.
+# Aegon keeps every label's history record on the shard's disk: measured
+# 117 GB of records at 90% of 2^23 slots (about 15.5 KB per label, 21 KB near
+# full). In MySQL a record takes about 1.65x its size (a 20 KB record fills two
+# 16 KB pages), so the disk scales with SHARD_LOG_CAPACITY: 350 GB up to 2^23,
+# 600 GB at 2^24, 1100 GB at 2^25, doubling per bit beyond.
 aegon_disk_gb() {
   local l=$SHARD_LOG_CAPACITY
-  if [[ "$HISTORY" != file ]]; then echo 100
-  elif (( l <= 23 )); then echo 200
-  elif (( l == 24 )); then echo 350
-  else echo $(( 600 << (l - 25) )); fi
+  if [[ "$HISTORY" == memory ]]; then echo 100
+  elif (( l <= 23 )); then echo 350
+  elif (( l == 24 )); then echo 600
+  else echo $(( 1100 << (l - 25) )); fi
 }
 case "$DICT" in
   akd) SHARD_DISK_GB="${SHARD_DISK_GB:-500}" ;;
@@ -76,7 +78,10 @@ case "$DICT" in
   *) SHARD_DISK_GB="${SHARD_DISK_GB:-100}" ;;
 esac
 BENCH_DISK_GB="${BENCH_DISK_GB:-100}"
-MYSQL_BUFFER_POOL="${MYSQL_BUFFER_POOL:-36G}"
+# AKD's tree lives in MySQL; Aegon's tables live in the shard's own memory
+# and MySQL holds only history records, so it gets a small pool.
+if [[ "$DICT" == aegon ]]; then MYSQL_BUFFER_POOL="${MYSQL_BUFFER_POOL:-4G}"
+else MYSQL_BUFFER_POOL="${MYSQL_BUFFER_POOL:-36G}"; fi
 IMAGE_FAMILY="ubuntu-2604-lts-amd64"
 RUN="${RUN:-run-$(date +%Y%m%d-%H%M%S)}"
 
@@ -98,7 +103,10 @@ log() { echo "[$(date +%H:%M:%S)] $*"; }
 die() { echo "error: $*" >&2; exit 1; }
 shard_name() { echo "${SHARD_TAG}-$1"; }
 bench_name() { echo "${BENCH_TAG}"; }
-history_file_arg() { [[ "$HISTORY" == file ]] && echo "--history-file \$HOME/history.bin" || true; }
+history_store_args() {
+  echo "--history-store $HISTORY"
+  [[ "$HISTORY" == file ]] && echo "--history-file \$HOME/history.bin" || true
+}
 all_names() { for i in $(seq 0 $((N_SHARDS - 1))); do shard_name "$i"; done; bench_name; }
 
 remote() { local vm="$1"; shift; gc compute ssh "$vm" --zone="$ZONE" --tunnel-through-iap --quiet --command="$*"; }
@@ -185,7 +193,7 @@ cmd_deploy() {
       set -e
       vm="$(shard_name "$i")"
       copy_to "$vm" "$bin/kd_shard_server"
-      if [[ "$DICT" == akd ]]; then
+      if [[ "$DICT" == akd || ( "$DICT" == aegon && "$HISTORY" == mysql ) ]]; then
         remote "$vm" "command -v docker >/dev/null || (sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker.io >/dev/null); sudo docker pull -q mysql:8.4 >/dev/null"
       fi
       log "$vm deployed"
@@ -214,6 +222,23 @@ start_server_cmd() {
         cat shard.log; exit 1"
 }
 
+# A fresh MySQL on the shard (AKD's tree; Aegon's history records). Same
+# settings for both.
+start_mysql_cmd() {
+  cat <<EOS
+sudo docker rm -f kd-mysql >/dev/null 2>&1 || true
+          sudo rm -rf /var/lib/kd-mysql && sudo mkdir -p /var/lib/kd-mysql
+          sudo docker run -d --name kd-mysql --network host -v /var/lib/kd-mysql:/var/lib/mysql \\
+            -e MYSQL_ROOT_PASSWORD=example mysql:8.4 --mysql-native-password=ON \\
+            --innodb-buffer-pool-size=$MYSQL_BUFFER_POOL --innodb-flush-log-at-trx-commit=2 --sync-binlog=0 \\
+            --innodb-redo-log-capacity=8G --innodb-io-capacity=4000 --innodb-io-capacity-max=8000 \\
+            --innodb-flush-method=O_DIRECT --skip-log-bin --max-connections=2000 >/dev/null
+          # Ping over TCP: during first-time init the image runs a temporary
+          # socket-only server, which a socket ping would report as alive.
+          until sudo docker exec kd-mysql mysqladmin -h127.0.0.1 --protocol=tcp -uroot -pexample ping 2>/dev/null | grep -q alive; do sleep 2; done
+EOS
+}
+
 cmd_start() {
   local pids=()
   # One slot-VRF key for every Aegon shard of the deployment.
@@ -227,16 +252,7 @@ cmd_start() {
         remote "$vm" "
           set -e
           pkill -x kd_shard_server || true
-          sudo docker rm -f kd-mysql >/dev/null 2>&1 || true
-          sudo rm -rf /var/lib/kd-mysql && sudo mkdir -p /var/lib/kd-mysql
-          sudo docker run -d --name kd-mysql --network host -v /var/lib/kd-mysql:/var/lib/mysql \
-            -e MYSQL_ROOT_PASSWORD=example mysql:8.4 --mysql-native-password=ON \
-            --innodb-buffer-pool-size=$MYSQL_BUFFER_POOL --innodb-flush-log-at-trx-commit=2 --sync-binlog=0 \
-            --innodb-redo-log-capacity=8G --innodb-io-capacity=4000 --innodb-io-capacity-max=8000 \
-            --innodb-flush-method=O_DIRECT --skip-log-bin --max-connections=2000 >/dev/null
-          # Ping over TCP: during first-time init the image runs a temporary
-          # socket-only server, which a socket ping would report as alive.
-          until sudo docker exec kd-mysql mysqladmin -h127.0.0.1 --protocol=tcp -uroot -pexample ping 2>/dev/null | grep -q alive; do sleep 2; done
+          $(start_mysql_cmd)
           $(start_server_cmd --dict akd --mysql-db akd --reset)"
         log "$vm: MySQL + kd_shard_server (AKD) up"
       elif [[ "$DICT" == aegon ]]; then
@@ -247,8 +263,9 @@ cmd_start() {
           sleep 1
           export AEGON_SRS_CACHE=\$HOME/srs RUST_MIN_STACK=67108864 AEGON_VRF_SEED=$slot_vrf_seed
           pkill -x aegon_masking_s || true
+          $([[ "$HISTORY" == mysql ]] && start_mysql_cmd)
           $(local_masking_cmd)
-          $(start_server_cmd --dict aegon --log-capacity "$SHARD_LOG_CAPACITY" $(kzh_k_arg) --ivc "$IVC" --history-changes "$HISTORY_CHANGES" $(history_file_arg) --masking-control "0.0.0.0:$CONTROL_PORT" $(masking_servers_arg))
+          $(start_server_cmd --dict aegon --log-capacity "$SHARD_LOG_CAPACITY" $(kzh_k_arg) --ivc "$IVC" --history-changes "$HISTORY_CHANGES" $(history_store_args) --mysql-db aegon --masking-control "0.0.0.0:$CONTROL_PORT" $(masking_servers_arg))
           if [ $MASKING = local ]; then
             for _ in \$(seq 1 900); do grep -q 'masking server .* attached' shard.log && exit 0; sleep 2; done
             cat masking.log shard.log; exit 1
@@ -318,7 +335,7 @@ cmd_collect() {
   gc compute scp --zone="$ZONE" --tunnel-through-iap --quiet "$(bench_name):$RUN/*" "$dest/"
   for i in $(seq 0 $((N_SHARDS - 1))); do
     gc compute scp --zone="$ZONE" --tunnel-through-iap --quiet "$(shard_name "$i"):shard.log" "$dest/shard$i.log" || true
-    if [[ "$DICT" == akd ]]; then
+    if [[ "$DICT" == akd || ( "$DICT" == aegon && "$HISTORY" == mysql ) ]]; then
       remote "$(shard_name "$i")" "sudo du -sb /var/lib/kd-mysql | cut -f1" > "$dest/shard$i.mysql_bytes" || true
     fi
   done

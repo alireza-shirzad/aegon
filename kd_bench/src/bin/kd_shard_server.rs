@@ -1,6 +1,7 @@
-//! One shard, served over TCP: AKD over a local MySQL (`--dict akd`), or an
-//! in-memory IronDict (`--dict irondict`) or Aegon (`--dict aegon`)
-//! dictionary.
+//! One shard, served over TCP: AKD over a local MySQL (`--dict akd`), an
+//! in-memory IronDict (`--dict irondict`), or Aegon (`--dict aegon`), which
+//! keeps its tables in memory and its history records in the local MySQL
+//! (`--history-store`).
 //!
 //! A hiding Aegon shard also serves masking control (`--masking-control`):
 //! masking servers attach to and detach from it at runtime, and without
@@ -21,6 +22,17 @@ enum Dict {
     Aegon,
 }
 
+/// Where an Aegon shard keeps its history records.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum HistoryStoreKind {
+    /// The shard's MySQL (`--mysql-*`), table `aegon_history`.
+    Mysql,
+    /// A file (`--history-file`).
+    File,
+    /// Memory: only for small dictionaries (records are 10–21 KB per label).
+    Memory,
+}
+
 #[derive(Parser)]
 struct Args {
     /// Address to listen on.
@@ -28,7 +40,7 @@ struct Args {
     listen: String,
     #[arg(long, value_enum, default_value = "akd")]
     dict: Dict,
-    /// AKD: the MySQL to use.
+    /// AKD, and Aegon's history records: the MySQL to use.
     #[command(flatten)]
     mysql: MySqlArgs,
     /// IronDict, Aegon: log2 of this shard's slots.
@@ -49,9 +61,11 @@ struct Args {
     /// library's `aegon::vkd::DEFAULT_HISTORY_RETENTION`.
     #[arg(long, default_value_t = 1)]
     history_changes: usize,
-    /// Aegon: keep history records in this file (created empty) instead
-    /// of memory.
-    #[arg(long)]
+    /// Aegon: where to keep history records (emptied at start).
+    #[arg(long, value_enum, default_value = "mysql")]
+    history_store: HistoryStoreKind,
+    /// Aegon with `--history-store file`: the file.
+    #[arg(long, required_if_eq("history_store", "file"))]
     history_file: Option<std::path::PathBuf>,
     /// Aegon: KZH-k's k (default: the preset for `--log-capacity`).
     #[arg(long)]
@@ -146,10 +160,18 @@ async fn main() -> std::io::Result<()> {
                 AegonVkd::insecure_setup(args.log_capacity, k, args.zk, slot_vrf)
                     .expect("Aegon dictionary")
                     .with_history_retention(args.history_changes);
-            if let Some(path) = &args.history_file {
-                let store = aegon::FileHistoryStore::create(path).expect("history file");
-                shard = shard.with_history_store(Box::new(store));
-            }
+            let store: Box<dyn aegon::HistoryStore> = match args.history_store {
+                HistoryStoreKind::Mysql => Box::new(
+                    kd_bench::MySqlHistoryStore::create(&args.mysql)
+                        .expect("history store in MySQL"),
+                ),
+                HistoryStoreKind::File => Box::new(
+                    aegon::FileHistoryStore::create(args.history_file.as_ref().expect("required"))
+                        .expect("history file"),
+                ),
+                HistoryStoreKind::Memory => Box::new(aegon::MemoryHistoryStore::default()),
+            };
+            shard = shard.with_history_store(store);
             if args.ivc {
                 let ivc = AegonIvc::setup(&shard.public_params().ctx).expect("IVC setup");
                 shard = shard.with_ivc(ivc).expect("IVC");
@@ -166,12 +188,16 @@ async fn main() -> std::io::Result<()> {
                 });
             }
             eprintln!(
-                "kd_shard_server: Aegon 2^{} slots (k={k}, zk={}, ivc={}, history changes={}, history file={:?}, slot VRF key {vrf_pk}, masking control {}, masking servers {:?}) listening on {}",
+                "kd_shard_server: Aegon 2^{} slots (k={k}, zk={}, ivc={}, history changes={}, history store={}, slot VRF key {vrf_pk}, masking control {}, masking servers {:?}) listening on {}",
                 args.log_capacity,
                 args.zk,
                 args.ivc,
                 args.history_changes,
-                args.history_file,
+                match args.history_store {
+                    HistoryStoreKind::Mysql => format!("MySQL `{}`.aegon_history", args.mysql.mysql_db),
+                    HistoryStoreKind::File => format!("{:?}", args.history_file),
+                    HistoryStoreKind::Memory => "memory".into(),
+                },
                 if args.zk { args.masking_control.to_string() } else { "off".into() },
                 args.masking_servers,
                 args.listen

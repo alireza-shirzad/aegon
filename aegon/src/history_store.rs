@@ -7,9 +7,10 @@
 //! openings computed when the label registered and when its value changed.
 //! A record is opaque bytes here; [`crate::Aegon`] encodes it.
 //!
-//! Records are about 10 KB per label at 2^25 slots, so a large dictionary
-//! keeps them on disk ([`FileHistoryStore`]); [`MemoryHistoryStore`] is the
-//! default.
+//! Records are about 10–21 KB per label, so a large dictionary keeps them
+//! out of memory: in a database (the benchmark's shards use MySQL, see
+//! `kd_bench::MySqlHistoryStore`) or a file ([`FileHistoryStore`]).
+//! [`MemoryHistoryStore`] is the library's default.
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -23,6 +24,11 @@ use crate::AegonError;
 pub trait HistoryStore: Send + Sync {
     /// The record of `label`, if any.
     fn get(&self, label: &[u8]) -> Result<Option<Vec<u8>>, AegonError>;
+    /// The records of `labels`, in order. A publish reads every record it
+    /// extends with one call, so a remote store can batch them.
+    fn get_many(&self, labels: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>, AegonError> {
+        labels.iter().map(|l| self.get(l)).collect()
+    }
     /// Writes (or replaces) the records of one publish.
     fn put(&self, records: Vec<(Vec<u8>, Vec<u8>)>) -> Result<(), AegonError>;
     /// Removes every record.

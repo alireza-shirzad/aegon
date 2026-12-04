@@ -4,8 +4,11 @@ Benchmarks WhatsApp's AKD unsharded and sharded (through `sharded_kd`), with
 MySQL storage as in WhatsApp's deployment, and IronDict sharded the same way.
 
 - `kd_shard_server`: one shard served over TCP: `--dict akd`, an
-  `akd::Directory` over a MySQL on the same machine; or `--dict irondict`, an
-  in-memory IronDict dictionary (`--log-capacity`, SRS `--seed`).
+  `akd::Directory` over a MySQL on the same machine; `--dict irondict`, an
+  in-memory IronDict dictionary (`--log-capacity`, SRS `--seed`); or
+  `--dict aegon`, an Aegon dictionary in memory whose history records go to
+  a MySQL on the same machine (`--history-store mysql`, the default; `file`
+  or `memory` otherwise).
 - `kd_bench`: the workload of the original `akd_compat_bench`. Per fill
   level: preload, 100 lookup + key-history samples, 100 audit samples of the
   last epoch, publish latency at several batch sizes, and a lookup throughput
@@ -65,7 +68,7 @@ statistics once per level after every timed phase.
 | `publish_bench.batches[].board_top_bytes`, `samples_board_shard_commitments_bytes` | what the epoch posts to the bulletin board: the top commitment (epoch and digest, 40 B) and every shard's commitment; `total_commit_bytes` is their sum (unsharded: AKD's root commitment) |
 | `preload_traffic`, `history_updates_traffic` | the same totals over a level's preload publishes and history-update publishes: `epochs`, `to_shards_bytes`, `from_shards_bytes`, `board_bytes` |
 | `memory[]`, `setup_memory` | memory per phase of the level (`preload`, `lookup`, `audit`, `fast_forward`, `publish_bench`, `throughput`), read between phases; `setup_memory` covers start-up to the first level. Each has `shards[]` (every shard's statistics, as `shard_stats`) and `coordinator` (this process). The memory fields cover the window since the previous reading: `window_peak_rss_kb` (the process's exact peak, from the kernel's counter, reset each reading), `window_peak_machine_used_kb` and `window_min_machine_available_kb` (the machine as a whole, MySQL and masking servers included, sampled once a second); plus `rss_kb`, `peak_rss_kb` (over the run), `machine_total_kb`, `machine_used_kb`, `peak_machine_used_kb`, `min_machine_available_kb`. Unsharded, the directory's memory is the coordinator's. The sampler reads one small file a second (about 7 µs) and a reading costs microseconds, between timed phases |
-| `shard_stats[]` | per shard, at the end of the level (the `throughput` reading): the memory fields above; AKD: `mysql_bytes` (data and indexes, from `information_schema`, which InnoDB refreshes periodically); Aegon: `history_bytes`, `labels`, `epoch`, and `masking.*` |
+| `shard_stats[]` | per shard, at the end of the level (the `throughput` reading): the memory fields above; AKD: `mysql_bytes` (data and indexes, from `information_schema`, which InnoDB refreshes periodically); Aegon: `history_bytes` (the history table's data and indexes, after `ANALYZE TABLE`), `labels`, `epoch`, and `masking.*` |
 | `masking.remote_packages`, `remote_fetch_ns`, `remote_bytes` | packages from masking servers: count, total wait, total size |
 | `masking.inline_packages`, `inline_ns` | packages the shard built itself: count, total build time |
 | `masking.servers_packages_built`, `servers_build_ns` | what the attached masking servers built in total (a server shared by several shards is reported by each) |

@@ -7,6 +7,7 @@
 //!   `sharded_kd::ShardedDirectory` over remote shards. Both write the JSON
 //!   schema of the original AKD benchmark, plus real verification timings.
 
+pub mod history_db;
 pub mod mysql;
 pub mod records;
 
@@ -17,6 +18,7 @@ use akd::storage::manager::StorageManager;
 use akd::vkd::AkdVkd;
 use akd::WhatsAppV1Configuration;
 
+pub use history_db::MySqlHistoryStore;
 pub use mysql::AsyncMySqlDatabase;
 
 /// An AKD shard over MySQL with AKD's fixed test VRF key.

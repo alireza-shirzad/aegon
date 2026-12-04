@@ -6,7 +6,7 @@
 //! - History: the label's `n` most recent value changes (paper §7.2),
 //!   from openings the dictionary stored when each change was published.
 //!   It keeps the last [`DEFAULT_HISTORY_RETENTION`] changes per label
-//!   ([`AegonVkd::with_history_retention`]), in memory or on disk
+//!   ([`AegonVkd::with_history_retention`]), in memory, a database or a file
 //!   ([`AegonVkd::with_history_store`]).
 //! - Audit: `verify_invariance` on the two commitments (the audit proof is
 //!   empty; the auditor carries the dictionary's Fiat-Shamir chain).
@@ -664,7 +664,7 @@ impl<H: HashSuite<Fr> + Send + Sync + 'static> AegonVkd<H> {
         self
     }
 
-    /// Keep history records in `store` (e.g. a
+    /// Keep history records in `store` (e.g. a database, or a
     /// [`crate::FileHistoryStore`]) instead of memory.
     pub fn with_history_store(self, store: Box<dyn HistoryStore>) -> Self {
         self.aegon.write().unwrap().set_history_store(store);

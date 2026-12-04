@@ -95,12 +95,17 @@ keeping the last `--history-changes` changes (default 5, as in the paper).
 A query for more changes than are kept fails, unless the label never
 changed more often.
 
-Records take about 8 KB per label at 2^20 slots (more for larger shards),
-and each change appends a new copy of the label's record. They are in
-memory unless `--history-file <path>` puts them in a file (created empty
-at start; the cluster script does this by default, `HISTORY=file`). The
-file is not compacted, so size the disk for the number of changes a run
-makes.
+Records take 10–21 KB per label (more as the table fills, since new labels
+probe more slots). `kd_shard_server` keeps them in the shard's MySQL by
+default (`--history-store mysql`, table `aegon_history` in `--mysql-db`,
+emptied at start), the same database an AKD shard keeps its tree in; the
+cluster script starts one on every Aegon shard (`HISTORY=mysql`). A publish
+reads the records it extends in one batch and writes its records with
+multi-row upserts. In InnoDB a 20 KB record fills two 16 KB pages, so the
+table is about 1.65x the records' size. `--history-store file
+--history-file <path>` appends them to a file instead (not compacted: each
+change appends a new copy), and `--history-store memory` keeps them in
+memory, for small shards only.
 
 ## Benchmark cluster on GCE
 

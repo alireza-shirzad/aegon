@@ -1691,11 +1691,33 @@ where
             &self.rand_value_commitment,
             &self.rand_value_state,
         );
+        // The stored records this publish extends (labels already
+        // registered whose value changed), read in one batch: a store may
+        // be a database, where one read per label would dominate.
+        let extends: Vec<bool> = writes
+            .iter()
+            .zip(&before)
+            .map(|(w, (_, index_before))| {
+                w.changed && !(w.registered_ctr.is_some() && index_before.is_some())
+            })
+            .collect();
+        let wanted: Vec<&[u8]> = writes
+            .iter()
+            .zip(&extends)
+            .filter(|(_, &e)| e)
+            .map(|(w, _)| w.label.as_slice())
+            .collect();
+        let mut found = history.get_many(&wanted)?.into_iter();
+        let stored: Vec<Option<Vec<u8>>> = extends
+            .iter()
+            .map(|&e| if e { found.next().flatten() } else { None })
+            .collect();
         let records = writes
             .into_par_iter()
             .zip(before)
-            .filter(|(w, _)| w.changed || w.registered_ctr.is_some())
-            .map(|(w, (before, index_before))| {
+            .zip(stored)
+            .filter(|((w, _), _)| w.changed || w.registered_ctr.is_some())
+            .map(|((w, (before, index_before)), stored)| {
                 let mut record = match (w.registered_ctr, index_before) {
                     (Some(ctr0), Some(index_before_registration)) => LabelRecord::<E, P> {
                         registered: epoch,
@@ -1710,7 +1732,7 @@ where
                         changes: Vec::new(),
                         truncated: false,
                     },
-                    _ => decode_record(history.get(&w.label)?, &w.label)?,
+                    _ => decode_record(stored, &w.label)?,
                 };
                 if let Some(before) = before {
                     let (poly, com, state) = value;
