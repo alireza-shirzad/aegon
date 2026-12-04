@@ -96,7 +96,7 @@ pub fn serial_msm<G: VariableBaseMSM>(bases: &[G::MulBase], scalars: &[G::Scalar
     let c = if n < 32 {
         3
     } else {
-        (usize::BITS - n.leading_zeros()) as usize * 69 / 100 + 2
+        n.ilog2() as usize * 69 / 100 + 2
     };
     let mask = (1u64 << c) - 1;
     let scalars: Vec<_> = scalars[..n].iter().map(|s| s.into_bigint()).collect();
