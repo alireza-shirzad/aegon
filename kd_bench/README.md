@@ -3,7 +3,8 @@
 Benchmarks WhatsApp's AKD unsharded and sharded (through `sharded_kd`), with
 MySQL storage as in WhatsApp's deployment, and IronDict sharded the same way.
 
-- `kd_shard_server`: one shard served over TCP: `--dict akd`, an
+- `kd_shard_server`: one shard served over gRPC (optional TLS, see
+  `docs/deployment.md`): `--dict akd`, an
   `akd::Directory` over a MySQL on the same machine; `--dict irondict`, an
   in-memory IronDict dictionary (`--log-capacity`, SRS `--seed`); or
   `--dict aegon`, an Aegon dictionary in memory whose history records go to

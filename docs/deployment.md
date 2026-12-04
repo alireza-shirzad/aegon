@@ -79,7 +79,7 @@ Fiat-Shamir chain, and (with `kd_shard_server --ivc true`) its own IVC.
 
 Fast-forward is an optional part of the `vkd` interface
 (`FastForwardScheme` / `FastForwardServer`); Aegon implements it, AKD and
-IronDict do not. Shard servers answer it over TCP when served with
+IronDict do not. Shard servers answer it over gRPC when served with
 `sharded_kd::remote::serve_fast_forward`, as `kd_shard_server` does for
 Aegon.
 
@@ -112,6 +112,44 @@ extends in one batched get and writes its records in one batched put.
 Measured on one VM with 2 GB of 20 KB records: RocksDB writes 210–230 MB/s
 and reads one record in 19 µs; MySQL (the cluster's settings) writes 50–60
 MB/s and reads one in 190 µs.
+
+## Communication
+
+Every connection between machines is gRPC (HTTP/2):
+
+| Link | Service |
+| :-- | :-- |
+| coordinator → shard | `Shard` (`sharded_kd/proto/shard.proto`): commitment, publish, lookup, history, audit, fast-forward, stats |
+| shard → masking server | `MaskingService` (`aegon/proto/masking.proto`) |
+| masking server / operator → shard | `MaskingControl`: attach, detach, list |
+
+The only other protocol is MySQL's, between an AKD shard (or an Aegon shard
+with `--history-store mysql`) and its local database.
+
+Shard messages carry each directory's own `Wire` encodings as bytes, so the
+proof sizes reported are the payloads. All links use the same settings,
+for shards in one rack or in different data centers:
+
+- 64 MiB connection and 16 MiB stream HTTP/2 windows. With tonic's 64 KB
+  defaults a connection holds only a dozen lookup replies in flight, which
+  capped the old Aegon cluster at about 960 lookups/s per connection.
+- HTTP/2 keepalives every 30 s, so idle connections survive NATs and load
+  balancers; a 10 s connect timeout; messages up to 4 GiB.
+- Optional TLS on every server (`--tls-cert`, `--tls-key` on
+  `kd_shard_server` and `aegon_masking_server`; the shard's masking-control
+  service uses the same certificate). Clients trust a CA with
+  `kd_bench --shard-tls-ca` (and `--shard-tls-domain`), and
+  `--tls-ca` on `kd_shard_server`, `aegon_masking_server` and
+  `aegon_masking_ctl` for `https://` masking endpoints; without a CA,
+  `https://` endpoints are checked against the system's roots.
+
+Cost on one machine (`cargo run --release -p sharded_kd --example
+rpc_overhead`, a toy directory whose answers cost almost nothing): gRPC adds
+about 170 µs per call over the plain TCP framing it replaced (p50 417 vs 243
+µs at one call in flight), and peaks at about 6,100 vs 7,700 calls/s. A
+real lookup takes milliseconds of proving, and in the Aegon benchmark the
+two were indistinguishable (6.5–6.7 ms per lookup, 147–153 lookups/s at
+concurrency 1, 16–17 ms per 64-update publish).
 
 ## Benchmark cluster on GCE
 

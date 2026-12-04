@@ -1,8 +1,8 @@
-//! Toy shards served over TCP on localhost, driven through RemoteShard.
+//! Toy shards served over gRPC on localhost, driven through RemoteShard.
 
 use std::sync::Arc;
 
-use sharded_kd::remote::{serve, RemoteShard};
+use sharded_kd::remote::{client_tls, serve, server_tls, RemoteShard};
 use sharded_kd::toy::{ToyDirectory, ToyScheme};
 use sharded_kd::{EcVrfRouter, MerkleVc, ShardedAuditor, ShardedDirectory, VkdServer};
 use tokio::net::TcpListener;
@@ -18,7 +18,7 @@ async fn remote_shards_end_to_end() {
     for _ in 0..n {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
-        tokio::spawn(serve(Arc::new(ToyDirectory::new()), listener));
+        tokio::spawn(serve(Arc::new(ToyDirectory::new()), listener, None));
         shards.push(
             RemoteShard::<ToyScheme>::connect(addr, (), 8)
                 .await
@@ -82,4 +82,57 @@ async fn remote_shards_end_to_end() {
 
     // Errors on the server come back as errors, not hangs.
     assert!(dir.history(&label(1), &999).await.is_err());
+}
+
+/// A shard served over TLS: a client trusting its certificate gets
+/// answers; a plaintext client and one trusting another CA do not.
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_shard_over_tls() {
+    let dir = std::env::temp_dir().join(format!("sharded-kd-tls-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let write_cert = |name: &str| {
+        let c = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let (cert, key) = (
+            dir.join(format!("{name}.pem")),
+            dir.join(format!("{name}.key")),
+        );
+        std::fs::write(&cert, c.cert.pem()).unwrap();
+        std::fs::write(&key, c.key_pair.serialize_pem()).unwrap();
+        (cert, key)
+    };
+    let (cert, key) = write_cert("shard");
+    let (other, _) = write_cert("other");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let tls = server_tls(&cert, &key).unwrap();
+    tokio::spawn(serve(Arc::new(ToyDirectory::new()), listener, Some(tls)));
+    let addr = format!("localhost:{port}");
+
+    let shard = RemoteShard::<ToyScheme>::connect_with(
+        &addr,
+        (),
+        2,
+        Some(client_tls(&cert, None).unwrap()),
+    )
+    .await
+    .unwrap();
+    shard
+        .publish(vec![(label(1), b"v".to_vec())])
+        .await
+        .unwrap();
+    shard.lookup(&label(1)).await.unwrap();
+
+    assert!(RemoteShard::<ToyScheme>::connect(&addr, (), 1)
+        .await
+        .is_err());
+    assert!(RemoteShard::<ToyScheme>::connect_with(
+        &addr,
+        (),
+        1,
+        Some(client_tls(&other, None).unwrap())
+    )
+    .await
+    .is_err());
+    let _ = std::fs::remove_dir_all(dir);
 }

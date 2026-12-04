@@ -10,7 +10,7 @@ cargo test  --release -p sharded_kd --features aegon,irondict,akd
 `sharded_kd`'s tests over real directories run sharded Aegon end to end:
 plain and private, per-epoch audits, value histories, fast-forward (one
 IVC per shard, each client checking its own shard, in process and over
-TCP), a masking server shared by two shards and then detached, and a
+gRPC), a masking server shared by two shards and then detached, and a
 masking server for another SRS being refused.
 
 The KZH-k test SRS is cached on disk, in `$AEGON_SRS_CACHE` or else

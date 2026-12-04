@@ -1,5 +1,5 @@
 //! Generic sharding over IronDict dictionaries (small capacity), in process
-//! and over TCP.
+//! and over gRPC.
 #![cfg(feature = "irondict")]
 
 use std::sync::Arc;
@@ -104,7 +104,7 @@ async fn sharded_irondict_remote() {
         let shard = Arc::new(IronVkd::new(Arc::clone(&pp), 8).unwrap());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(serve(shard, listener));
+        tokio::spawn(serve(shard, listener, None));
         shards.push(
             RemoteShard::<IronScheme>::connect(&addr.to_string(), pp.verifier_key(), 4)
                 .await

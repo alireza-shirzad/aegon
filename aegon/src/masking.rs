@@ -25,6 +25,12 @@
 //!
 //! Wire encoding is `serialize_uncompressed`: a package is consumed
 //! immediately, so deserialisation speed matters more than size.
+//!
+//! Every connection is gRPC with the same settings as the shards'
+//! (`sharded_kd::remote`): 64 MiB / 16 MiB HTTP/2 windows, keepalives, and
+//! optional TLS. Servers take a [`ServerTlsConfig`]; clients use TLS for
+//! `https://` endpoints, trusting the CA given to [`set_client_tls`] (or
+//! the system's roots).
 
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
@@ -33,7 +39,8 @@ use std::time::Duration;
 use ark_ec::pairing::Pairing;
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use tokio::sync::mpsc;
-use tonic::transport::Server;
+use tonic::transport::{Channel, Endpoint, Server};
+pub use tonic::transport::{ClientTlsConfig, ServerTlsConfig};
 use tonic::{Request, Response, Status};
 
 use super::error::AegonError;
@@ -81,6 +88,73 @@ fn status_to_err(s: Status) -> AegonError {
 // Packages are KZH-k sparse vectors with ~`k · N^{1/k}` non-zero
 // coefficients; a generous cap removes size pressure as `num_vars` grows.
 const MAX_MSG_BYTES: usize = 8 * 1024 * 1024 * 1024;
+
+const CONNECTION_WINDOW: u32 = 64 << 20;
+const STREAM_WINDOW: u32 = 16 << 20;
+const MAX_STREAMS: u32 = 4096;
+const KEEPALIVE: Duration = Duration::from_secs(30);
+
+static CLIENT_TLS: std::sync::OnceLock<ClientTlsConfig> = std::sync::OnceLock::new();
+
+/// Trust `tls` (e.g. a private CA) for every `https://` masking server and
+/// masking-control endpoint this process connects to. Call once, before
+/// connecting; without it `https://` endpoints are checked against the
+/// system's root certificates.
+pub fn set_client_tls(tls: ClientTlsConfig) -> Result<(), AegonError> {
+    CLIENT_TLS
+        .set(tls)
+        .map_err(|_| AegonError::Config("masking client TLS already set".into()))
+}
+
+/// Server TLS from a PEM certificate chain and its private key.
+pub fn server_tls_from_pem(
+    cert: impl AsRef<std::path::Path>,
+    key: impl AsRef<std::path::Path>,
+) -> std::io::Result<ServerTlsConfig> {
+    let identity = tonic::transport::Identity::from_pem(std::fs::read(cert)?, std::fs::read(key)?);
+    Ok(ServerTlsConfig::new().identity(identity))
+}
+
+/// Client TLS trusting the PEM CA certificate at `ca`.
+pub fn client_tls_from_pem(ca: impl AsRef<std::path::Path>) -> std::io::Result<ClientTlsConfig> {
+    let ca = tonic::transport::Certificate::from_pem(std::fs::read(ca)?);
+    Ok(ClientTlsConfig::new().ca_certificate(ca))
+}
+
+/// A tuned client endpoint for `url`, with TLS if it is `https://`.
+fn tuned_endpoint(url: &str) -> Result<Endpoint, AegonError> {
+    let err =
+        |e: &dyn std::fmt::Display| AegonError::Config(format!("masking endpoint '{url}': {e}"));
+    let mut ep = Endpoint::from_shared(url.to_string())
+        .map_err(|e| err(&e))?
+        .initial_connection_window_size(CONNECTION_WINDOW)
+        .initial_stream_window_size(STREAM_WINDOW)
+        .connect_timeout(FETCH_TIMEOUT)
+        .tcp_nodelay(true)
+        .http2_keep_alive_interval(KEEPALIVE)
+        .keep_alive_while_idle(true);
+    if url.starts_with("https://") {
+        let tls = CLIENT_TLS
+            .get()
+            .cloned()
+            .unwrap_or_else(|| ClientTlsConfig::new().with_native_roots());
+        ep = ep.tls_config(tls).map_err(|e| err(&e))?;
+    }
+    Ok(ep)
+}
+
+/// A tuned server, with TLS if given.
+fn server(tls: Option<ServerTlsConfig>) -> Result<Server, tonic::transport::Error> {
+    let mut b = Server::builder()
+        .initial_connection_window_size(CONNECTION_WINDOW)
+        .initial_stream_window_size(STREAM_WINDOW)
+        .max_concurrent_streams(MAX_STREAMS)
+        .tcp_nodelay(true);
+    if let Some(tls) = tls {
+        b = b.tls_config(tls)?;
+    }
+    Ok(b)
+}
 
 /// How long a dictionary waits for one package from a masking server
 /// before counting the attempt as a failure.
@@ -176,14 +250,18 @@ where
         }
     }
 
-    /// Serve plaintext gRPC on `addr` until the runtime shuts down.
-    /// Masking servers are meant for a private network: the callers are
-    /// the operator's own dictionary servers.
-    pub async fn serve(self, addr: std::net::SocketAddr) -> Result<(), tonic::transport::Error> {
+    /// Serve gRPC on `addr` until the runtime shuts down, over TLS if
+    /// `tls` is given (plaintext suits a private network: the callers are
+    /// the operator's own dictionary servers).
+    pub async fn serve(
+        self,
+        addr: std::net::SocketAddr,
+        tls: Option<ServerTlsConfig>,
+    ) -> Result<(), tonic::transport::Error> {
         let svc = MaskingServiceServer::new(self)
             .max_decoding_message_size(MAX_MSG_BYTES)
             .max_encoding_message_size(MAX_MSG_BYTES);
-        Server::builder().add_service(svc).serve(addr).await
+        server(tls)?.add_service(svc).serve(addr).await
     }
 }
 
@@ -302,10 +380,7 @@ where
                     }
                 };
                 let client = match rt.block_on(async {
-                    let ep = tonic::transport::Endpoint::from_shared(ep_worker.clone())
-                        .map_err(|e| AegonError::Config(format!("masking endpoint: {e}")))?
-                        .connect_timeout(FETCH_TIMEOUT);
-                    let ch = ep.connect().await.map_err(|e| {
+                    let ch = tuned_endpoint(&ep_worker)?.connect().await.map_err(|e| {
                         AegonError::Config(format!("masking connect '{ep_worker}': {e}"))
                     })?;
                     Ok::<_, AegonError>(
@@ -723,11 +798,13 @@ where
     }
 }
 
-/// Serve the `MaskingControl` service for `set` on `addr`, so masking
-/// servers can be attached and detached while the dictionary runs.
+/// Serve the `MaskingControl` service for `set` on `addr` (over TLS if
+/// `tls` is given), so masking servers can be attached and detached while
+/// the dictionary runs.
 pub async fn serve_control<E, P>(
     set: Arc<MaskingSet<E, P>>,
     addr: std::net::SocketAddr,
+    tls: Option<ServerTlsConfig>,
 ) -> Result<(), tonic::transport::Error>
 where
     E: Pairing + Send + Sync + 'static,
@@ -735,18 +812,18 @@ where
     P::ProverParam: Send + Sync,
     P::MaskingPackage: CanonicalDeserialize,
 {
-    Server::builder()
+    server(tls)?
         .add_service(MaskingControlServer::new(ControlService { set }))
         .serve(addr)
         .await
 }
 
-async fn control_client(
-    control: &str,
-) -> Result<MaskingControlClient<tonic::transport::Channel>, AegonError> {
-    MaskingControlClient::connect(control.to_string())
+async fn control_client(control: &str) -> Result<MaskingControlClient<Channel>, AegonError> {
+    let ch = tuned_endpoint(control)?
+        .connect()
         .await
-        .map_err(|e| AegonError::Config(format!("masking control connect '{control}': {e}")))
+        .map_err(|e| AegonError::Config(format!("masking control connect '{control}': {e}")))?;
+    Ok(MaskingControlClient::new(ch))
 }
 
 /// A dictionary's masking servers and package counters, as reported by

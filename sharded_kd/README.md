@@ -36,7 +36,7 @@ own crate; this crate knows none of them.
 | `router` | `ShardRouter`; `EcVrfRouter` (ECVRF over edwards25519) |
 | `vc` | `VectorCommitment`; `MerkleVc` (SHA-256) |
 | `sharded` | `ShardedDirectory`, `ShardedParams` (client verifiers), `ShardedAuditor` |
-| `remote` | `serve` any `VkdServer` over TCP; `RemoteShard` client |
+| `remote` | `serve` any `VkdServer` over gRPC (`proto/shard.proto`, optional TLS); `RemoteShard` client |
 | `toy` | a naive directory for testing the transform |
 
 Directories that implement `vkd`:

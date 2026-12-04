@@ -25,6 +25,10 @@ futures = "0.3"
 rayon = { workspace = true }
 sha2 = { workspace = true }
 tokio = { version = "1", features = ["sync", "rt", "rt-multi-thread", "macros", "net", "io-util", "time"] }
+# Shards are served over gRPC (HTTP/2, optional TLS).
+prost = "0.13"
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = { version = "0.12", features = ["tls", "tls-roots"] }
 
 # --- for the tests over real directories (see [features]) ---
 # The `vkd` branch of https://github.com/alireza-shirzad/akd (v0.13.0 plus the
@@ -36,7 +40,12 @@ ark-bn254 = { workspace = true, optional = true }
 # out next to this repository.
 iron-key = { path = "../../irondict/iron-key", optional = true, features = ["vkd"] }
 
+[build-dependencies]
+tonic-build = "0.12"
+
 [dev-dependencies]
+# Test certificates for the TLS test.
+rcgen = "0.13"
 tokio = { version = "1", features = ["sync", "rt", "rt-multi-thread", "macros", "net", "io-util", "time"] }
 
 [lints]

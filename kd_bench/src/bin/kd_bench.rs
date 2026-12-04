@@ -306,11 +306,19 @@ struct Args {
     /// Sharded mode: shard server addresses (a power of two of them).
     #[arg(long, value_delimiter = ',')]
     shards: Vec<String>,
-    /// Connections from the coordinator to each shard. Each connection
-    /// carries one request at a time, so this caps in-flight requests per
-    /// shard; the default is high enough not to throttle the throughput sweep.
+    /// Requests in flight from the coordinator to each shard at once (over
+    /// a few gRPC connections); the default is high enough not to throttle
+    /// the throughput sweep.
     #[arg(long, default_value_t = 1024)]
     max_conns_per_shard: usize,
+    /// Sharded mode: connect to the shards over TLS, trusting this PEM CA
+    /// certificate (plaintext gRPC without it).
+    #[arg(long)]
+    shard_tls_ca: Option<std::path::PathBuf>,
+    /// With `--shard-tls-ca`: the name to check in the shards' certificates
+    /// (default: the host in each shard's address).
+    #[arg(long, requires = "shard_tls_ca")]
+    shard_tls_domain: Option<String>,
 }
 
 /// Log2 of each shard's slots for IronDict and Aegon.
@@ -455,7 +463,12 @@ struct Measured {
 }
 
 impl<S: BenchScheme> ShardedTarget<S> {
-    async fn connect(addrs: &[String], pp: S::PublicParams, max_conns: usize) -> Self {
+    async fn connect(
+        addrs: &[String],
+        pp: S::PublicParams,
+        max_conns: usize,
+        tls: Option<sharded_kd::remote::ClientTlsConfig>,
+    ) -> Self {
         assert!(
             addrs.len().is_power_of_two(),
             "--shards must list a power of two of addresses"
@@ -463,7 +476,7 @@ impl<S: BenchScheme> ShardedTarget<S> {
         let mut shards = Vec::new();
         for a in addrs {
             shards.push(
-                RemoteShard::<S>::connect(a.clone(), pp.clone(), max_conns)
+                RemoteShard::<S>::connect_with(a.clone(), pp.clone(), max_conns, tls.clone())
                     .await
                     .expect("connect to shard"),
             );
@@ -1145,6 +1158,10 @@ async fn main() {
     HISTORY_WINDOW.set(args.history_window).unwrap();
     let setup = Instant::now();
     let mut kzh_k = 0;
+    let shard_tls = args.shard_tls_ca.as_ref().map(|ca| {
+        sharded_kd::remote::client_tls(ca, args.shard_tls_domain.as_deref())
+            .expect("--shard-tls-ca")
+    });
     let mut target = match (args.mode, args.dict) {
         (Mode::Unsharded, Dict::Akd) => {
             let shard = open_mysql_shard(&args.mysql).await;
@@ -1164,6 +1181,7 @@ async fn main() {
                 &args.shards,
                 akd_vrf_public_key().await,
                 args.max_conns_per_shard,
+                shard_tls,
             )
             .await,
         )),
@@ -1176,7 +1194,7 @@ async fn main() {
             kzh_k = vk.vk.get_dimensions().len();
             drop(pp);
             Target::ShardedIron(Box::new(
-                ShardedTarget::connect(&args.shards, vk, args.max_conns_per_shard).await,
+                ShardedTarget::connect(&args.shards, vk, args.max_conns_per_shard, shard_tls).await,
             ))
         }
         (Mode::Sharded, Dict::Aegon) => {
@@ -1201,6 +1219,7 @@ async fn main() {
                     &args.shards,
                     AegonParams { ctx, ivc },
                     args.max_conns_per_shard,
+                    shard_tls,
                 )
                 .await,
             ))

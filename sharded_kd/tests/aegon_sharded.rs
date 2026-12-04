@@ -1,6 +1,6 @@
 //! Generic sharding over single Aegon dictionaries (small capacity): plain
 //! and hiding, per-epoch audits, fast-forward (one IVC per shard), masking
-//! servers attached and detached at runtime, in process and over TCP.
+//! servers attached and detached at runtime, in process and over gRPC.
 #![cfg(feature = "aegon")]
 
 use std::sync::Arc;
@@ -188,12 +188,12 @@ async fn sharded_aegon_ivc_and_masking_servers() {
         8,
         2,
     );
-    tokio::spawn(server.serve(masking_addr));
+    tokio::spawn(server.serve(masking_addr, None));
     let masking_ep = format!("http://{masking_addr}");
     let mut controls = Vec::new();
     for s in &shards {
         let addr = free_addr();
-        tokio::spawn(masking::serve_control(s.masking().unwrap(), addr));
+        tokio::spawn(masking::serve_control(s.masking().unwrap(), addr, None));
         controls.push(format!("http://{addr}"));
     }
     for c in &controls {
@@ -234,7 +234,7 @@ async fn masking_server_for_another_srs_is_refused() {
             4,
             1,
         )
-        .serve(addr),
+        .serve(addr, None),
     );
     let set = shard.masking().unwrap();
     let ep = format!("http://{addr}");
@@ -260,7 +260,7 @@ async fn sharded_aegon_remote() {
         let pp = shard.public_params();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(serve_fast_forward(Arc::new(shard), listener));
+        tokio::spawn(serve_fast_forward(Arc::new(shard), listener, None));
         params = Some(pp.clone());
         shards.push(
             RemoteShard::<AegonScheme>::connect(&addr.to_string(), pp, 4)
@@ -292,7 +292,7 @@ async fn fast_forward_not_served() {
     let pp = shard.public_params();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(serve(Arc::new(shard), listener));
+    tokio::spawn(serve(Arc::new(shard), listener, None));
     let remote = RemoteShard::<AegonScheme>::connect(&addr.to_string(), pp, 1)
         .await
         .unwrap();

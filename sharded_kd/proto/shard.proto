@@ -1,0 +1,57 @@
+// A shard of a sharded key directory, as served by `sharded_kd::remote`.
+//
+// Generic over the directory: requests and results carry the scheme's own
+// `Wire` encodings as bytes, so the payload sizes are exactly the proof
+// sizes the benchmarks report. Errors are gRPC statuses.
+syntax = "proto3";
+
+package sharded_kd.shard;
+
+service Shard {
+  // The current commitment.
+  rpc Commitment(Empty) returns (Reply);
+  // Applies updates and advances one epoch; returns the new commitment.
+  rpc Publish(PublishRequest) returns (Reply);
+  rpc Lookup(LookupRequest) returns (Reply);
+  rpc History(HistoryRequest) returns (Reply);
+  // Proof that the epoch after `prev_epoch` follows from it.
+  rpc Audit(AuditRequest) returns (Reply);
+  // For directories that support it: a proof covering every epoch up to
+  // `epoch`.
+  rpc FastForward(FastForwardRequest) returns (Reply);
+  // Server statistics (memory, directory-specific counters).
+  rpc Stats(Empty) returns (StatsReply);
+}
+
+message Empty {}
+
+message Update {
+  bytes label = 1;
+  bytes value = 2;
+}
+
+message PublishRequest { repeated Update updates = 1; }
+message LookupRequest { bytes label = 1; }
+message HistoryRequest {
+  bytes label = 1;
+  // The scheme's `HistoryParams`, `Wire`-encoded.
+  bytes params = 2;
+}
+message AuditRequest { uint64 prev_epoch = 1; }
+message FastForwardRequest { uint64 epoch = 1; }
+
+message Stat {
+  string name = 1;
+  uint64 value = 2;
+}
+
+message Reply {
+  // The result, `Wire`-encoded.
+  bytes payload = 1;
+  // Time the server spent computing it.
+  uint64 server_ns = 2;
+  // Lookup, history and fast-forward: that time by part.
+  repeated Stat breakdown = 3;
+}
+
+message StatsReply { repeated Stat stats = 1; }

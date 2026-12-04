@@ -25,6 +25,10 @@ use clap::{Parser, Subcommand};
 struct Args {
     #[command(subcommand)]
     cmd: Cmd,
+    /// Trust this PEM CA for `https://` endpoints (default: the system's
+    /// roots).
+    #[arg(long, global = true)]
+    tls_ca: Option<std::path::PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -55,7 +59,17 @@ enum Cmd {
 #[tokio::main]
 async fn main() -> ExitCode {
     let mut failed = false;
-    let (controls, op) = match Args::parse().cmd {
+    let args = Args::parse();
+    if let Some(ca) = &args.tls_ca {
+        let set = masking::client_tls_from_pem(ca)
+            .map_err(|e| e.to_string())
+            .and_then(|t| masking::set_client_tls(t).map_err(|e| e.to_string()));
+        if let Err(e) = set {
+            eprintln!("error: --tls-ca: {e}");
+            return ExitCode::from(2);
+        }
+    }
+    let (controls, op) = match args.cmd {
         Cmd::Attach { masking, controls } => (controls, Some((true, masking))),
         Cmd::Detach { masking, controls } => (controls, Some((false, masking))),
         Cmd::List { controls } => (controls, None),

@@ -82,6 +82,20 @@ struct Args {
     /// Give up attaching to a dictionary after this many seconds.
     #[arg(long, default_value_t = 1800)]
     attach_timeout_secs: u64,
+
+    /// Serve over TLS with this PEM certificate chain (needs `--tls-key`);
+    /// the default advertised endpoint becomes `https://<bind>`.
+    #[arg(long, requires = "tls_key")]
+    tls_cert: Option<PathBuf>,
+
+    /// The PEM private key for `--tls-cert`.
+    #[arg(long, requires = "tls_cert")]
+    tls_key: Option<PathBuf>,
+
+    /// Trust this PEM CA for `https://` masking-control endpoints
+    /// (default: the system's roots).
+    #[arg(long)]
+    tls_ca: Option<PathBuf>,
 }
 
 fn load_params(
@@ -166,10 +180,30 @@ async fn main() -> ExitCode {
             .map(|n| n.get())
             .unwrap_or(4)
     });
+    let tls = match (&args.tls_cert, &args.tls_key) {
+        (Some(cert), Some(key)) => match masking::server_tls_from_pem(cert, key) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                eprintln!("error: TLS certificate: {e}");
+                return ExitCode::from(2);
+            }
+        },
+        _ => None,
+    };
+    if let Some(ca) = &args.tls_ca {
+        if let Err(e) = masking::client_tls_from_pem(ca)
+            .map_err(|e| e.to_string())
+            .and_then(|t| masking::set_client_tls(t).map_err(|e| e.to_string()))
+        {
+            eprintln!("error: --tls-ca: {e}");
+            return ExitCode::from(2);
+        }
+    }
+    let scheme = if tls.is_some() { "https" } else { "http" };
     let me = args
         .advertise
         .clone()
-        .unwrap_or_else(|| format!("http://{}", args.bind));
+        .unwrap_or_else(|| format!("{scheme}://{}", args.bind));
     eprintln!(
         "aegon_masking_server on {} as {me} (num_vars={}, kzh_k={}, srs={srs_id}, queue={}, producers={producers})",
         args.bind, args.num_vars, kzh_k(&args), args.queue_size,
@@ -182,7 +216,7 @@ async fn main() -> ExitCode {
         args.queue_size,
         producers,
     );
-    let serving = tokio::spawn(server.serve(args.bind));
+    let serving = tokio::spawn(server.serve(args.bind, tls));
 
     let timeout = Duration::from_secs(args.attach_timeout_secs);
     for control in &args.attach {

@@ -1,66 +1,100 @@
-//! Running a shard on another machine.
+//! Running a shard on another machine, over gRPC.
 //!
-//! [`serve`] exposes any [`VkdServer`] over TCP; [`RemoteShard`] is a
-//! [`VkdServer`] that forwards to it. Messages are length-prefixed frames
-//! of the scheme's [`Wire`] encodings, so the bytes on the wire are exactly
-//! the proof sizes the benchmarks report. Each response carries the time the
-//! server spent computing it, so callers can separate proving from network.
+//! [`serve`] exposes any [`VkdServer`] as the `Shard` gRPC service
+//! (`proto/shard.proto`); [`RemoteShard`] is a [`VkdServer`] that forwards
+//! to it. Requests and results carry the scheme's [`Wire`] encodings as
+//! bytes, so the payloads are exactly the proof sizes the benchmarks
+//! report. Each reply carries the time the server spent computing it, so
+//! callers can separate proving from network.
+//!
+//! Built for shards in other data centers as well as the same rack:
+//!
+//! * TLS is optional on both ends ([`server_tls`], [`client_tls`]); a
+//!   plaintext shard suits a private network or a service mesh that
+//!   terminates TLS itself.
+//! * HTTP/2 flow-control windows are 64 MiB per connection and 16 MiB per
+//!   stream. With tonic's 64 KB defaults a connection holds only a dozen
+//!   ~5 KB lookup replies in flight, which capped the old Aegon cluster at
+//!   ~960 lookups/s per connection at GCP round-trip times; across data
+//!   centers (longer round trips) the cap would be lower still.
+//! * Clients send HTTP/2 keepalives, so idle connections survive NATs and
+//!   load balancers.
 //!
 //! A directory that supports fast-forward is served with
 //! [`serve_fast_forward`], and a [`RemoteShard`] of a [`FastForwardScheme`]
 //! forwards [`FastForwardServer::fast_forward_prove`] to it.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::future::Future;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
-use tokio::sync::{Mutex, Semaphore};
+use prost::Message;
+use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
+use tokio_stream::StreamExt;
+use tonic::transport::{Certificate, Channel, Endpoint, Identity, Server};
+pub use tonic::transport::{ClientTlsConfig, ServerTlsConfig};
+use tonic::{Request, Response, Status};
 
 use crate::{
     FastForwardScheme, FastForwardServer, Label, Result, Value, VkdError, VkdScheme, VkdServer,
     Wire,
 };
-use vkd::wire::{Reader, Writer};
 
-const OP_COMMITMENT: u8 = 0;
-const OP_PUBLISH: u8 = 1;
-const OP_LOOKUP: u8 = 2;
-const OP_HISTORY: u8 = 3;
-const OP_STATS: u8 = 6;
-const OP_AUDIT: u8 = 4;
-const OP_FAST_FORWARD: u8 = 5;
+/// The generated gRPC types (documented in `proto/shard.proto`).
+#[allow(missing_docs, clippy::all, clippy::pedantic)]
+pub mod pb {
+    tonic::include_proto!("sharded_kd.shard");
+}
+use pb::shard_client::ShardClient;
+use pb::shard_server::{Shard, ShardServer};
 
-/// Frames larger than this are refused (an AKD audit proof for a large
-/// epoch can reach hundreds of MB).
-const MAX_FRAME: u64 = 8 << 30;
+/// The largest message either side accepts: gRPC's own limit (a 32-bit
+/// length). An AKD audit proof for a large epoch can reach hundreds of MB.
+const MAX_MSG_BYTES: usize = u32::MAX as usize;
+const CONNECTION_WINDOW: u32 = 64 << 20;
+const STREAM_WINDOW: u32 = 16 << 20;
+const MAX_STREAMS: u32 = 4096;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const KEEPALIVE: Duration = Duration::from_secs(30);
+/// gRPC's per-message prefix (compression flag and length).
+const GRPC_PREFIX: u64 = 5;
 
-async fn write_frame(s: &mut TcpStream, body: &[u8]) -> std::io::Result<()> {
-    s.write_all(&(body.len() as u64).to_le_bytes()).await?;
-    s.write_all(body).await
+fn io_err(e: impl std::fmt::Display) -> std::io::Error {
+    std::io::Error::other(e.to_string())
 }
 
-async fn read_frame(s: &mut TcpStream) -> std::io::Result<Vec<u8>> {
-    let mut len = [0u8; 8];
-    s.read_exact(&mut len).await?;
-    let len = u64::from_le_bytes(len);
-    if len > MAX_FRAME {
-        return Err(std::io::Error::other(format!(
-            "frame of {len} bytes refused"
-        )));
+/// Server TLS from a PEM certificate chain and its private key.
+pub fn server_tls(
+    cert: impl AsRef<Path>,
+    key: impl AsRef<Path>,
+) -> std::io::Result<ServerTlsConfig> {
+    let identity = Identity::from_pem(std::fs::read(cert)?, std::fs::read(key)?);
+    Ok(ServerTlsConfig::new().identity(identity))
+}
+
+/// Client TLS trusting the PEM CA certificate at `ca`. `domain` overrides
+/// the name checked against the server's certificate (default: the host in
+/// the shard's address).
+pub fn client_tls(ca: impl AsRef<Path>, domain: Option<&str>) -> std::io::Result<ClientTlsConfig> {
+    let mut tls = ClientTlsConfig::new().ca_certificate(Certificate::from_pem(std::fs::read(ca)?));
+    if let Some(d) = domain {
+        tls = tls.domain_name(d);
     }
-    let mut buf = vec![0u8; len as usize];
-    s.read_exact(&mut buf).await?;
-    Ok(buf)
+    Ok(tls)
 }
 
-/// Answers requests for a served directory.
+// ---------- server ----------------------------------------------------
+
+/// What a served directory answers beyond [`VkdServer`].
 #[async_trait]
 trait Handler: Send + Sync + 'static {
-    async fn handle(&self, req: &[u8]) -> Result<Vec<u8>>;
-    fn breakdown(&self) -> Vec<(String, u64)>;
+    type D: VkdServer;
+    fn dir(&self) -> &Self::D;
+    async fn fast_forward(&self, epoch: u64) -> Result<Vec<u8>>;
 }
 
 struct Plain<D>(Arc<D>);
@@ -68,159 +102,195 @@ struct WithFastForward<D>(Arc<D>);
 
 #[async_trait]
 impl<D: VkdServer> Handler for Plain<D> {
-    async fn handle(&self, req: &[u8]) -> Result<Vec<u8>> {
-        handle(&*self.0, req).await
+    type D = D;
+    fn dir(&self) -> &D {
+        &self.0
     }
-    fn breakdown(&self) -> Vec<(String, u64)> {
-        self.0.last_server_breakdown()
+    async fn fast_forward(&self, _: u64) -> Result<Vec<u8>> {
+        Err(VkdError::Invalid(
+            "this directory does not support fast-forward".into(),
+        ))
     }
 }
 
 #[async_trait]
 impl<D: FastForwardServer> Handler for WithFastForward<D> {
-    async fn handle(&self, req: &[u8]) -> Result<Vec<u8>> {
-        match req.split_first() {
-            Some((&OP_FAST_FORWARD, body)) => {
-                let mut r = Reader(body);
-                Ok(self.0.fast_forward_prove(r.u64()?).await?.to_wire())
-            }
-            _ => handle(&*self.0, req).await,
-        }
+    type D = D;
+    fn dir(&self) -> &D {
+        &self.0
     }
-    fn breakdown(&self) -> Vec<(String, u64)> {
-        self.0.last_server_breakdown()
+    async fn fast_forward(&self, epoch: u64) -> Result<Vec<u8>> {
+        Ok(self.0.fast_forward_prove(epoch).await?.to_wire())
     }
 }
 
-async fn handle<D: VkdServer>(dir: &D, req: &[u8]) -> Result<Vec<u8>> {
-    let (&op, body) = req
-        .split_first()
-        .ok_or_else(|| VkdError::Decode("empty request".into()))?;
-    let mut r = Reader(body);
-    let out = match op {
-        OP_COMMITMENT => dir.commitment().await?.to_wire(),
-        OP_PUBLISH => {
-            let n = r.u64()?;
-            // `n` comes from the peer; don't let it size the allocation.
-            let mut updates = Vec::with_capacity((n as usize).min(1 << 20));
-            for _ in 0..n {
-                updates.push((r.bytes()?.to_vec(), r.bytes()?.to_vec()));
-            }
-            dir.publish(updates).await?.to_wire()
-        }
-        OP_LOOKUP => dir.lookup(r.bytes()?).await?.to_wire(),
-        OP_HISTORY => {
-            let label = r.bytes()?.to_vec();
-            let params = <D::Scheme as VkdScheme>::HistoryParams::from_wire(r.bytes()?)?;
-            dir.history(&label, &params).await?.to_wire()
-        }
-        OP_AUDIT => dir.audit(r.u64()?).await?.to_wire(),
-        OP_STATS => {
-            // The server's memory since the previous stats request (see
-            // `memwatch`), then the directory's own stats.
-            let mut stats = crate::memwatch::take();
-            stats.extend(dir.server_stats().await);
-            let mut w = Writer::new();
-            w.u32(stats.len() as u32);
-            for (name, v) in &stats {
-                w.bytes(name.as_bytes()).u64(*v);
-            }
-            w.0
-        }
-        OP_FAST_FORWARD => {
-            return Err(VkdError::Invalid(
-                "this directory does not support fast-forward".into(),
-            ))
-        }
-        _ => return Err(VkdError::Decode(format!("unknown op {op}"))),
-    };
-    Ok(out)
+struct Service<H>(Arc<H>);
+
+fn stats(v: Vec<(String, u64)>) -> Vec<pb::Stat> {
+    v.into_iter()
+        .map(|(name, value)| pb::Stat { name, value })
+        .collect()
 }
 
-/// This process's resident memory now and at its peak, in KiB (Linux).
-async fn serve_conn<H: Handler>(dir: Arc<H>, mut s: TcpStream) -> std::io::Result<()> {
-    loop {
-        let req = match read_frame(&mut s).await {
-            Ok(r) => r,
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
-            Err(e) => return Err(e),
-        };
+fn status(e: VkdError) -> Status {
+    match e {
+        VkdError::Decode(_) => Status::invalid_argument(e.to_string()),
+        _ => Status::internal(e.to_string()),
+    }
+}
+
+impl<H: Handler> Service<H> {
+    /// Runs one request, timing it; `breakdown` adds the directory's
+    /// per-part server times (lookup, history, fast-forward).
+    async fn reply(
+        &self,
+        breakdown: bool,
+        f: impl Future<Output = Result<Vec<u8>>>,
+    ) -> std::result::Result<Response<pb::Reply>, Status> {
         let t = Instant::now();
-        let res = dir.handle(&req).await;
-        let ns = t.elapsed().as_nanos() as u64;
-        let mut w = Writer::new();
-        let parts = match res {
-            Ok(payload) => {
-                w.u32(0).u64(ns).bytes(&payload);
-                // Lookup, history and fast-forward report their server time
-                // by part.
-                match req.first() {
-                    Some(&OP_LOOKUP | &OP_HISTORY | &OP_FAST_FORWARD) => dir.breakdown(),
-                    _ => Vec::new(),
-                }
-            }
-            Err(e) => {
-                w.u32(1).u64(ns).bytes(e.to_string().as_bytes());
-                Vec::new()
-            }
+        let payload = f.await.map_err(status)?;
+        let server_ns = t.elapsed().as_nanos() as u64;
+        let breakdown = if breakdown {
+            stats(self.0.dir().last_server_breakdown())
+        } else {
+            Vec::new()
         };
-        w.u32(parts.len() as u32);
-        for (name, ns) in &parts {
-            w.bytes(name.as_bytes()).u64(*ns);
-        }
-        write_frame(&mut s, &w.0).await?;
+        Ok(Response::new(pb::Reply {
+            payload,
+            server_ns,
+            breakdown,
+        }))
     }
 }
 
-/// Serves `dir` on `listener` until the process exits. Each connection is
-/// handled on its own task; requests on one connection are sequential.
-/// Accept errors (e.g. a connection reset during the handshake, or running
-/// out of file descriptors) are logged and do not stop the server.
-pub async fn serve<D: VkdServer>(dir: Arc<D>, listener: TcpListener) -> std::io::Result<()> {
-    serve_with(Arc::new(Plain(dir)), listener).await
+type Rpc<T> = std::result::Result<Response<T>, Status>;
+
+#[async_trait]
+impl<H: Handler> Shard for Service<H> {
+    async fn commitment(&self, _: Request<pb::Empty>) -> Rpc<pb::Reply> {
+        let dir = self.0.dir();
+        self.reply(false, async { Ok(dir.commitment().await?.to_wire()) })
+            .await
+    }
+
+    async fn publish(&self, req: Request<pb::PublishRequest>) -> Rpc<pb::Reply> {
+        let updates = req
+            .into_inner()
+            .updates
+            .into_iter()
+            .map(|u| (u.label, u.value))
+            .collect();
+        let dir = self.0.dir();
+        self.reply(false, async { Ok(dir.publish(updates).await?.to_wire()) })
+            .await
+    }
+
+    async fn lookup(&self, req: Request<pb::LookupRequest>) -> Rpc<pb::Reply> {
+        let label = req.into_inner().label;
+        let dir = self.0.dir();
+        self.reply(true, async { Ok(dir.lookup(&label).await?.to_wire()) })
+            .await
+    }
+
+    async fn history(&self, req: Request<pb::HistoryRequest>) -> Rpc<pb::Reply> {
+        let req = req.into_inner();
+        let dir = self.0.dir();
+        self.reply(true, async {
+            let params =
+                <<H::D as VkdServer>::Scheme as VkdScheme>::HistoryParams::from_wire(&req.params)?;
+            Ok(dir.history(&req.label, &params).await?.to_wire())
+        })
+        .await
+    }
+
+    async fn audit(&self, req: Request<pb::AuditRequest>) -> Rpc<pb::Reply> {
+        let prev = req.into_inner().prev_epoch;
+        let dir = self.0.dir();
+        self.reply(false, async { Ok(dir.audit(prev).await?.to_wire()) })
+            .await
+    }
+
+    async fn fast_forward(&self, req: Request<pb::FastForwardRequest>) -> Rpc<pb::Reply> {
+        let epoch = req.into_inner().epoch;
+        self.reply(true, self.0.fast_forward(epoch)).await
+    }
+
+    async fn stats(&self, _: Request<pb::Empty>) -> Rpc<pb::StatsReply> {
+        // The server's memory since the previous stats request (see
+        // `memwatch`), then the directory's own stats.
+        let mut v = crate::memwatch::take();
+        v.extend(self.0.dir().server_stats().await);
+        Ok(Response::new(pb::StatsReply { stats: stats(v) }))
+    }
+}
+
+/// Serves `dir` on `listener` until the process exits, over TLS if `tls`
+/// is given. Accept errors (e.g. a connection reset during the handshake,
+/// or running out of file descriptors) are logged and do not stop the
+/// server.
+pub async fn serve<D: VkdServer>(
+    dir: Arc<D>,
+    listener: TcpListener,
+    tls: Option<ServerTlsConfig>,
+) -> std::io::Result<()> {
+    serve_with(Plain(dir), listener, tls).await
 }
 
 /// Like [`serve`], for a directory that also answers fast-forward requests.
 pub async fn serve_fast_forward<D: FastForwardServer>(
     dir: Arc<D>,
     listener: TcpListener,
+    tls: Option<ServerTlsConfig>,
 ) -> std::io::Result<()> {
-    serve_with(Arc::new(WithFastForward(dir)), listener).await
+    serve_with(WithFastForward(dir), listener, tls).await
 }
 
-async fn serve_with<H: Handler>(dir: Arc<H>, listener: TcpListener) -> std::io::Result<()> {
+async fn serve_with<H: Handler>(
+    handler: H,
+    listener: TcpListener,
+    tls: Option<ServerTlsConfig>,
+) -> std::io::Result<()> {
     crate::memwatch::start();
-    loop {
-        let s = match listener.accept().await {
-            Ok((s, _)) => s,
-            Err(e) => {
-                eprintln!("accept failed: {e}");
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                continue;
-            }
-        };
-        if let Err(e) = s.set_nodelay(true) {
-            eprintln!("set_nodelay failed: {e}");
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener).filter_map(|s| match s
+        .and_then(|s| s.set_nodelay(true).map(|()| s))
+    {
+        Ok(s) => Some(Ok::<_, std::io::Error>(s)),
+        Err(e) => {
+            eprintln!("shard: accept failed: {e}");
+            None
         }
-        let dir = Arc::clone(&dir);
-        tokio::spawn(async move {
-            if let Err(e) = serve_conn(dir, s).await {
-                eprintln!("shard connection closed: {e}");
-            }
-        });
+    });
+    let mut server = Server::builder()
+        .initial_connection_window_size(CONNECTION_WINDOW)
+        .initial_stream_window_size(STREAM_WINDOW)
+        .max_concurrent_streams(MAX_STREAMS);
+    if let Some(tls) = tls {
+        server = server.tls_config(tls).map_err(io_err)?;
     }
+    let service = ShardServer::new(Service(Arc::new(handler)))
+        .max_decoding_message_size(MAX_MSG_BYTES)
+        .max_encoding_message_size(MAX_MSG_BYTES);
+    server
+        .add_service(service)
+        .serve_with_incoming(incoming)
+        .await
+        .map_err(io_err)
 }
 
-/// A shard on another machine, reached over a pool of persistent connections.
+// ---------- client ----------------------------------------------------
+
+/// A shard on another machine.
 ///
-/// A connection that fails mid-request is dropped rather than returned to the
-/// pool, so a later request reconnects. Requests have no timeout: a shard
-/// that stops responding stalls its callers, which benchmarks detect by
-/// watching progress rather than by failing a request.
+/// Requests are spread round-robin over a few HTTP/2 connections, at most
+/// `max_conns` in flight at once. A connection that breaks reconnects on
+/// the next request. Requests have no timeout: a shard that stops
+/// responding stalls its callers, which benchmarks detect by watching
+/// progress rather than by failing a request.
 pub struct RemoteShard<S: VkdScheme> {
     addr: String,
     pp: S::PublicParams,
-    idle: Mutex<Vec<TcpStream>>,
+    clients: Vec<ShardClient<Channel>>,
+    next: AtomicUsize,
     permits: Semaphore,
     last_server_ns: AtomicU64,
     last_response_bytes: AtomicU64,
@@ -229,37 +299,85 @@ pub struct RemoteShard<S: VkdScheme> {
     bytes_received: AtomicU64,
 }
 
+/// HTTP/2 connections per shard: enough to spread decoding over the
+/// server's connection tasks, few enough to stay cheap.
+const MAX_CHANNELS: usize = 8;
+
 impl<S: VkdScheme> RemoteShard<S> {
-    /// A client for the shard at `addr`, using at most `max_conns`
-    /// simultaneous connections. `pp` are the shard's public parameters,
-    /// which the caller obtains out of band (e.g. the published VRF key).
+    /// A plaintext client for the shard at `addr` (`host:port`, or a URL),
+    /// with at most `max_conns` requests in flight. `pp` are the shard's
+    /// public parameters, which the caller obtains out of band (e.g. the
+    /// published VRF key).
     pub async fn connect(
-        addr: impl ToSocketAddrs + ToString,
+        addr: impl ToString,
         pp: S::PublicParams,
         max_conns: usize,
     ) -> Result<Self> {
+        Self::connect_with(addr, pp, max_conns, None).await
+    }
+
+    /// [`Self::connect`], over TLS if `tls` is given.
+    pub async fn connect_with(
+        addr: impl ToString,
+        pp: S::PublicParams,
+        max_conns: usize,
+        tls: Option<ClientTlsConfig>,
+    ) -> Result<Self> {
+        let addr = addr.to_string();
+        let err = |e: &dyn std::fmt::Display| VkdError::Directory(format!("shard {addr}: {e}"));
+        let url = if addr.contains("://") {
+            addr.clone()
+        } else if tls.is_some() {
+            format!("https://{addr}")
+        } else {
+            format!("http://{addr}")
+        };
+        let mut endpoint = Endpoint::from_shared(url)
+            .map_err(|e| err(&e))?
+            .initial_connection_window_size(CONNECTION_WINDOW)
+            .initial_stream_window_size(STREAM_WINDOW)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .tcp_nodelay(true)
+            .http2_keep_alive_interval(KEEPALIVE)
+            .keep_alive_while_idle(true);
+        if let Some(tls) = tls {
+            endpoint = endpoint.tls_config(tls).map_err(|e| err(&e))?;
+        }
+        let max_conns = max_conns.max(1);
+        let mut clients = Vec::new();
+        for _ in 0..max_conns.min(MAX_CHANNELS) {
+            let channel = endpoint.connect().await.map_err(|e| err(&e))?;
+            clients.push(
+                ShardClient::new(channel)
+                    .max_decoding_message_size(MAX_MSG_BYTES)
+                    .max_encoding_message_size(MAX_MSG_BYTES),
+            );
+        }
         let shard = Self {
-            addr: addr.to_string(),
+            addr,
             pp,
-            idle: Mutex::new(Vec::new()),
-            permits: Semaphore::new(max_conns.max(1)),
+            clients,
+            next: AtomicUsize::new(0),
+            permits: Semaphore::new(max_conns),
             last_server_ns: AtomicU64::new(0),
             last_response_bytes: AtomicU64::new(0),
             last_breakdown: Default::default(),
             bytes_sent: AtomicU64::new(0),
             bytes_received: AtomicU64::new(0),
         };
-        shard.commitment().await?; // fail fast if unreachable
+        shard.commitment().await?; // fail fast if it does not answer
         Ok(shard)
     }
 
-    /// Size of the most recent response on the wire.
+    /// Size of the most recent reply on the wire (gRPC message).
     pub fn last_response_bytes(&self) -> u64 {
         self.last_response_bytes.load(Ordering::Relaxed)
     }
 
-    /// Bytes sent to and received from this shard so far, frames included
-    /// (for per-publish network cost: read before and after).
+    /// Bytes sent to and received from this shard so far, as gRPC messages
+    /// (5-byte prefix included; HTTP/2 frame and header overhead, tens of
+    /// bytes per call, is not counted). For per-publish network cost: read
+    /// before and after.
     pub fn bytes_transferred(&self) -> (u64, u64) {
         (
             self.bytes_sent.load(Ordering::Relaxed),
@@ -267,53 +385,42 @@ impl<S: VkdScheme> RemoteShard<S> {
         )
     }
 
-    async fn call(&self, req: Vec<u8>) -> Result<Vec<u8>> {
-        let io = |e: std::io::Error| VkdError::Directory(format!("shard {}: {e}", self.addr));
-        let _permit = self.permits.acquire().await.expect("semaphore closed");
-        let pooled = self.idle.lock().await.pop();
-        let mut conn = match pooled {
-            Some(c) => c,
-            None => {
-                let c = TcpStream::connect(&self.addr).await.map_err(io)?;
-                c.set_nodelay(true).map_err(io)?;
-                c
-            }
-        };
-        write_frame(&mut conn, &req).await.map_err(io)?;
-        let resp = read_frame(&mut conn).await.map_err(io)?;
-        // Frames carry an 8-byte length prefix.
-        self.bytes_sent
-            .fetch_add(req.len() as u64 + 8, Ordering::Relaxed);
-        self.bytes_received
-            .fetch_add(resp.len() as u64 + 8, Ordering::Relaxed);
-        self.idle.lock().await.push(conn);
-        let mut r = Reader(&resp);
-        let status = r.u32()?;
-        self.last_server_ns.store(r.u64()?, Ordering::Relaxed);
-        let payload = r.bytes()?;
-        let n = r.u32()?;
-        let mut parts = Vec::with_capacity((n as usize).min(64));
-        for _ in 0..n {
-            let name = String::from_utf8_lossy(r.bytes()?).into_owned();
-            parts.push((name, r.u64()?));
-        }
-        *self.last_breakdown.lock().unwrap() = parts;
-        self.last_response_bytes
-            .store(resp.len() as u64 + 8, Ordering::Relaxed);
-        if status == 0 {
-            Ok(payload.to_vec())
-        } else {
-            Err(VkdError::Directory(format!(
-                "shard {}: {}",
-                self.addr,
-                String::from_utf8_lossy(payload)
-            )))
-        }
+    fn client(&self) -> ShardClient<Channel> {
+        let i = self.next.fetch_add(1, Ordering::Relaxed) % self.clients.len();
+        self.clients[i].clone()
     }
-}
 
-fn op(op: u8) -> Writer {
-    Writer(vec![op])
+    fn status(&self, s: Status) -> VkdError {
+        VkdError::Directory(format!("shard {}: {}", self.addr, s.message()))
+    }
+
+    /// Sends one request and returns its reply's payload, recording sizes
+    /// and server times.
+    async fn call<Req, F, Fut>(&self, req: Req, rpc: F) -> Result<Vec<u8>>
+    where
+        Req: Message,
+        F: FnOnce(ShardClient<Channel>, Request<Req>) -> Fut,
+        Fut: Future<Output = std::result::Result<Response<pb::Reply>, Status>>,
+    {
+        let _permit = self.permits.acquire().await.expect("semaphore closed");
+        let sent = req.encoded_len() as u64 + GRPC_PREFIX;
+        let reply = rpc(self.client(), Request::new(req))
+            .await
+            .map_err(|s| self.status(s))?
+            .into_inner();
+        let received = reply.encoded_len() as u64 + GRPC_PREFIX;
+        self.bytes_sent.fetch_add(sent, Ordering::Relaxed);
+        self.bytes_received.fetch_add(received, Ordering::Relaxed);
+        self.last_response_bytes.store(received, Ordering::Relaxed);
+        self.last_server_ns
+            .store(reply.server_ns, Ordering::Relaxed);
+        *self.last_breakdown.lock().unwrap() = reply
+            .breakdown
+            .into_iter()
+            .map(|s| (s.name, s.value))
+            .collect();
+        Ok(reply.payload)
+    }
 }
 
 #[async_trait]
@@ -325,34 +432,55 @@ impl<S: VkdScheme> VkdServer for RemoteShard<S> {
     }
 
     async fn publish(&self, updates: Vec<(Label, Value)>) -> Result<S::Commitment> {
-        let mut w = op(OP_PUBLISH);
-        w.u64(updates.len() as u64);
-        for (l, v) in &updates {
-            w.bytes(l).bytes(v);
-        }
-        S::Commitment::from_wire(&self.call(w.0).await?)
+        let req = pb::PublishRequest {
+            updates: updates
+                .into_iter()
+                .map(|(label, value)| pb::Update { label, value })
+                .collect(),
+        };
+        let out = self
+            .call(req, |mut c, r| async move { c.publish(r).await })
+            .await?;
+        S::Commitment::from_wire(&out)
     }
 
     async fn commitment(&self) -> Result<S::Commitment> {
-        S::Commitment::from_wire(&self.call(op(OP_COMMITMENT).0).await?)
+        let out = self
+            .call(
+                pb::Empty {},
+                |mut c, r| async move { c.commitment(r).await },
+            )
+            .await?;
+        S::Commitment::from_wire(&out)
     }
 
     async fn lookup(&self, label: &[u8]) -> Result<S::LookupProof> {
-        let mut w = op(OP_LOOKUP);
-        w.bytes(label);
-        S::LookupProof::from_wire(&self.call(w.0).await?)
+        let req = pb::LookupRequest {
+            label: label.to_vec(),
+        };
+        let out = self
+            .call(req, |mut c, r| async move { c.lookup(r).await })
+            .await?;
+        S::LookupProof::from_wire(&out)
     }
 
     async fn history(&self, label: &[u8], params: &S::HistoryParams) -> Result<S::HistoryProof> {
-        let mut w = op(OP_HISTORY);
-        w.bytes(label).bytes(&params.to_wire());
-        S::HistoryProof::from_wire(&self.call(w.0).await?)
+        let req = pb::HistoryRequest {
+            label: label.to_vec(),
+            params: params.to_wire(),
+        };
+        let out = self
+            .call(req, |mut c, r| async move { c.history(r).await })
+            .await?;
+        S::HistoryProof::from_wire(&out)
     }
 
     async fn audit(&self, prev_epoch: u64) -> Result<S::AuditProof> {
-        let mut w = op(OP_AUDIT);
-        w.u64(prev_epoch);
-        S::AuditProof::from_wire(&self.call(w.0).await?)
+        let req = pb::AuditRequest { prev_epoch };
+        let out = self
+            .call(req, |mut c, r| async move { c.audit(r).await })
+            .await?;
+        S::AuditProof::from_wire(&out)
     }
 
     fn last_server_ns(&self) -> Option<u64> {
@@ -366,30 +494,26 @@ impl<S: VkdScheme> VkdServer for RemoteShard<S> {
     /// The remote server's statistics (process memory and the directory's
     /// own); empty if the shard cannot be reached.
     async fn server_stats(&self) -> Vec<(String, u64)> {
-        let Ok(resp) = self.call(op(OP_STATS).0).await else {
-            return Vec::new();
-        };
-        let mut r = Reader(&resp);
-        let mut out = Vec::new();
-        let Ok(n) = r.u32() else { return out };
-        for _ in 0..n {
-            let (Ok(name), Ok(v)) = (
-                r.bytes().map(|b| String::from_utf8_lossy(b).into_owned()),
-                r.u64(),
-            ) else {
-                break;
-            };
-            out.push((name, v));
+        let _permit = self.permits.acquire().await.expect("semaphore closed");
+        match self.client().stats(pb::Empty {}).await {
+            Ok(r) => r
+                .into_inner()
+                .stats
+                .into_iter()
+                .map(|s| (s.name, s.value))
+                .collect(),
+            Err(_) => Vec::new(),
         }
-        out
     }
 }
 
 #[async_trait]
 impl<S: FastForwardScheme> FastForwardServer for RemoteShard<S> {
     async fn fast_forward_prove(&self, epoch: u64) -> Result<S::FastForwardProof> {
-        let mut w = op(OP_FAST_FORWARD);
-        w.u64(epoch);
-        S::FastForwardProof::from_wire(&self.call(w.0).await?)
+        let req = pb::FastForwardRequest { epoch };
+        let out = self
+            .call(req, |mut c, r| async move { c.fast_forward(r).await })
+            .await?;
+        S::FastForwardProof::from_wire(&out)
     }
 }

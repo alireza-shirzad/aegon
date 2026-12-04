@@ -1,4 +1,4 @@
-//! One shard, served over TCP: AKD over a local MySQL (`--dict akd`), an
+//! One shard, served over gRPC (optionally TLS): AKD over a local MySQL (`--dict akd`), an
 //! in-memory IronDict (`--dict irondict`), or Aegon (`--dict aegon`), which
 //! keeps its tables in memory and its history records in one database of
 //! its choice (`--history-store`: an embedded RocksDB by default).
@@ -38,9 +38,20 @@ enum HistoryStoreKind {
 
 #[derive(Parser)]
 struct Args {
-    /// Address to listen on.
+    /// Address to serve gRPC on.
     #[arg(long, default_value = "0.0.0.0:7000")]
     listen: String,
+    /// Serve over TLS with this PEM certificate chain (needs `--tls-key`);
+    /// plaintext without it. Applies to the masking-control service too.
+    #[arg(long, requires = "tls_key")]
+    tls_cert: Option<std::path::PathBuf>,
+    /// The PEM private key for `--tls-cert`.
+    #[arg(long, requires = "tls_cert")]
+    tls_key: Option<std::path::PathBuf>,
+    /// Aegon: trust this PEM CA for `https://` masking servers (default:
+    /// the system's roots).
+    #[arg(long)]
+    tls_ca: Option<std::path::PathBuf>,
     #[arg(long, value_enum, default_value = "akd")]
     dict: Dict,
     /// AKD, and Aegon's history records: the MySQL to use.
@@ -123,6 +134,10 @@ async fn main() -> std::io::Result<()> {
     sharded_kd::memwatch::start();
     let args = Args::parse();
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;
+    let tls = match (&args.tls_cert, &args.tls_key) {
+        (Some(cert), Some(key)) => Some(sharded_kd::remote::server_tls(cert, key)?),
+        _ => None,
+    };
     match args.dict {
         Dict::Akd => {
             let shard = open_mysql_shard(&args.mysql).await;
@@ -134,7 +149,7 @@ async fn main() -> std::io::Result<()> {
                 inner: shard,
                 mysql: args.mysql.clone(),
             };
-            sharded_kd::remote::serve(Arc::new(shard), listener).await
+            sharded_kd::remote::serve(Arc::new(shard), listener, tls).await
         }
         Dict::Irondict => {
             let pp = IronVkd::insecure_params(args.log_capacity, args.zk, args.seed)
@@ -144,7 +159,7 @@ async fn main() -> std::io::Result<()> {
                 "kd_shard_server: IronDict 2^{} slots (zk={}, retain={}) listening on {}",
                 args.log_capacity, args.zk, args.retain, args.listen
             );
-            sharded_kd::remote::serve(Arc::new(shard), listener).await
+            sharded_kd::remote::serve(Arc::new(shard), listener, tls).await
         }
         Dict::Aegon => {
             let k = args
@@ -184,12 +199,17 @@ async fn main() -> std::io::Result<()> {
                 shard = shard.with_ivc(ivc).expect("IVC");
             }
             if let Some(set) = shard.masking() {
+                if let Some(ca) = &args.tls_ca {
+                    aegon::masking::set_client_tls(aegon::masking::client_tls_from_pem(ca)?)
+                        .expect("set once");
+                }
                 for ep in &args.masking_servers {
                     tokio::spawn(attach_when_up(Arc::clone(&set), ep.clone()));
                 }
                 let addr = args.masking_control;
+                let control_tls = tls.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = aegon::masking::serve_control(set, addr).await {
+                    if let Err(e) = aegon::masking::serve_control(set, addr, control_tls).await {
                         eprintln!("kd_shard_server: masking control on {addr} failed: {e}");
                     }
                 });
@@ -210,7 +230,7 @@ async fn main() -> std::io::Result<()> {
                 args.masking_servers,
                 args.listen
             );
-            sharded_kd::remote::serve_fast_forward(Arc::new(shard), listener).await
+            sharded_kd::remote::serve_fast_forward(Arc::new(shard), listener, tls).await
         }
     }
 }
