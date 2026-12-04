@@ -116,8 +116,9 @@ async fn handle<D: VkdServer>(dir: &D, req: &[u8]) -> Result<Vec<u8>> {
         }
         OP_AUDIT => dir.audit(r.u64()?).await?.to_wire(),
         OP_STATS => {
-            // The server process's memory, then the directory's own stats.
-            let mut stats = process_memory();
+            // The server's memory since the previous stats request (see
+            // `memwatch`), then the directory's own stats.
+            let mut stats = crate::memwatch::take();
             stats.extend(dir.server_stats().await);
             let mut w = Writer::new();
             w.u32(stats.len() as u32);
@@ -137,22 +138,6 @@ async fn handle<D: VkdServer>(dir: &D, req: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// This process's resident memory now and at its peak, in KiB (Linux).
-fn process_memory() -> Vec<(String, u64)> {
-    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-    let field = |name: &str| {
-        status
-            .lines()
-            .find_map(|l| l.strip_prefix(name))
-            .and_then(|r| r.split_whitespace().next())
-            .and_then(|kb| kb.parse().ok())
-            .unwrap_or(0)
-    };
-    vec![
-        ("rss_kb".into(), field("VmRSS:")),
-        ("peak_rss_kb".into(), field("VmHWM:")),
-    ]
-}
-
 async fn serve_conn<H: Handler>(dir: Arc<H>, mut s: TcpStream) -> std::io::Result<()> {
     loop {
         let req = match read_frame(&mut s).await {
@@ -204,6 +189,7 @@ pub async fn serve_fast_forward<D: FastForwardServer>(
 }
 
 async fn serve_with<H: Handler>(dir: Arc<H>, listener: TcpListener) -> std::io::Result<()> {
+    crate::memwatch::start();
     loop {
         let s = match listener.accept().await {
             Ok((s, _)) => s,

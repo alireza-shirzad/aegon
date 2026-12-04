@@ -37,6 +37,7 @@
 
 #![deny(missing_docs)]
 
+pub mod memwatch;
 pub mod remote;
 pub mod router;
 pub mod sharded;

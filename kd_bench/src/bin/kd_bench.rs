@@ -784,6 +784,46 @@ impl<S: BenchScheme + FastForwardScheme> ShardedTarget<S> {
     }
 }
 
+/// `phase_memory`'s reading, named for its phase.
+fn phase_entry(phase: &str, mut reading: serde_json::Value) -> serde_json::Value {
+    reading["phase"] = json!(phase);
+    reading
+}
+
+/// One line per level: per phase, the largest shard-server peak and the
+/// coordinator's peak (MiB), and the least memory available on any shard
+/// machine (GiB; unsharded: this machine).
+fn print_memory(memory: &[serde_json::Value]) {
+    let mib = |kb: u64| kb as f64 / 1024.0;
+    let gib = |kb: u64| kb as f64 / (1u64 << 20) as f64;
+    let parts: Vec<String> = memory
+        .iter()
+        .map(|p| {
+            let shards = || p["shards"].as_array().into_iter().flatten();
+            let coord = |k: &str| p["coordinator"][k].as_u64().unwrap_or(0);
+            let shard_peak = shards()
+                .filter_map(|s| s["window_peak_rss_kb"].as_u64())
+                .max()
+                .unwrap_or(0);
+            let min_avail = shards()
+                .filter_map(|s| s["window_min_machine_available_kb"].as_u64())
+                .min()
+                .unwrap_or_else(|| coord("window_min_machine_available_kb"));
+            format!(
+                "{} {:.0}/{:.0} MiB {:.1} GiB",
+                p["phase"].as_str().unwrap_or("?"),
+                mib(shard_peak),
+                mib(coord("window_peak_rss_kb")),
+                gib(min_avail)
+            )
+        })
+        .collect();
+    eprintln!(
+        "  memory (shard peak/coordinator peak, least available): {}",
+        parts.join(", ")
+    );
+}
+
 /// The system under test.
 enum Target {
     /// One AKD directory over MySQL, in process.
@@ -824,8 +864,10 @@ impl Target {
     /// this process's memory and the MySQL database size.
     async fn shard_stats(&self, mysql: &MySqlArgs) -> Vec<BTreeMap<String, u64>> {
         match self {
+            // The directory runs in this process: its memory is the
+            // coordinator's (`phase_memory`); MySQL's is in the machine's.
             Self::Unsharded { .. } => {
-                let mut m = BTreeMap::from([("rss_kb".to_string(), rss_kb())]);
+                let mut m = BTreeMap::new();
                 if let Some(b) = kd_bench::mysql_db_bytes(mysql).await {
                     m.insert("mysql_bytes".into(), b);
                 }
@@ -835,6 +877,16 @@ impl Target {
             Self::ShardedIron(t) => t.shard_stats().await,
             Self::ShardedAegon(t) => t.shard_stats().await,
         }
+    }
+
+    /// Memory over the phase that just ended, read between timed phases:
+    /// every shard's statistics (`memwatch` windows: the shard server's
+    /// exact peak resident set, the shard machine's peak use) and this
+    /// process's. Each read starts the next phase's window.
+    async fn phase_memory(&self, mysql: &MySqlArgs) -> serde_json::Value {
+        let shards = self.shard_stats(mysql).await;
+        let coordinator: BTreeMap<String, u64> = sharded_kd::memwatch::take().into_iter().collect();
+        json!({ "shards": shards, "coordinator": coordinator })
     }
 
     fn handle(&self) -> LookupHandle {
@@ -902,7 +954,10 @@ impl Target {
                 m.data_bytes = AkdScheme::value_len(&p);
 
                 let t = Instant::now();
-                let h = shard.history(&label, &akd_history()).await.expect("history");
+                let h = shard
+                    .history(&label, &akd_history())
+                    .await
+                    .expect("history");
                 m.hist_ns = ns(t);
                 let t = Instant::now();
                 m.ok_h = AkdScheme::verify_history(
@@ -1080,8 +1135,13 @@ async fn throughput_sweep(h: LookupHandle, total: u64, args: &Args) -> Vec<ConcS
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() {
+    // Memory monitoring for this process (see `phase_memory`).
+    sharded_kd::memwatch::start();
     let args = Args::parse();
-    assert!(args.history_window > 0, "--history-window must be at least 1");
+    assert!(
+        args.history_window > 0,
+        "--history-window must be at least 1"
+    );
     HISTORY_WINDOW.set(args.history_window).unwrap();
     let setup = Instant::now();
     let mut kzh_k = 0;
@@ -1181,7 +1241,12 @@ async fn main() {
     let mut version = 0u32;
     let history_updates = args.history_updates;
 
+    // Memory from start-up (shard setup included) to the first level.
+    let setup_memory = target.phase_memory(&args.mysql).await;
+
     for (level, &target_count) in preload_counts.iter().enumerate() {
+        // Memory per phase of the level, in order, read between phases.
+        let mut memory: Vec<serde_json::Value> = Vec::new();
         eprintln!(
             "--- level {}/{}: target={target_count} current={current}",
             level + 1,
@@ -1244,6 +1309,10 @@ async fn main() {
             );
         }
         eprintln!("  preload wall {:.1}s", t_pre.elapsed().as_secs_f64());
+        memory.push(phase_entry(
+            "preload",
+            target.phase_memory(&args.mysql).await,
+        ));
 
         // Sample labels registered before the last preload batch (the
         // ones given value updates; IronDict's history query is "unchanged
@@ -1301,6 +1370,11 @@ async fn main() {
             true => serde_json::Value::Null,
         };
 
+        memory.push(phase_entry(
+            "lookup",
+            target.phase_memory(&args.mysql).await,
+        ));
+
         let mut audits = Vec::new();
         for i in 0..args.audit_samples {
             if let Some(a) = target.audit_sample(i, last_batch).await {
@@ -1318,6 +1392,8 @@ async fn main() {
                 a.audit_verify_ok
             );
         }
+
+        memory.push(phase_entry("audit", target.phase_memory(&args.mysql).await));
 
         let mut fast_forwards = Vec::new();
         if let (Target::ShardedAegon(t), true) = (&target, args.ivc) {
@@ -1347,6 +1423,13 @@ async fn main() {
                     f.folds,
                 );
             }
+        }
+
+        if !fast_forwards.is_empty() {
+            memory.push(phase_entry(
+                "fast_forward",
+                target.phase_memory(&args.mysql).await,
+            ));
         }
 
         let mut publish_batches = Vec::new();
@@ -1384,10 +1467,18 @@ async fn main() {
             publish_batches.push(b);
         }
 
+        memory.push(phase_entry(
+            "publish_bench",
+            target.phase_memory(&args.mysql).await,
+        ));
+
         let conc = throughput_sweep(target.handle(), current.max(1), &args).await;
         let masking = masking_state(&args.masking_controls).await;
         // Read after every timed phase of the level, so it costs them nothing.
-        let shard_stats = target.shard_stats(&args.mysql).await;
+        let throughput_memory = target.phase_memory(&args.mysql).await;
+        let shard_stats = throughput_memory["shards"].clone();
+        memory.push(phase_entry("throughput", throughput_memory));
+        print_memory(&memory);
 
         levels.push(json!({
             "preload_count": target_count,
@@ -1399,6 +1490,7 @@ async fn main() {
             "history_depths": history_depths,
             "rss_kb": rss_kb(),
             "shard_stats": shard_stats,
+            "memory": memory,
             "lookup": { "sample_count": lookups.len(), "samples": lookups },
             "publish_bench": { "batches": publish_batches },
             "audit": { "samples": audits },
@@ -1420,12 +1512,14 @@ async fn main() {
             kzh_k,
             &preload_counts,
             setup_ms,
+            &setup_memory,
             &levels,
         );
     }
     eprintln!("wrote {}", args.output);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_output(
     args: &Args,
     n_shards: usize,
@@ -1433,6 +1527,7 @@ fn write_output(
     kzh_k: usize,
     preload_counts: &[u64],
     setup_ms: u64,
+    setup_memory: &serde_json::Value,
     levels: &[serde_json::Value],
 ) {
     let mode = match (args.mode, args.dict) {
@@ -1491,6 +1586,8 @@ fn write_output(
             },
         },
         "setup_ms": setup_ms,
+        // Memory from start-up to the first level; per level, `memory`.
+        "setup_memory": setup_memory,
         "initial_prefill_ms": 0,
         "levels": levels,
     });
