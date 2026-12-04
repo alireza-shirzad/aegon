@@ -101,6 +101,8 @@ async fn attach_when_up(
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> std::io::Result<()> {
+    // From start-up, so the first memory window covers setup (SRS, tables).
+    sharded_kd::memwatch::start();
     let args = Args::parse();
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;
     match args.dict {
