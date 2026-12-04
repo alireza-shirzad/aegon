@@ -42,7 +42,7 @@ use crate::transcript::{DefaultTranscript, FsTranscript};
 use crate::{
     pcs::{
         kzhk::{
-            msm::{msm, naive_msm, NAIVE_THRESHOLD},
+            msm::{msm, naive_msm, serial_msm, NAIVE_THRESHOLD},
             srs::{KZHKProverParam, KZHKUniversalParams, KZHKVerifierParam},
             structs::{AuxRow, KZHKCommitment, KZHKConfig, KZHKOpeningProof, KZHKState},
         },
@@ -1079,9 +1079,12 @@ impl<E: Pairing, T: FsTranscript<E::ScalarField>> KZHK<E, T> {
             let parallel_outer_safe = per_msm_size <= NAIVE_THRESHOLD;
             let mut d_j = vec![E::G1Affine::zero(); dj_size];
             if parallel_outer_safe {
+                // `serial_msm`, not `msm`: at `eval_len == NAIVE_THRESHOLD`
+                // `msm` is Pippenger, which must not run inside a parallel
+                // loop (see `serial_msm`).
                 cfg_iter_mut!(d_j).enumerate().for_each(|(i, d_j_i)| {
                     let scalars = partially_eval_dense_poly_on_bool_point(polynomial, i, eval_len);
-                    *d_j_i = msm::<E::G1>(h_slice, scalars.as_slice()).into_affine();
+                    *d_j_i = serial_msm::<E::G1>(h_slice, scalars.as_slice()).into_affine();
                 });
             } else {
                 d_j.iter_mut().enumerate().for_each(|(i, d_j_i)| {
@@ -1459,12 +1462,13 @@ impl<E: Pairing, T: FsTranscript<E::ScalarField>> KZHK<E, T> {
             let h_slice = prover_param.get_h_tensors()[j + 1]
                 .as_slice_memory_order()
                 .expect("H_t must be contiguous");
-            // immutable
+            // One MSM per chunk, in parallel: each must be `serial_msm` (see
+            // there for why `msm` inside a parallel loop overflows the stack).
             let dj: Vec<E::G1Affine> = cfg_into_iter!(0..num_chunks)
                 .map(|i| {
                     let off = i * chunk_len;
                     let chunk = &partial_polynomial_evals[off..off + chunk_len];
-                    msm::<E::G1>(h_slice, chunk).into_affine()
+                    serial_msm::<E::G1>(h_slice, chunk).into_affine()
                 })
                 .collect();
             d.push(dj);
@@ -1572,10 +1576,11 @@ impl<E: Pairing, T: FsTranscript<E::ScalarField>> KZHK<E, T> {
                     bases.push(h_slice[local]);
                     scalars.push(val);
                 }
+                // Inside a parallel loop: `serial_msm`, not `msm`.
                 let acc = if scalars.is_empty() {
                     E::G1Affine::zero()
                 } else {
-                    msm::<E::G1>(&bases, &scalars).into_affine()
+                    serial_msm::<E::G1>(&bases, &scalars).into_affine()
                 };
                 *d_j_i = acc;
             });

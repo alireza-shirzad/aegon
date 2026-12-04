@@ -74,6 +74,57 @@ pub fn naive_msm<G: VariableBaseMSM>(bases: &[G::MulBase], scalars: &[G::ScalarF
         .fold(G::zero(), |acc, term| acc + term)
 }
 
+/// An MSM for one iteration of a parallel loop: the naive sum below
+/// `NAIVE_THRESHOLD`, otherwise a single-threaded Pippenger. Use this, not
+/// [`msm`], inside `par_iter` and friends.
+///
+/// arkworks' Pippenger (behind [`msm`]) builds a fresh rayon pool per chunk
+/// and `install`s into it. From a rayon worker that `install` blocks the
+/// worker, which meanwhile runs other jobs queued on its own pool; in a
+/// parallel loop of MSMs those jobs are MSMs that block the same way. The
+/// worker's stack grows by one MSM per stolen job until it overflows (and
+/// every level spawns another pool's threads). The loop already uses every
+/// core, so the inner MSM gains nothing from threads anyway.
+pub fn serial_msm<G: VariableBaseMSM>(bases: &[G::MulBase], scalars: &[G::ScalarField]) -> G {
+    use ark_ff::PrimeField;
+
+    let n = bases.len().min(scalars.len());
+    if n < NAIVE_THRESHOLD {
+        return naive_msm::<G>(&bases[..n], &scalars[..n]);
+    }
+    // Window width as in arkworks: about ln(n) + 2.
+    let c = if n < 32 {
+        3
+    } else {
+        (usize::BITS - n.leading_zeros()) as usize * 69 / 100 + 2
+    };
+    let mask = (1u64 << c) - 1;
+    let scalars: Vec<_> = scalars[..n].iter().map(|s| s.into_bigint()).collect();
+    let num_bits = G::ScalarField::MODULUS_BIT_SIZE as usize;
+
+    let mut total = G::zero();
+    let mut buckets = vec![G::zero(); (1 << c) - 1];
+    for w_start in (0..num_bits).step_by(c).rev() {
+        for _ in 0..c {
+            total.double_in_place();
+        }
+        buckets.iter_mut().for_each(|b| *b = G::zero());
+        for (s, b) in scalars.iter().zip(&bases[..n]) {
+            let digit = ((*s >> w_start as u32).as_ref()[0] & mask) as usize;
+            if digit != 0 {
+                buckets[digit - 1] += b;
+            }
+        }
+        // sum_d d * bucket[d], by running sums from the top bucket down.
+        let mut running = G::zero();
+        for b in buckets.iter().rev() {
+            running += b;
+            total += running;
+        }
+    }
+    total
+}
+
 /// Entry point: switches between naive and Pippenger based on size and pins
 /// the Pippenger call to a rayon pool sized from `THREAD_TABLE`.
 ///
@@ -363,6 +414,8 @@ mod tests {
 
             let fast: G1Projective = msm(&bases, &scalars);
             let naive: G1Projective = naive_msm(&bases, &scalars);
+            let serial: G1Projective = serial_msm(&bases, &scalars);
+            assert_eq!(serial, naive, "serial_msm disagrees with naive at n={n}");
             assert_eq!(fast, naive, "msm mismatch at n={n}");
         }
     }
