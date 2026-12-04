@@ -27,7 +27,8 @@
 #
 # Environment (defaults):
 #   PROJECT=aegon-507615  ZONE=us-central1-a  N_SHARDS=8  DICT=akd
-#   MACHINE_TYPE=n2-standard-16  SHARD_DISK_GB=500 (akd) / 100 (irondict)
+#   MACHINE_TYPE=n2-standard-16  SHARD_DISK_GB=500 (akd) / 100 (irondict) /
+#     Aegon: 200 up to 2^23 slots, 350 at 2^24, 600 at 2^25 (100 with HISTORY=memory)
 #   BENCH_DISK_GB=100  MYSQL_BUFFER_POOL=36G  RUN=run-<timestamp>
 #   IronDict, Aegon: SHARD_LOG_CAPACITY=23 (log2 slots per shard)
 #   IronDict: IRON_SEED=1
@@ -50,7 +51,6 @@ REGION="${ZONE%-*}"
 N_SHARDS="${N_SHARDS:-8}"
 DICT="${DICT:-akd}"
 MACHINE_TYPE="${MACHINE_TYPE:-n2-standard-16}"
-if [[ "$DICT" == akd ]]; then SHARD_DISK_GB="${SHARD_DISK_GB:-500}"; else SHARD_DISK_GB="${SHARD_DISK_GB:-100}"; fi
 SHARD_LOG_CAPACITY="${SHARD_LOG_CAPACITY:-23}"
 IRON_SEED="${IRON_SEED:-1}"
 IVC="${IVC:-true}"
@@ -59,6 +59,22 @@ MASKING="${MASKING:-local}"
 MASKING_PRODUCERS="${MASKING_PRODUCERS:-4}"
 HISTORY="${HISTORY:-file}"
 HISTORY_CHANGES="${HISTORY_CHANGES:-1}"
+# Aegon with HISTORY=file keeps every label's history record on the shard's
+# disk: measured 117 GB at 90% of 2^23 slots (about 15.5 KB per label, 21 KB
+# near full), so the disk scales with SHARD_LOG_CAPACITY: 200 GB up to 2^23,
+# 350 GB at 2^24, 600 GB at 2^25, doubling per bit beyond.
+aegon_disk_gb() {
+  local l=$SHARD_LOG_CAPACITY
+  if [[ "$HISTORY" != file ]]; then echo 100
+  elif (( l <= 23 )); then echo 200
+  elif (( l == 24 )); then echo 350
+  else echo $(( 600 << (l - 25) )); fi
+}
+case "$DICT" in
+  akd) SHARD_DISK_GB="${SHARD_DISK_GB:-500}" ;;
+  aegon) SHARD_DISK_GB="${SHARD_DISK_GB:-$(aegon_disk_gb)}" ;;
+  *) SHARD_DISK_GB="${SHARD_DISK_GB:-100}" ;;
+esac
 BENCH_DISK_GB="${BENCH_DISK_GB:-100}"
 MYSQL_BUFFER_POOL="${MYSQL_BUFFER_POOL:-36G}"
 IMAGE_FAMILY="ubuntu-2604-lts-amd64"
