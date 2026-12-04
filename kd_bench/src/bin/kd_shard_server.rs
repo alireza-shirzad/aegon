@@ -45,7 +45,9 @@ struct Args {
     #[arg(long, default_value_t = 2)]
     retain: usize,
     /// Aegon: value changes kept per label for history proofs.
-    #[arg(long, default_value_t = aegon::vkd::DEFAULT_HISTORY_RETENTION)]
+    /// The benchmark's default is 1 (`kd_bench --history-window`), not the
+    /// library's `aegon::vkd::DEFAULT_HISTORY_RETENTION`.
+    #[arg(long, default_value_t = 1)]
     history_changes: usize,
     /// Aegon: keep history records in this file (created empty) instead
     /// of memory.

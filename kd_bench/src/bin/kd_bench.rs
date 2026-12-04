@@ -34,13 +34,20 @@ use sharded_kd::{
 type AegonScheme = aegon::vkd::AegonScheme<aegon::Sha256Hash>;
 /// AKD's verifiers for WhatsApp's configuration.
 type AkdScheme = akd::vkd::AkdScheme<akd::WhatsAppV1Configuration>;
-/// The history query measured for AKD and Aegon: the most recent value
-/// changes, as many as an Aegon shard keeps by default (the paper's window).
-/// Labels are immutable, so a label's history is its registration and its
-/// value changes.
-const HISTORY_CHANGES: usize = aegon::vkd::DEFAULT_HISTORY_RETENTION;
-/// AKD's form of that query.
-const AKD_HISTORY: AkdHistoryParams = AkdHistoryParams(HistoryParams::MostRecent(HISTORY_CHANGES));
+/// The history window (`--history-window`): AKD and Aegon's history query
+/// is the label's `history_window()` most recent value changes. Labels are
+/// immutable, so a label's history is its registration and its value
+/// changes. Set once in `main`.
+static HISTORY_WINDOW: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+fn history_window() -> usize {
+    *HISTORY_WINDOW.get().expect("history window set in main")
+}
+
+/// AKD's form of the history query.
+fn akd_history() -> AkdHistoryParams {
+    AkdHistoryParams(HistoryParams::MostRecent(history_window()))
+}
 
 type Sharded<S> = ShardedDirectory<RemoteShard<S>, EcVrfRouter, MerkleVc>;
 
@@ -94,10 +101,9 @@ trait BenchScheme: VkdScheme {
 }
 
 impl BenchScheme for AkdScheme {
-    /// The most recent changes, as for Aegon (with the default
-    /// `--history-updates`, a sampled label's whole history).
+    /// The `--history-window` most recent versions, as for Aegon.
     fn history_query(_: u64) -> AkdHistoryParams {
-        AKD_HISTORY
+        akd_history()
     }
     fn depth_query(n: Option<u64>) -> Option<AkdHistoryParams> {
         Some(AkdHistoryParams(match n {
@@ -134,10 +140,11 @@ impl BenchScheme for IronScheme {
 }
 
 impl BenchScheme for AegonScheme {
-    /// The last value changes, as many as a shard keeps by default (the
-    /// paper's window): the whole history if the label changed less often.
+    /// The `--history-window` most recent value changes (the whole history
+    /// if the label changed less often). The shards must keep at least that
+    /// many (`kd_shard_server --history-changes`).
     fn history_query(_: u64) -> u64 {
-        HISTORY_CHANGES as u64
+        history_window() as u64
     }
     fn depth_query(n: Option<u64>) -> Option<u64> {
         Some(n.unwrap_or(u64::MAX))
@@ -272,19 +279,24 @@ struct Args {
     #[arg(long, default_value_t = 1)]
     prefill_seed: u64,
     /// Value updates given to each sampled label before its level's last
-    /// preload batch (one publish each), for every directory. With its registration, a
-    /// label then has this many changes plus one: the default 4 gives 5,
-    /// exactly what a shard keeps by default, so every history query
-    /// (`--history-depths`) is answerable.
-    #[arg(long, default_value_t = 4)]
+    /// preload batch (one publish each), for every directory. The default 1:
+    /// a label's value changes once after registration, and never again.
+    #[arg(long, default_value_t = 1)]
     history_updates: u32,
+    /// AKD and Aegon: the history query is the label's this many most
+    /// recent value changes (AKD: `HistoryParams::MostRecent`). Default 1,
+    /// for comparison with IronDict, whose history covers only the last
+    /// epoch. Aegon shards must keep at least this many changes
+    /// (`kd_shard_server --history-changes`, default 1).
+    #[arg(long, default_value_t = 1)]
+    history_window: usize,
     /// AKD and Aegon: history queries measured per level, as numbers of
     /// most recent changes, or `full` for the whole history. For Aegon, a
     /// depth beyond what the shards keep (`kd_shard_server
     /// --history-changes`) is answered only if the label's history is
     /// shorter; otherwise it is recorded as not retained. AKD keeps every
     /// version. IronDict has no per-label change history, so it skips this.
-    #[arg(long, value_delimiter = ',', default_value = "1,5,full")]
+    #[arg(long, value_delimiter = ',', default_value = "1")]
     history_depths: Vec<String>,
     #[arg(long)]
     output: String,
@@ -799,7 +811,7 @@ impl LookupHandle {
     async fn run(&self, label: &[u8], history: bool) -> bool {
         match (self, history) {
             (Self::Unsharded(s), false) => s.lookup(label).await.is_ok(),
-            (Self::Unsharded(s), true) => s.history(label, &AKD_HISTORY).await.is_ok(),
+            (Self::Unsharded(s), true) => s.history(label, &akd_history()).await.is_ok(),
             (Self::ShardedAkd(d), h) => ShardedTarget::run(d, label, h).await,
             (Self::ShardedIron(d), h) => ShardedTarget::run(d, label, h).await,
             (Self::ShardedAegon(d), h) => ShardedTarget::run(d, label, h).await,
@@ -890,14 +902,14 @@ impl Target {
                 m.data_bytes = AkdScheme::value_len(&p);
 
                 let t = Instant::now();
-                let h = shard.history(&label, &AKD_HISTORY).await.expect("history");
+                let h = shard.history(&label, &akd_history()).await.expect("history");
                 m.hist_ns = ns(t);
                 let t = Instant::now();
                 m.ok_h = AkdScheme::verify_history(
                     pp,
                     std::slice::from_ref(cur),
                     &label,
-                    &AKD_HISTORY,
+                    &akd_history(),
                     &h,
                 )
                 .is_ok();
@@ -1069,6 +1081,8 @@ async fn throughput_sweep(h: LookupHandle, total: u64, args: &Args) -> Vec<ConcS
 #[tokio::main(flavor = "multi_thread")]
 async fn main() {
     let args = Args::parse();
+    assert!(args.history_window > 0, "--history-window must be at least 1");
+    HISTORY_WINDOW.set(args.history_window).unwrap();
     let setup = Instant::now();
     let mut kzh_k = 0;
     let mut target = match (args.mode, args.dict) {
@@ -1464,12 +1478,13 @@ fn write_output(
             // each given history_updates value updates before it.
             "labels_immutable": true,
             "history_query": match args.dict {
-                Dict::Akd | Dict::Aegon => "the last 5 value changes (fewer if that is the \
-                                            whole history)",
+                Dict::Akd | Dict::Aegon => "the last history_window value changes (fewer if \
+                                            that is the whole history)",
                 Dict::Irondict => "self-audit: unchanged since the shard's previous epoch \
                                    (IronDict has no per-label change history)",
             },
             "history_updates": args.history_updates,
+            "history_window": args.history_window,
             "history_depths": match (args.mode, args.dict) {
                 (Mode::Sharded, Dict::Akd | Dict::Aegon) => args.history_depths.clone(),
                 _ => vec![],

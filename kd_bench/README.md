@@ -18,19 +18,26 @@ MySQL storage as in WhatsApp's deployment, and IronDict sharded the same way.
 Labels are immutable: a label is never renamed, deleted or re-registered;
 only its value changes. Every directory gets the same workload. Before each
 level's last preload batch, the labels to be sampled get `--history-updates`
-(default 4) value updates, one publish each
-(`history_updates_publish_ms_total`). With its registration a label then has
-5 versions, what an Aegon shard keeps by default (`kd_shard_server
---history-changes`), so the history query and every depth in
-`--history-depths` are answerable. The audited epoch is still the last
-preload batch. Labels are sampled from those registered before a level's
-last batch, so a level preloaded in one batch is split in two.
+(default 1) value updates, one publish each
+(`history_updates_publish_ms_total`): by default a label's value changes
+once after registration, and never again. The audited epoch is still the
+last preload batch. Labels are sampled from those registered before a
+level's last batch, so a level preloaded in one batch is split in two.
 
-History queries: AKD and Aegon, the last 5 value changes (AKD's
-`HistoryParams::MostRecent(5)`; with the default updates, a sampled label's
-whole history). IronDict has no per-label change history; its query is the
-self-audit "unchanged since the shard's previous epoch" (two openings
-whatever the start epoch).
+History queries use a window of `--history-window` (default 1) changes:
+
+- AKD: the last `--history-window` versions (`HistoryParams::MostRecent`).
+- Aegon: the last `--history-window` value changes. The shards must keep at
+  least that many (`kd_shard_server --history-changes`, default 1 for the
+  benchmark; `scripts/akd-cluster.sh` passes `HISTORY_CHANGES` to both).
+- IronDict has no per-label change history; its query is the self-audit
+  "unchanged since the shard's previous epoch" (two openings whatever the
+  start epoch).
+
+The window of 1 is for comparison with IronDict, whose history covers only
+the last epoch. Aegon's library default is 5 (the paper's window); to
+measure it, run the shards with `--history-changes 5` and the benchmark
+with `--history-window 5 --history-updates 4`.
 
 ## Output
 
@@ -65,7 +72,7 @@ statistics once per level after every timed phase.
 ### History depths (AKD and Aegon, sharded)
 
 `history_depths.samples[]` has one query per sampled label per depth in
-`--history-depths` (default `1,5,full`): `entries`, `complete`,
+`--history-depths` (default `1`): `entries`, `complete`,
 `coordinator_ns`, `shard_server_ns`, `verify_ns`, `bytes`, and the
 breakdown below. `history_depths.summary` gives per depth the number
 verified and the medians. AKD's `full` is `HistoryParams::Complete`, and

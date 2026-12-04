@@ -34,7 +34,7 @@
 #   Aegon: IVC=true (one IVC per shard)  KZH_K=<preset>
 #          MASKING=local|none  MASKING_PRODUCERS=4
 #          HISTORY=file|memory (where shards keep history records; file:
-#          ~/history.bin on the shard's disk)  HISTORY_CHANGES=5
+#          ~/history.bin on the shard's disk)  HISTORY_CHANGES=1
 #
 # Aegon shards are hiding. With MASKING=local each shard draws masking
 # packages from a masking server on its own VM (MASKING_PRODUCERS threads);
@@ -58,7 +58,7 @@ KZH_K="${KZH_K:-}"
 MASKING="${MASKING:-local}"
 MASKING_PRODUCERS="${MASKING_PRODUCERS:-4}"
 HISTORY="${HISTORY:-file}"
-HISTORY_CHANGES="${HISTORY_CHANGES:-5}"
+HISTORY_CHANGES="${HISTORY_CHANGES:-1}"
 BENCH_DISK_GB="${BENCH_DISK_GB:-100}"
 MYSQL_BUFFER_POOL="${MYSQL_BUFFER_POOL:-36G}"
 IMAGE_FAMILY="ubuntu-2604-lts-amd64"
@@ -272,6 +272,7 @@ cmd_run() {
     ulimit -n \$(ulimit -Hn)
     setsid nohup ./kd_bench --mode sharded --dict $DICT --iron-seed $IRON_SEED \
       --shard-log-capacity $SHARD_LOG_CAPACITY --shards $shards $extra \
+      --history-window $HISTORY_CHANGES \
       --output $RUN/result.json $args \
       > $RUN/bench.log 2>&1 < /dev/null &
     echo started"
