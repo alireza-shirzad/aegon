@@ -6,7 +6,7 @@ use std::sync::Arc;
 use sharded_kd::coordinator::{self, RemoteCoordinator};
 use sharded_kd::remote::{serve, RemoteShard};
 use sharded_kd::toy::{ToyDirectory, ToyScheme};
-use sharded_kd::{EcVrfRouter, MerkleVc, ShardRouter, ShardedAuditor, ShardedDirectory};
+use sharded_kd::{EcVrfRouter, MerkleVc, ShardRouter, ShardedAuditor, ShardedDirectory, Wire};
 use tokio::net::TcpListener;
 
 fn label(i: u32) -> Vec<u8> {
@@ -31,9 +31,10 @@ async fn remote_coordinator_end_to_end() {
     let dir = ShardedDirectory::new(shards, EcVrfRouter::insecure_fixed(), MerkleVc)
         .await
         .unwrap();
+    let dir = Arc::new(dir);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
-    tokio::spawn(coordinator::serve(Arc::new(dir), listener, None));
+    tokio::spawn(coordinator::serve(dir.clone(), listener, None));
 
     // The client, with parameters from public information.
     let c = Arc::new(
@@ -111,6 +112,15 @@ async fn remote_coordinator_end_to_end() {
             &h.proof,
         )
         .unwrap();
+
+    // The coordinator forwards the shards' proofs undecoded: the same
+    // bytes as encoding the decoded proofs (toy proofs are deterministic).
+    for i in 0..20 {
+        let (raw, _) = dir.lookup_wire(&label(i)).await.unwrap();
+        assert_eq!(raw, dir.lookup(&label(i)).await.unwrap().to_wire());
+    }
+    let (raw, _) = dir.history_wire(&label(3), &q).await.unwrap();
+    assert_eq!(raw, dir.history(&label(3), &q).await.unwrap().to_wire());
 
     // Audits.
     for e in 0..top.epoch {

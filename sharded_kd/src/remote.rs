@@ -235,8 +235,18 @@ impl<H: Handler> Service<H> {
         breakdown: bool,
         f: impl Future<Output = Result<Vec<u8>>>,
     ) -> std::result::Result<Response<pb::Reply>, Status> {
+        self.reply_with_epochs(breakdown, async { Ok((f.await?, Vec::new())) })
+            .await
+    }
+
+    /// [`Self::reply`] for a result that also lists epochs (history).
+    async fn reply_with_epochs(
+        &self,
+        breakdown: bool,
+        f: impl Future<Output = Result<(Vec<u8>, Vec<u64>)>>,
+    ) -> std::result::Result<Response<pb::Reply>, Status> {
         let t = Instant::now();
-        let payload = f.await.map_err(status)?;
+        let (payload, epochs) = f.await.map_err(status)?;
         let server_ns = t.elapsed().as_nanos() as u64;
         let breakdown = if breakdown {
             stats(self.0.dir().last_server_breakdown())
@@ -247,6 +257,7 @@ impl<H: Handler> Service<H> {
             payload,
             server_ns,
             breakdown,
+            epochs,
         }))
     }
 }
@@ -283,10 +294,15 @@ impl<H: Handler> Shard for Service<H> {
     async fn history(&self, req: Request<pb::HistoryRequest>) -> Rpc<pb::Reply> {
         let req = req.into_inner();
         let dir = self.0.dir();
-        self.reply(true, async {
-            let params =
-                <<H::D as VkdServer>::Scheme as VkdScheme>::HistoryParams::from_wire(&req.params)?;
-            Ok(dir.history(&req.label, &params).await?.to_wire())
+        self.reply_with_epochs(true, async {
+            type S<H> = <<H as Handler>::D as VkdServer>::Scheme;
+            let params = <S<H> as VkdScheme>::HistoryParams::from_wire(&req.params)?;
+            let proof = dir.history(&req.label, &params).await?;
+            let epochs = match req.current_epoch {
+                0 => Vec::new(),
+                now => S::<H>::history_epochs(&proof, now),
+            };
+            Ok((proof.to_wire(), epochs))
         })
         .await
     }
@@ -476,6 +492,16 @@ impl<S: VkdScheme> RemoteShard<S> {
         F: FnOnce(ShardClient<Channel>, Request<Req>) -> Fut,
         Fut: Future<Output = std::result::Result<Response<pb::Reply>, Status>>,
     {
+        Ok(self.call_with_epochs(req, rpc).await?.0)
+    }
+
+    /// [`Self::call`], also returning the reply's epochs.
+    async fn call_with_epochs<Req, F, Fut>(&self, req: Req, rpc: F) -> Result<(Vec<u8>, Vec<u64>)>
+    where
+        Req: Message,
+        F: FnOnce(ShardClient<Channel>, Request<Req>) -> Fut,
+        Fut: Future<Output = std::result::Result<Response<pb::Reply>, Status>>,
+    {
         let _permit = self.permits.acquire().await.expect("semaphore closed");
         let sent = req.encoded_len() as u64 + GRPC_PREFIX;
         let reply = rpc(self.client(), Request::new(req))
@@ -500,7 +526,35 @@ impl<S: VkdScheme> RemoteShard<S> {
             })
         });
         *self.last_breakdown.lock().unwrap() = breakdown;
-        Ok(reply.payload)
+        Ok((reply.payload, reply.epochs))
+    }
+
+    /// The shard's lookup proof for `label`, still encoded: for a
+    /// coordinator that forwards it without decoding.
+    pub async fn lookup_bytes(&self, label: &[u8]) -> Result<Vec<u8>> {
+        let req = pb::LookupRequest {
+            label: label.to_vec(),
+        };
+        self.call(req, |mut c, r| async move { c.lookup(r).await })
+            .await
+    }
+
+    /// The shard's history proof, still encoded, and the epochs whose
+    /// commitments it needs (`VkdScheme::history_epochs` at `current`, the
+    /// shard's current epoch, which must be non-zero).
+    pub async fn history_bytes(
+        &self,
+        label: &[u8],
+        params: &S::HistoryParams,
+        current: u64,
+    ) -> Result<(Vec<u8>, Vec<u64>)> {
+        let req = pb::HistoryRequest {
+            label: label.to_vec(),
+            params: params.to_wire(),
+            current_epoch: current,
+        };
+        self.call_with_epochs(req, |mut c, r| async move { c.history(r).await })
+            .await
     }
 }
 
@@ -551,6 +605,7 @@ impl<S: VkdScheme> VkdServer for RemoteShard<S> {
         let req = pb::HistoryRequest {
             label: label.to_vec(),
             params: params.to_wire(),
+            current_epoch: 0,
         };
         let out = self
             .call(req, |mut c, r| async move { c.history(r).await })

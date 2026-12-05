@@ -36,6 +36,10 @@ message HistoryRequest {
   bytes label = 1;
   // The scheme's `HistoryParams`, `Wire`-encoded.
   bytes params = 2;
+  // If non-zero, the shard's current epoch: the reply then also lists the
+  // epochs whose commitments the proof needs (`VkdScheme::history_epochs`),
+  // so a coordinator can forward the proof without decoding it.
+  uint64 current_epoch = 3;
 }
 message AuditRequest { uint64 prev_epoch = 1; }
 message FastForwardRequest { uint64 epoch = 1; }
@@ -52,6 +56,8 @@ message Reply {
   uint64 server_ns = 2;
   // Lookup, history and fast-forward: that time by part.
   repeated Stat breakdown = 3;
+  // History with `current_epoch` set: the epochs the proof needs.
+  repeated uint64 epochs = 4;
 }
 
 message StatsReply { repeated Stat stats = 1; }

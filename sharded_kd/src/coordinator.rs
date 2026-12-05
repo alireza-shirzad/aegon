@@ -212,18 +212,20 @@ impl<H: Handler> Coordinator for Service<H> {
     async fn lookup(&self, req: Request<pb::LabelRequest>) -> Rpc<pb::ProofReply> {
         let label = req.into_inner().label;
         let t = Instant::now();
-        let (p, from) = traced(self.0.dir().lookup(&label)).await;
-        let p = p.map_err(status)?;
-        Ok(Response::new(proof_reply(p.to_wire(), p.shard, t, from)))
+        // The shard's proof is forwarded as encoded, not decoded and
+        // re-encoded.
+        let (p, from) = traced(self.0.dir().lookup_wire(&label)).await;
+        let (proof, shard) = p.map_err(status)?;
+        Ok(Response::new(proof_reply(proof, shard, t, from)))
     }
 
     async fn history(&self, req: Request<pb::HistoryRequest>) -> Rpc<pb::ProofReply> {
         let req = req.into_inner();
         let params = <H::S as VkdScheme>::HistoryParams::from_wire(&req.params).map_err(status)?;
         let t = Instant::now();
-        let (p, from) = traced(self.0.dir().history(&req.label, &params)).await;
-        let p = p.map_err(status)?;
-        Ok(Response::new(proof_reply(p.to_wire(), p.shard, t, from)))
+        let (p, from) = traced(self.0.dir().history_wire(&req.label, &params)).await;
+        let (proof, shard) = p.map_err(status)?;
+        Ok(Response::new(proof_reply(proof, shard, t, from)))
     }
 
     async fn fast_forward(&self, req: Request<pb::LabelRequest>) -> Rpc<pb::ProofReply> {

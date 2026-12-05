@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use tokio::sync::RwLock;
 
+use crate::remote::RemoteShard;
 use crate::{
     FastForwardScheme, FastForwardServer, Label, Result, ShardRouter, Value, VectorCommitment,
     VkdError, VkdScheme, VkdServer, Wire,
@@ -429,31 +430,45 @@ impl<D: VkdServer, R: ShardRouter, V: VectorCommitment> ShardedDirectory<D, R, V
         let st = self.state.read().await;
         let current = D::Scheme::commitment_epoch(&st.epochs.last().unwrap().commitments[j]);
         let inner = self.shards[j].history(label, params).await?;
-        let mut at = Vec::new();
-        for e in D::Scheme::history_epochs(&inner, current) {
-            // Open against the latest global epoch for the current shard epoch,
-            // and the first global epoch where the shard reached `e` otherwise.
-            let g = if e == current {
-                st.epochs.len() as u64 - 1
-            } else {
-                *st.shard_epoch_at[j]
-                    .get(&e)
-                    .ok_or_else(|| VkdError::NotFound(format!("shard {j} epoch {e}")))?
-            };
-            let es = &st.epochs[g as usize];
-            at.push(ShardOpening {
-                global_epoch: g,
-                vc_root: es.vc.clone(),
-                commitment: es.commitments[j].clone(),
-                opening: self.vc.open(&es.data, j),
-            });
-        }
+        let at = self.openings(&st, j, &D::Scheme::history_epochs(&inner, current), current)?;
         Ok(ShardedHistoryProof {
             shard,
             route,
             at,
             inner,
         })
+    }
+
+    /// Shard `j`'s commitment openings at shard epochs `epochs`, `current`
+    /// being its current one: against the latest global epoch for
+    /// `current`, and the first global epoch where the shard reached `e`
+    /// otherwise.
+    fn openings(
+        &self,
+        st: &State<D::Scheme, V>,
+        j: usize,
+        epochs: &[u64],
+        current: u64,
+    ) -> Result<Vec<ShardOpening<D::Scheme, V>>> {
+        epochs
+            .iter()
+            .map(|&e| {
+                let g = if e == current {
+                    st.epochs.len() as u64 - 1
+                } else {
+                    *st.shard_epoch_at[j]
+                        .get(&e)
+                        .ok_or_else(|| VkdError::NotFound(format!("shard {j} epoch {e}")))?
+                };
+                let es = &st.epochs[g as usize];
+                Ok(ShardOpening {
+                    global_epoch: g,
+                    vc_root: es.vc.clone(),
+                    commitment: es.commitments[j].clone(),
+                    opening: self.vc.open(&es.data, j),
+                })
+            })
+            .collect()
     }
 
     /// Proves global epoch `prev_epoch + 1` validly follows `prev_epoch`.
@@ -779,13 +794,76 @@ fn read_opening<S: VkdScheme, V: VectorCommitment>(
     })
 }
 
+/// Over remote shards (a coordinator), proofs can be assembled from the
+/// shards' encoded proofs without decoding them: the same bytes as
+/// encoding the decoded proof, without the cost of decoding and
+/// re-encoding its group elements.
+impl<S: VkdScheme, R: ShardRouter, V: VectorCommitment> ShardedDirectory<RemoteShard<S>, R, V> {
+    /// [`Self::lookup`], encoded, and the label's shard.
+    pub async fn lookup_wire(&self, label: &[u8]) -> Result<(Vec<u8>, u32)> {
+        let (shard, route) = self.router.route(label, self.log_n);
+        let st = self.state.read().await;
+        let g = st.epochs.len() - 1;
+        let e = &st.epochs[g];
+        let at = ShardOpening {
+            global_epoch: g as u64,
+            vc_root: e.vc.clone(),
+            commitment: e.commitments[shard as usize].clone(),
+            opening: self.vc.open(&e.data, shard as usize),
+        };
+        let inner = self.shards[shard as usize].lookup_bytes(label).await?;
+        Ok((encode_lookup::<S, R, V>(shard, &route, &at, &inner), shard))
+    }
+
+    /// [`Self::history`], encoded, and the label's shard.
+    pub async fn history_wire(
+        &self,
+        label: &[u8],
+        params: &S::HistoryParams,
+    ) -> Result<(Vec<u8>, u32)> {
+        let (shard, route) = self.router.route(label, self.log_n);
+        let j = shard as usize;
+        let st = self.state.read().await;
+        let current = S::commitment_epoch(&st.epochs.last().unwrap().commitments[j]);
+        let (inner, epochs) = self.shards[j].history_bytes(label, params, current).await?;
+        let at = self.openings(&st, j, &epochs, current)?;
+        Ok((encode_history::<S, R, V>(shard, &route, &at, &inner), shard))
+    }
+}
+
+/// [`ShardedLookupProof`]'s encoding, from the inner proof's encoding.
+fn encode_lookup<S: VkdScheme, R: ShardRouter, V: VectorCommitment>(
+    shard: u32,
+    route: &R::Proof,
+    at: &ShardOpening<S, V>,
+    inner: &[u8],
+) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.u32(shard).bytes(&route.to_wire());
+    write_opening(&mut w, at);
+    w.bytes(inner);
+    w.0
+}
+
+/// [`ShardedHistoryProof`]'s encoding, from the inner proof's encoding.
+fn encode_history<S: VkdScheme, R: ShardRouter, V: VectorCommitment>(
+    shard: u32,
+    route: &R::Proof,
+    at: &[ShardOpening<S, V>],
+    inner: &[u8],
+) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.u32(shard).bytes(&route.to_wire()).u32(at.len() as u32);
+    for at in at {
+        write_opening(&mut w, at);
+    }
+    w.bytes(inner);
+    w.0
+}
+
 impl<S: VkdScheme, R: ShardRouter, V: VectorCommitment> Wire for ShardedLookupProof<S, R, V> {
     fn to_wire(&self) -> Vec<u8> {
-        let mut w = Writer::new();
-        w.u32(self.shard).bytes(&self.route.to_wire());
-        write_opening(&mut w, &self.at);
-        w.bytes(&self.inner.to_wire());
-        w.0
+        encode_lookup::<S, R, V>(self.shard, &self.route, &self.at, &self.inner.to_wire())
     }
     fn from_wire(b: &[u8]) -> Result<Self> {
         let mut r = Reader(b);
@@ -805,15 +883,7 @@ impl<S: VkdScheme, R: ShardRouter, V: VectorCommitment> Wire for ShardedLookupPr
 
 impl<S: VkdScheme, R: ShardRouter, V: VectorCommitment> Wire for ShardedHistoryProof<S, R, V> {
     fn to_wire(&self) -> Vec<u8> {
-        let mut w = Writer::new();
-        w.u32(self.shard)
-            .bytes(&self.route.to_wire())
-            .u32(self.at.len() as u32);
-        for at in &self.at {
-            write_opening(&mut w, at);
-        }
-        w.bytes(&self.inner.to_wire());
-        w.0
+        encode_history::<S, R, V>(self.shard, &self.route, &self.at, &self.inner.to_wire())
     }
     fn from_wire(b: &[u8]) -> Result<Self> {
         let mut r = Reader(b);
