@@ -15,6 +15,7 @@
 //! `VerifierContext` the server hands out via `verifier_context()`.
 
 use aegon::presets;
+use aegon::HistoryMode::{self, Full, Unchanged};
 use aegon::VrfProver;
 use aegon::{
     verify_history, verify_invariance, verify_lookup, Aegon, AegonConfig, AegonError, AuditState,
@@ -53,10 +54,11 @@ fn fresh_private_aegon() -> AegonKzh {
 /// Verifies `proof` against the commitments it names.
 fn check_history(
     server: &AegonKzh,
+    mode: HistoryMode,
     label: &[u8],
     n: usize,
     proof: &HistoryProof<Bn254, Pcs>,
-) -> Result<Vec<(u64, Vec<u8>)>, AegonError> {
+) -> Result<Vec<(u64, Option<Vec<u8>>)>, AegonError> {
     let commitments: Vec<EpochCommitment<Bn254, Pcs>> = proof
         .epochs(server.epoch())
         .into_iter()
@@ -67,12 +69,13 @@ fn check_history(
         &commitments,
         &label.to_vec(),
         n,
+        mode,
         proof,
     )
 }
 
-fn changes(v: &[(u64, &[u8])]) -> Vec<(u64, Vec<u8>)> {
-    v.iter().map(|(e, b)| (*e, b.to_vec())).collect()
+fn changes(v: &[(u64, &[u8])]) -> Vec<(u64, Option<Vec<u8>>)> {
+    v.iter().map(|(e, b)| (*e, Some(b.to_vec()))).collect()
 }
 
 /// alice: a1 at epoch 1, a2 at 3, a3 at 5; other labels and an idle
@@ -280,15 +283,15 @@ fn history_complete() {
     let mut server = fresh_aegon();
     alice_history(&mut server);
     let label = b"alice".to_vec();
-    let proof = server.history(&label, 10).expect("history");
+    let proof = server.history(&label, 10, Full).expect("history");
     assert!(proof.complete);
     assert!(proof.value_now.is_some());
-    let got = check_history(&server, &label, 10, &proof).expect("verifies");
+    let got = check_history(&server, Full, &label, 10, &proof).expect("verifies");
     assert_eq!(got, changes(&[(1, b"a1"), (3, b"a2"), (5, b"a3")]));
     // Asking for exactly all of them is complete too.
-    let proof = server.history(&label, 3).expect("history");
+    let proof = server.history(&label, 3, Full).expect("history");
     assert!(proof.complete);
-    check_history(&server, &label, 3, &proof).expect("verifies");
+    check_history(&server, Full, &label, 3, &proof).expect("verifies");
 }
 
 #[test]
@@ -296,15 +299,15 @@ fn history_most_recent() {
     let mut server = fresh_aegon();
     alice_history(&mut server);
     let label = b"alice".to_vec();
-    let proof = server.history(&label, 2).expect("history");
+    let proof = server.history(&label, 2, Full).expect("history");
     assert!(!proof.complete);
-    let got = check_history(&server, &label, 2, &proof).expect("verifies");
+    let got = check_history(&server, Full, &label, 2, &proof).expect("verifies");
     assert_eq!(got, changes(&[(3, b"a2"), (5, b"a3")]));
     // Two changes do not answer a request for three.
-    assert!(check_history(&server, &label, 3, &proof).is_err());
-    let one = server.history(&label, 1).expect("history");
+    assert!(check_history(&server, Full, &label, 3, &proof).is_err());
+    let one = server.history(&label, 1, Full).expect("history");
     assert_eq!(
-        check_history(&server, &label, 1, &one).expect("verifies"),
+        check_history(&server, Full, &label, 1, &one).expect("verifies"),
         changes(&[(5, b"a3")])
     );
 }
@@ -317,9 +320,9 @@ fn history_registered_now() {
     server
         .publish(&[(label.clone(), b"d1".to_vec())])
         .expect("e7");
-    let proof = server.history(&label, 5).expect("history");
+    let proof = server.history(&label, 5, Full).expect("history");
     assert!(proof.index_now.is_empty() && proof.value_now.is_none());
-    let got = check_history(&server, &label, 5, &proof).expect("verifies");
+    let got = check_history(&server, Full, &label, 5, &proof).expect("verifies");
     assert_eq!(got, changes(&[(7, b"d1")]));
 }
 
@@ -329,13 +332,13 @@ fn history_retention() {
     server.set_history_retention(2);
     alice_history(&mut server);
     let label = b"alice".to_vec();
-    let proof = server.history(&label, 2).expect("last two are kept");
+    let proof = server.history(&label, 2, Full).expect("last two are kept");
     assert_eq!(
-        check_history(&server, &label, 2, &proof).expect("verifies"),
+        check_history(&server, Full, &label, 2, &proof).expect("verifies"),
         changes(&[(3, b"a2"), (5, b"a3")])
     );
     assert!(matches!(
-        server.history(&label, 3),
+        server.history(&label, 3, Full),
         Err(AegonError::HistoryNotRetained {
             requested: 3,
             kept: 2
@@ -343,9 +346,9 @@ fn history_retention() {
     ));
     // bob changed once: still complete.
     let bob = b"bob".to_vec();
-    let proof = server.history(&bob, 2).expect("history");
+    let proof = server.history(&bob, 2, Full).expect("history");
     assert!(proof.complete);
-    check_history(&server, &bob, 2, &proof).expect("verifies");
+    check_history(&server, Full, &bob, 2, &proof).expect("verifies");
 }
 
 /// Private mode: stored value-side openings are masked when served.
@@ -354,12 +357,12 @@ fn history_private() {
     let mut server = fresh_private_aegon();
     alice_history(&mut server);
     let label = b"alice".to_vec();
-    let proof = server.history(&label, 10).expect("history");
-    let got = check_history(&server, &label, 10, &proof).expect("verifies");
+    let proof = server.history(&label, 10, Full).expect("history");
+    let got = check_history(&server, Full, &label, 10, &proof).expect("verifies");
     assert_eq!(got, changes(&[(1, b"a1"), (3, b"a2"), (5, b"a3")]));
     let mut p = proof.clone();
-    p.changes[1].value = b"evil".to_vec();
-    assert!(check_history(&server, &label, 10, &p).is_err());
+    p.changes[1].value = Some(b"evil".to_vec());
+    assert!(check_history(&server, Full, &label, 10, &p).is_err());
 }
 
 #[test]
@@ -367,7 +370,7 @@ fn history_unknown_label() {
     let mut server = fresh_aegon();
     alice_history(&mut server);
     assert!(matches!(
-        server.history(&b"zed".to_vec(), 1),
+        server.history(&b"zed".to_vec(), 1, Full),
         Err(AegonError::UnknownLabel(_))
     ));
 }
@@ -377,9 +380,9 @@ fn history_rejects_tampering() {
     let mut server = fresh_aegon();
     alice_history(&mut server);
     let label = b"alice".to_vec();
-    let full = server.history(&label, 10).expect("history");
+    let full = server.history(&label, 10, Full).expect("history");
     let rejects = |p: &HistoryProof<Bn254, Pcs>, n: usize| {
-        assert!(check_history(&server, &label, n, p).is_err());
+        assert!(check_history(&server, Full, &label, n, p).is_err());
     };
 
     // Hide the middle change.
@@ -392,38 +395,115 @@ fn history_rejects_tampering() {
     rejects(&p, 10);
     // Report a different value.
     let mut p = full.clone();
-    p.changes[1].value = b"evil".to_vec();
+    p.changes[1].value = Some(b"evil".to_vec());
     rejects(&p, 10);
     // Move a change to another epoch.
     let mut p = full.clone();
     p.changes[1].epoch = 2;
     rejects(&p, 10);
     // Claim two changes are the whole history.
-    let mut p = server.history(&label, 2).expect("history");
+    let mut p = server.history(&label, 2, Full).expect("history");
     p.complete = true;
     rejects(&p, 2);
     rejects(&p, 3);
     // A different registration epoch (alice registered at 1). With
     // only the last two changes, nothing else pins it down.
     for registered in [2, 3] {
-        let mut p = server.history(&label, 2).expect("history");
+        let mut p = server.history(&label, 2, Full).expect("history");
         p.registered = registered;
         rejects(&p, 2);
     }
     // Registration openings from another label (bob, registered at 2).
-    let mut p = server.history(&label, 2).expect("history");
-    let bob = server.history(&b"bob".to_vec(), 10).expect("history");
+    let mut p = server.history(&label, 2, Full).expect("history");
+    let bob = server.history(&b"bob".to_vec(), 10, Full).expect("history");
     p.registered = bob.registered;
     p.index_before_registration = bob.index_before_registration.clone();
     rejects(&p, 2);
     // Another label's history.
-    let bob = server.history(&b"bob".to_vec(), 10).expect("history");
+    let bob = server.history(&b"bob".to_vec(), 10, Full).expect("history");
     rejects(&bob, 10);
     // A tampered slot-VRF proof.
     let mut p = full.clone();
     let ctr0 = p.lookup.ctr0 as usize;
     p.lookup.vrf_proofs[ctr0][40] ^= 1;
     rejects(&p, 10);
+}
+
+/// Unchanged mode: the value did not change since the last change (and
+/// between the listed ones); only the current value is shown, with none of
+/// the changes' own openings.
+#[test]
+fn history_unchanged() {
+    for private in [false, true] {
+        let mut server = if private {
+            fresh_private_aegon()
+        } else {
+            fresh_aegon()
+        };
+        alice_history(&mut server);
+        let label = b"alice".to_vec();
+
+        // Window 1: unchanged since epoch 5.
+        let proof = server.history(&label, 1, Unchanged).expect("history");
+        let c = &proof.changes[0];
+        assert!(c.before.is_none() && c.value_opening.is_none());
+        assert!(proof.index_before_registration.is_none() && !proof.complete);
+        assert!(proof.value_now.is_some());
+        let got = check_history(&server, Unchanged, &label, 1, &proof).expect("verifies");
+        assert_eq!(got, vec![(5, Some(b"a3".to_vec()))]);
+        // It does not answer a full-mode query, nor a full proof this one.
+        assert!(check_history(&server, Full, &label, 1, &proof).is_err());
+        let full = server.history(&label, 1, Full).expect("history");
+        assert!(check_history(&server, Unchanged, &label, 1, &full).is_err());
+
+        // Every change: stable intervals from 1, 3 and 5; values hidden but
+        // the current one.
+        let proof = server.history(&label, 10, Unchanged).expect("history");
+        let got = check_history(&server, Unchanged, &label, 10, &proof).expect("verifies");
+        assert_eq!(got, vec![(1, None), (3, None), (5, Some(b"a3".to_vec()))]);
+    }
+}
+
+#[test]
+fn history_unchanged_rejects_tampering() {
+    let mut server = fresh_aegon();
+    alice_history(&mut server);
+    let label = b"alice".to_vec();
+    let one = server.history(&label, 1, Unchanged).expect("history");
+    let all = server.history(&label, 10, Unchanged).expect("history");
+    let rejects = |p: &HistoryProof<Bn254, Pcs>, n: usize| {
+        assert!(check_history(&server, Unchanged, &label, n, p).is_err());
+    };
+
+    // Claim the value has been the same since before its last change.
+    let mut p = one.clone();
+    p.changes[0].epoch = 4;
+    rejects(&p, 1);
+    // Report a different current value.
+    let mut p = one.clone();
+    p.changes[0].value = Some(b"evil".to_vec());
+    rejects(&p, 1);
+    // Hide the middle change (the intervals no longer chain).
+    let mut p = all.clone();
+    p.changes.remove(1);
+    rejects(&p, 10);
+    // Show an earlier value: unchanged mode never proves one.
+    let mut p = all.clone();
+    p.changes[0].value = Some(b"a1".to_vec());
+    rejects(&p, 10);
+    // Claim completeness, which only full mode can prove.
+    let mut p = all.clone();
+    p.complete = true;
+    rejects(&p, 10);
+    // Registered after the last change shown.
+    let mut p = one.clone();
+    p.registered = 6;
+    rejects(&p, 1);
+    // Another label's proof.
+    let bob = server
+        .history(&b"bob".to_vec(), 1, Unchanged)
+        .expect("history");
+    rejects(&bob, 1);
 }
 
 // --------------------------------------------------------------------
@@ -541,9 +621,9 @@ fn end_to_end_two_batches_with_idle_epochs() {
     // History: every label has one change, at the epoch it registered.
     for (batch, epoch) in [(&batch1, 1), (&batch2, 3)] {
         for (label, value) in batch.iter() {
-            let proof = server.history(label, 1).expect("history");
-            let got = check_history(&server, label, 1, &proof).expect("verifies");
-            assert_eq!(got, vec![(epoch, value.clone())]);
+            let proof = server.history(label, 1, Full).expect("history");
+            let got = check_history(&server, Full, label, 1, &proof).expect("verifies");
+            assert_eq!(got, vec![(epoch, Some(value.clone()))]);
         }
     }
 }

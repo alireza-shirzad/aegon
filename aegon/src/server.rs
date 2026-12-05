@@ -55,8 +55,8 @@ use super::hash::{
 use super::history_store::{HistoryStore, MemoryHistoryStore};
 use super::instrument::log_rss_ctx;
 use super::types::{
-    AegonPcs, EpochCommitment, HistoryCost, HistoryProof, Label, LookupCost, LookupProof, Opening,
-    Value, ValueChange,
+    AegonPcs, EpochCommitment, HistoryCost, HistoryMode, HistoryProof, Label, LookupCost,
+    LookupProof, Opening, Value, ValueChange,
 };
 
 /// Value changes kept per label by default (the paper's window).
@@ -102,9 +102,20 @@ struct LabelRecord<E: Pairing, P: AegonPcs<E>> {
     /// `rand_index_registered` at each probe point `x_0..=x_ctr0`.
     index_at_registration: Vec<Opening<E, P>>,
     /// The last `history_retention` value changes, oldest first.
-    changes: Vec<ValueChange<E, P>>,
+    changes: Vec<StoredChange<E, P>>,
     /// Whether older changes were dropped.
     truncated: bool,
+}
+
+/// One value change as stored: plain openings of `value` at `epoch` and
+/// of `rand_value` at `epoch - 1` and `epoch` (see [`ValueChange`]).
+#[derive(CanonicalSerialize, CanonicalDeserialize)]
+struct StoredChange<E: Pairing, P: AegonPcs<E>> {
+    epoch: u64,
+    value: Value,
+    value_opening: P::Proof,
+    before: Opening<E, P>,
+    after: Opening<E, P>,
 }
 
 /// Openings taken before a publish's rand update, per written label:
@@ -1759,7 +1770,7 @@ where
                     let (poly, com, state) = rand_value;
                     let after =
                         open_at_point_non_zk::<E, P>(pp, poly, com, state, &w.slot_bits, dims)?;
-                    record.changes.push(ValueChange {
+                    record.changes.push(StoredChange {
                         epoch,
                         value: w.value,
                         value_opening,
@@ -1783,15 +1794,21 @@ where
     }
 
     /// The `n` most recent value changes of `label`, with proof (paper
-    /// §7.2; verify with [`crate::verify_history`]). Fewer come back
-    /// only if they are the label's whole history. Errors with
+    /// §7.2; verify with [`crate::verify_history`]) of what `mode`
+    /// covers. Fewer come back only if they are the label's whole
+    /// history (proven complete in [`HistoryMode::Full`]). Errors with
     /// [`AegonError::HistoryNotRetained`] if `n` reaches past the
     /// changes kept.
-    pub fn history(&self, label: &Label, n: usize) -> Result<HistoryProof<E, P>, AegonError>
+    pub fn history(
+        &self,
+        label: &Label,
+        n: usize,
+        mode: HistoryMode,
+    ) -> Result<HistoryProof<E, P>, AegonError>
     where
         Self: Sync,
     {
-        self.history_with_cost(label, n).map(|(p, _)| p)
+        self.history_with_cost(label, n, mode).map(|(p, _)| p)
     }
 
     /// [`Self::history`], also returning its server time by part.
@@ -1799,6 +1816,7 @@ where
         &self,
         label: &Label,
         n: usize,
+        mode: HistoryMode,
     ) -> Result<(HistoryProof<E, P>, HistoryCost), AegonError>
     where
         // The value-side openings run on scoped threads.
@@ -1818,10 +1836,26 @@ where
         if n > kept && record.truncated {
             return Err(AegonError::HistoryNotRetained { requested: n, kept });
         }
-        let complete = n >= kept && !record.truncated;
+        let full = mode == HistoryMode::Full;
+        let complete = full && n >= kept && !record.truncated;
 
-        let mut changes = record.changes;
-        changes.drain(..kept.saturating_sub(n));
+        // Keep what the mode shows (see `ValueChange`): in unchanged mode
+        // no `value` openings, no `before` on the first change, and only
+        // the last (current) value.
+        let mut stored = record.changes;
+        stored.drain(..kept.saturating_sub(n));
+        let shown = stored.len();
+        let mut changes: Vec<ValueChange<E, P>> = stored
+            .into_iter()
+            .enumerate()
+            .map(|(i, c)| ValueChange {
+                epoch: c.epoch,
+                value: (full || i + 1 == shown).then_some(c.value),
+                value_opening: full.then_some(c.value_opening),
+                before: (full || i > 0).then_some(c.before),
+                after: c.after,
+            })
+            .collect();
 
         let t = Instant::now();
         let index_now = if record.registered < self.epoch {
@@ -1847,7 +1881,23 @@ where
             .epoch;
         let want_now = last < self.epoch;
         let value_now = if self.prover_param.is_zk() {
-            let mut packages = self.fetch_packages(3 * changes.len() + usize::from(want_now))?;
+            // One masking package per value-side opening shown.
+            enum Part {
+                Value,
+                Before,
+                After,
+            }
+            let mut jobs = Vec::new();
+            for (i, c) in changes.iter().enumerate() {
+                if let (Some(v), Some(p)) = (&c.value, &c.value_opening) {
+                    jobs.push((i, Part::Value, c.epoch, false, (H::h_f(v), p.clone())));
+                }
+                if let Some(b) = &c.before {
+                    jobs.push((i, Part::Before, c.epoch - 1, true, b.clone()));
+                }
+                jobs.push((i, Part::After, c.epoch, true, c.after.clone()));
+            }
+            let mut packages = self.fetch_packages(jobs.len() + usize::from(want_now))?;
             let now_package = if want_now { packages.pop() } else { None };
             let slot_bits = &slot_bits;
             std::thread::scope(|scope| {
@@ -1866,26 +1916,23 @@ where
                         )
                     })
                 });
-                let masked: Vec<_> = changes
-                    .iter_mut()
-                    .zip(packages.chunks_exact(3))
-                    .map(|(c, pkgs)| {
-                        let opening = (H::h_f(&c.value), c.value_opening.clone());
-                        let jobs = [
-                            (c.epoch, false, opening, &pkgs[0]),
-                            (c.epoch - 1, true, c.before.clone(), &pkgs[1]),
-                            (c.epoch, true, c.after.clone(), &pkgs[2]),
-                        ];
-                        let handles = jobs.map(|(epoch, rand, opening, pkg)| {
-                            scope.spawn(move || self.mask(epoch, rand, slot_bits, opening, pkg))
-                        });
-                        (c, handles)
+                let handles: Vec<_> = jobs
+                    .into_iter()
+                    .zip(&packages)
+                    .map(|((i, part, epoch, rand, opening), pkg)| {
+                        let h =
+                            scope.spawn(move || self.mask(epoch, rand, slot_bits, opening, pkg));
+                        (i, part, h)
                     })
                     .collect();
-                for (c, [v, b, a]) in masked {
-                    c.value_opening = join(v)?.1;
-                    c.before = join(b)?;
-                    c.after = join(a)?;
+                for (i, part, h) in handles {
+                    let masked = join(h)?;
+                    let c = &mut changes[i];
+                    match part {
+                        Part::Value => c.value_opening = Some(masked.1),
+                        Part::Before => c.before = Some(masked),
+                        Part::After => c.after = masked,
+                    }
                 }
                 now.map(join).transpose()
             })?
@@ -1898,7 +1945,7 @@ where
         let proof = HistoryProof {
             lookup,
             registered: record.registered,
-            index_before_registration: record.index_before_registration,
+            index_before_registration: full.then_some(record.index_before_registration),
             index_at_registration: record.index_at_registration,
             index_now,
             complete,

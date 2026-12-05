@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use aegon::masking::{self, MaskingServer};
-use aegon::vkd::{AegonIvc, AegonScheme, AegonVkd, Pcs};
+use aegon::vkd::{AegonHistoryQuery, AegonIvc, AegonScheme, AegonVkd, Pcs};
 use aegon::VrfProver;
 use ark_bn254::Bn254;
 use sharded_kd::remote::{serve, serve_fast_forward, RemoteShard};
@@ -73,26 +73,37 @@ async fn exercise<D: VkdServer<Scheme = AegonScheme>>(shards: Vec<D>) -> Dir<D> 
         tops.push(dir.top_at(e).await.unwrap());
     }
     let board = |e: u64| tops.get(e as usize).cloned();
-    for (i, n) in [(0u32, 2usize), (5, 1)] {
-        let h = dir.history(&label(i), &5).await.unwrap();
-        assert_eq!(h.inner.0.changes.len(), n, "i={i}");
-        params
-            .verify_history(&top, board, &label(i), &5, &h)
-            .unwrap();
+    for q in [AegonHistoryQuery::full(5), AegonHistoryQuery::unchanged(5)] {
+        for (i, n) in [(0u32, 2usize), (5, 1)] {
+            let h = dir.history(&label(i), &q).await.unwrap();
+            assert_eq!(h.inner.0.changes.len(), n, "i={i}");
+            params
+                .verify_history(&top, board, &label(i), &q, &h)
+                .unwrap();
+        }
+        let h = dir.history(&label(0), &q).await.unwrap();
+        let one = AegonHistoryQuery { changes: 1, ..q };
+        assert!(
+            params
+                .verify_history(&top, board, &label(0), &one, &h)
+                .is_err(),
+            "two changes answered a request for one"
+        );
+        assert!(
+            params
+                .verify_history(&top, board, &label(1), &q, &h)
+                .is_err(),
+            "proof reused for another label"
+        );
     }
-    let h = dir.history(&label(0), &5).await.unwrap();
-    assert!(
-        params
-            .verify_history(&top, board, &label(0), &1, &h)
-            .is_err(),
-        "two changes answered a request for one"
-    );
-    assert!(
-        params
-            .verify_history(&top, board, &label(1), &5, &h)
-            .is_err(),
-        "proof reused for another label"
-    );
+    // A proof in one mode does not answer the other.
+    let h = dir
+        .history(&label(0), &AegonHistoryQuery::full(5))
+        .await
+        .unwrap();
+    assert!(params
+        .verify_history(&top, board, &label(0), &AegonHistoryQuery::unchanged(5), &h)
+        .is_err());
 
     for e in 0..top.epoch {
         let proof = dir.audit(e).await.unwrap();

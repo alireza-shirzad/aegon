@@ -8,17 +8,21 @@
 //! The server keeps, per label, the openings it computed when the label
 //! registered and when its value changed, and no past dictionary states.
 //! A [`HistoryProof`] is those openings plus a few at the current epoch;
-//! [`verify_history`] checks that they tell one consistent story:
+//! [`verify_history`] checks that they tell one consistent story. In
+//! both modes ([`HistoryMode`]):
 //!
-//! * the label changed exactly once, at registration (labels are
-//!   immutable): its slot was empty just before and occupied at the
-//!   registration epoch, and neither it nor the slots probed before it
-//!   changed since, via `rand_index`;
-//! * each listed change happened (`rand_value` moved at its epoch) and set
-//!   the listed value (`value` opening);
+//! * the label's slot, and the slots probed before it, have not changed
+//!   since the registration epoch, via `rand_index` (labels are
+//!   immutable);
 //! * nothing changed between consecutive listed changes, nor since the last
 //!   one, via `rand_value` equality;
 //! * the current lookup shows the last listed value.
+//!
+//! [`HistoryMode::Full`] also shows each change itself:
+//!
+//! * the label's slot was empty just before registration;
+//! * each listed change happened (`rand_value` moved at its epoch) and set
+//!   the listed value (`value` opening).
 //!
 //! This is sound only if every epoch in between
 //! passed an audit: the audit is what ties each `rand` polynomial to the
@@ -31,7 +35,7 @@ use ark_ff::Zero;
 use super::config::VerifierContext;
 use super::error::AegonError;
 use super::hash::{bool_index_to_point, HashSuite};
-use super::types::{AegonPcs, EpochCommitment, HistoryProof, Label, Opening, Value};
+use super::types::{AegonPcs, EpochCommitment, HistoryMode, HistoryProof, Label, Opening, Value};
 use super::verify::{verify_lookup_label, verify_lookup_value};
 
 const INDEX: &[u8] = b"aegon.rand_index.open";
@@ -43,12 +47,17 @@ fn fail<T>(why: &'static str) -> Result<T, AegonError> {
 }
 
 /// Verifies `proof`, the answer to "the `requested` most recent value
-/// changes of `label`". `commitments` are the published commitments at
-/// [`HistoryProof::epochs`], in that order; the last is the current one.
+/// changes of `label`" in `mode`. `commitments` are the published
+/// commitments at [`HistoryProof::epochs`], in that order; the last is the
+/// current one.
 ///
-/// Returns the changes as `(epoch, value)`, oldest first: the value was
-/// `value` from `epoch` until the next change (or now). If fewer than
-/// `requested` come back, they are the label's whole history.
+/// Returns the changes as `(epoch, value)`, oldest first: the value stayed
+/// the same from `epoch` until the next change (or now). The value is
+/// shown for every change in [`HistoryMode::Full`], and only for the last
+/// (the current value) in [`HistoryMode::Unchanged`]. In full mode, fewer
+/// than `requested` come back only if they are the label's whole history;
+/// in unchanged mode fewer may come back (a weaker answer, never a false
+/// one).
 ///
 /// The work splits into the embedded lookup ([`verify_lookup_label`],
 /// [`verify_lookup_value`]), the label history ([`verify_history_label`])
@@ -58,8 +67,9 @@ pub fn verify_history<E, P, H>(
     commitments: &[EpochCommitment<E, P>],
     label: &Label,
     requested: usize,
+    mode: HistoryMode,
     proof: &HistoryProof<E, P>,
-) -> Result<Vec<(u64, Value)>, AegonError>
+) -> Result<Vec<(u64, Option<Value>)>, AegonError>
 where
     E: Pairing,
     P: AegonPcs<E>,
@@ -85,7 +95,8 @@ where
     if requested == 0 || changes.len() > requested {
         return fail("more changes than requested");
     }
-    if !proof.complete && changes.len() != requested {
+    check_shape(mode, proof)?;
+    if mode == HistoryMode::Full && !proof.complete && changes.len() != requested {
         return fail("fewer changes than requested, but history not complete");
     }
     if proof.registered == 0 || first.epoch < proof.registered || last.epoch > now.epoch {
@@ -94,7 +105,10 @@ where
     if !changes.windows(2).all(|w| w[0].epoch < w[1].epoch) {
         return fail("change epochs not increasing");
     }
-    if proof.complete && (first.epoch != proof.registered || !first.before.0.is_zero()) {
+    if proof.complete
+        && (first.epoch != proof.registered
+            || !first.before.as_ref().is_some_and(|b| b.0.is_zero()))
+    {
         return fail("history claims to be complete but does not start at registration");
     }
 
@@ -103,7 +117,10 @@ where
         return fail("current lookup");
     };
     let slot = &probes[proof.lookup.ctr0 as usize];
-    if !verify_lookup_value::<E, P, H>(ctx, now, slot, &last.value, &proof.lookup)? {
+    let Some(value) = &last.value else {
+        return fail("current value missing");
+    };
+    if !verify_lookup_value::<E, P, H>(ctx, now, slot, value, &proof.lookup)? {
         return fail("current lookup");
     }
 
@@ -112,9 +129,32 @@ where
     Ok(changes.iter().map(|c| (c.epoch, c.value.clone())).collect())
 }
 
-/// The label history: the label was registered at `proof.registered` (its
-/// slot was empty just before and occupied at it), and nothing on its
-/// probe walk changed since. `probes` are the walk's positions, from
+/// Checks that `proof` shows exactly what `mode` asks for (see
+/// [`crate::ValueChange`]).
+fn check_shape<E: Pairing, P: AegonPcs<E>>(
+    mode: HistoryMode,
+    proof: &HistoryProof<E, P>,
+) -> Result<(), AegonError> {
+    let full = mode == HistoryMode::Full;
+    let n = proof.changes.len();
+    let ok = proof.index_before_registration.is_some() == full
+        && (full || !proof.complete)
+        && proof.changes.iter().enumerate().all(|(i, c)| {
+            c.value.is_some() == (full || i + 1 == n)
+                && c.value_opening.is_some() == full
+                && c.before.is_some() == (full || i > 0)
+        });
+    if ok {
+        Ok(())
+    } else {
+        fail("proof does not match the history mode")
+    }
+}
+
+/// The label history: the label's slot was occupied at
+/// `proof.registered`, and nothing on its probe walk changed since; in
+/// full mode also that the slot was empty just before (so `registered` is
+/// the registration). `probes` are the walk's positions, from
 /// [`verify_lookup_label`] on the embedded lookup.
 pub fn verify_history_label<E, P>(
     ctx: &VerifierContext<E, P>,
@@ -132,16 +172,17 @@ where
         return fail("index openings do not match the probe walk");
     }
     let x = &points[proof.lookup.ctr0 as usize];
-    let empty = &proof.index_before_registration;
-    check(
-        ctx,
-        &at(commitments, proof.registered - 1)?.rand_index_commitment,
-        x,
-        empty,
-        INDEX,
-    )?;
-    if !empty.0.is_zero() {
-        return fail("the label's slot was not empty before registration");
+    if let Some(empty) = &proof.index_before_registration {
+        check(
+            ctx,
+            &at(commitments, proof.registered - 1)?.rand_index_commitment,
+            x,
+            empty,
+            INDEX,
+        )?;
+        if !empty.0.is_zero() {
+            return fail("the label's slot was not empty before registration");
+        }
     }
     let reg = at(commitments, proof.registered)?;
     for (o, x) in proof.index_at_registration.iter().zip(&points) {
@@ -174,9 +215,10 @@ where
     Ok(())
 }
 
-/// The value history: each listed change happened at its epoch and set its
-/// value, and nothing changed in between or since. `slot` is the label's
-/// slot, from [`verify_lookup_label`] on the embedded lookup.
+/// The value history: nothing changed between the listed changes or since
+/// the last; where shown (full mode), each change happened at its epoch
+/// (`before != after`) and set its value. `slot` is the label's slot, from
+/// [`verify_lookup_label`] on the embedded lookup.
 pub fn verify_history_value<E, P, H>(
     ctx: &VerifierContext<E, P>,
     commitments: &[EpochCommitment<E, P>],
@@ -198,22 +240,27 @@ where
         if c.epoch == 0 {
             return fail("change epochs out of range");
         }
-        let (before, after) = (at(commitments, c.epoch - 1)?, at(commitments, c.epoch)?);
-        let v = (H::h_f(&c.value), c.value_opening.clone());
-        check(ctx, &after.value_commitment, &x, &v, VALUE)?;
-        check(
-            ctx,
-            &before.rand_value_commitment,
-            &x,
-            &c.before,
-            RAND_VALUE,
-        )?;
+        let after = at(commitments, c.epoch)?;
+        if let Some(p) = &c.value_opening {
+            let Some(value) = &c.value else {
+                return fail("value opening without its value");
+            };
+            let v = (H::h_f(value), p.clone());
+            check(ctx, &after.value_commitment, &x, &v, VALUE)?;
+        }
         check(ctx, &after.rand_value_commitment, &x, &c.after, RAND_VALUE)?;
-        if c.before.0 == c.after.0 {
-            return fail("a listed change did not change the value");
+        if let Some(b) = &c.before {
+            let before = at(commitments, c.epoch - 1)?;
+            check(ctx, &before.rand_value_commitment, &x, b, RAND_VALUE)?;
+            if b.0 == c.after.0 {
+                return fail("a listed change did not change the value");
+            }
         }
     }
-    if !changes.windows(2).all(|w| w[0].after.0 == w[1].before.0) {
+    if !changes
+        .windows(2)
+        .all(|w| w[1].before.as_ref().is_some_and(|b| w[0].after.0 == b.0))
+    {
         return fail("the value changed between two listed changes");
     }
     match (&proof.value_now, last.epoch < now.epoch) {

@@ -21,8 +21,8 @@ use aegon::ivc::adapter::{
 use aegon::ivc::prover::{IvcAuditParams, IvcAuditProver};
 use aegon::ivc::verifier::{initial_state, verify_ivc_audit};
 use aegon::{
-    presets, verify_history, verify_invariance, verify_lookup, Aegon, AuditState, Sha256Hash,
-    VrfProver,
+    presets, verify_history, verify_invariance, verify_lookup, Aegon, AuditState, HistoryMode,
+    Sha256Hash, VrfProver,
 };
 use aegon_crypto::pcs::kzhk::KZHK;
 use ark_bn254::Bn254;
@@ -79,18 +79,27 @@ fn main() {
 
     // History: alice's value changes, proven from openings the server
     // stored when each was published.
-    let proof = server.history(&alice, 5).expect("history");
+    let proof = server
+        .history(&alice, 5, HistoryMode::Full)
+        .expect("history");
     let commitments: Vec<_> = proof
         .epochs(now.epoch)
         .into_iter()
         .map(|e| chain[e as usize].clone())
         .collect();
-    let changes = verify_history::<Bn254, Pcs, Sha256Hash>(&ctx, &commitments, &alice, 5, &proof)
-        .expect("verify history");
+    let changes = verify_history::<Bn254, Pcs, Sha256Hash>(
+        &ctx,
+        &commitments,
+        &alice,
+        5,
+        HistoryMode::Full,
+        &proof,
+    )
+    .expect("verify history");
     for (epoch, value) in changes {
         println!(
             "alice's value from epoch {epoch}: {}",
-            String::from_utf8_lossy(&value)
+            String::from_utf8_lossy(&value.expect("full mode shows every value"))
         );
     }
 

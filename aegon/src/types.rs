@@ -197,14 +197,34 @@ pub type Opening<E, P> = (
 pub struct ValueChange<E: Pairing, P: AegonPcs<E>> {
     /// First epoch with the new value.
     pub epoch: u64,
-    /// The new value.
-    pub value: Value,
-    /// Opening of `value_epoch(x)`.
-    pub value_opening: P::Proof,
-    /// `rand_value_{epoch-1}(x)`.
-    pub before: Opening<E, P>,
+    /// The new value. Always present on the last change (the current
+    /// value, which the lookup proves); on earlier ones only in
+    /// [`HistoryMode::Full`].
+    pub value: Option<Value>,
+    /// Opening of `value_epoch(x)`; [`HistoryMode::Full`] only.
+    pub value_opening: Option<P::Proof>,
+    /// `rand_value_{epoch-1}(x)`. In [`HistoryMode::Full`] on every
+    /// change; in [`HistoryMode::Unchanged`] on every change but the
+    /// first, where it closes the interval since the previous one.
+    pub before: Option<Opening<E, P>>,
     /// `rand_value_epoch(x)`.
     pub after: Opening<E, P>,
+}
+
+/// What a history query proves. Both modes list the label's most recent
+/// value changes by epoch and show that the value stayed the same from
+/// each one until the next (or until now).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryMode {
+    /// Only that nothing changed in between: `rand_value` is equal at the
+    /// start and end of each interval, and the label's probe walk has not
+    /// changed since registration. Only the current value is shown, and
+    /// the answer never claims to be the whole history.
+    Unchanged,
+    /// Also each change itself: `rand_value` moved at its epoch, the value
+    /// it set (a `value` opening), and the label's slot was empty just
+    /// before registration. Can prove the history complete.
+    Full,
 }
 
 /// A label's most recent value changes, with proof that nothing else
@@ -228,13 +248,15 @@ pub struct HistoryProof<E: Pairing, P: AegonPcs<E>> {
     pub lookup: LookupProof<E, P>,
     /// Epoch the label was registered (its slot assigned).
     pub registered: u64,
-    /// `rand_index_{registered-1}(x_ctr0)`, which is 0.
-    pub index_before_registration: Opening<E, P>,
+    /// `rand_index_{registered-1}(x_ctr0)`, which is 0;
+    /// [`HistoryMode::Full`] only.
+    pub index_before_registration: Option<Opening<E, P>>,
     /// `rand_index_registered(x_ctr)` for `ctr = 0..=ctr0`.
     pub index_at_registration: Vec<Opening<E, P>>,
     /// `rand_index_now(x_ctr)`; empty when `registered` is now.
     pub index_now: Vec<Opening<E, P>>,
-    /// Whether `changes` is the label's whole history.
+    /// Whether `changes` is the label's whole history (never in
+    /// [`HistoryMode::Unchanged`]).
     pub complete: bool,
     /// The changes, oldest first.
     pub changes: Vec<ValueChange<E, P>>,
@@ -244,16 +266,24 @@ pub struct HistoryProof<E: Pairing, P: AegonPcs<E>> {
 
 impl<E: Pairing, P: AegonPcs<E>> HistoryProof<E, P> {
     /// The epochs whose commitments verification needs, ascending: the
-    /// registration epoch and the one before it, every change's epoch and
-    /// the one before it, and `now`.
+    /// registration epoch (and the one before it, in full mode), every
+    /// change's epoch (and the one before it, where `before` is shown), and
+    /// `now`.
     pub fn epochs(&self, now: u64) -> Vec<u64> {
-        let mut e: Vec<u64> = [self.registered.saturating_sub(1), self.registered]
+        let before_registration = self
+            .index_before_registration
+            .as_ref()
+            .map(|_| self.registered.saturating_sub(1));
+        let mut e: Vec<u64> = before_registration
             .into_iter()
-            .chain(
-                self.changes
-                    .iter()
-                    .flat_map(|c| [c.epoch.saturating_sub(1), c.epoch]),
-            )
+            .chain(std::iter::once(self.registered))
+            .chain(self.changes.iter().flat_map(|c| {
+                c.before
+                    .as_ref()
+                    .map(|_| c.epoch.saturating_sub(1))
+                    .into_iter()
+                    .chain(std::iter::once(c.epoch))
+            }))
             .chain(std::iter::once(now))
             .collect();
         e.sort_unstable();

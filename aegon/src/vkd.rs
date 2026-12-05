@@ -43,8 +43,8 @@ pub use crate::server::DEFAULT_HISTORY_RETENTION;
 use crate::{
     presets, verify_history, verify_history_label, verify_history_value, verify_invariance,
     verify_lookup, verify_lookup_label, verify_lookup_value, Aegon, AuditState, EpochCommitment,
-    HashSuite, HistoryProof, HistoryStore, LookupCost, LookupProof, Sha256Hash, VerifierContext,
-    VrfProver, VrfVerifier,
+    HashSuite, HistoryMode, HistoryProof, HistoryStore, LookupCost, LookupProof, Sha256Hash,
+    VerifierContext, VrfProver, VrfVerifier,
 };
 use aegon_crypto::pcs::kzhk::KZHK;
 use aegon_crypto::pcs::{PCSGlobalParam, PolynomialCommitmentScheme};
@@ -153,6 +153,56 @@ impl Wire for AegonLookupProof {
     }
 }
 
+/// A history query: the label's `changes` most recent value changes,
+/// proving what `mode` covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AegonHistoryQuery {
+    /// How many of the most recent changes to show.
+    pub changes: u64,
+    /// What to prove about them.
+    pub mode: HistoryMode,
+}
+
+impl AegonHistoryQuery {
+    /// Only that the value did not change in between (and since).
+    pub fn unchanged(changes: u64) -> Self {
+        Self {
+            changes,
+            mode: HistoryMode::Unchanged,
+        }
+    }
+    /// Also each change itself, and completeness.
+    pub fn full(changes: u64) -> Self {
+        Self {
+            changes,
+            mode: HistoryMode::Full,
+        }
+    }
+}
+
+impl Wire for AegonHistoryQuery {
+    fn to_wire(&self) -> Vec<u8> {
+        let mode = match self.mode {
+            HistoryMode::Unchanged => 0,
+            HistoryMode::Full => 1,
+        };
+        let mut w = Writer::new();
+        w.u64(self.changes).u32(mode);
+        w.0
+    }
+    fn from_wire(b: &[u8]) -> Result<Self> {
+        let mut r = Reader(b);
+        let changes = r.u64()?;
+        let mode = match r.u32()? {
+            0 => HistoryMode::Unchanged,
+            1 => HistoryMode::Full,
+            m => return Err(VkdError::Decode(format!("unknown history mode {m}"))),
+        };
+        r.finish()?;
+        Ok(Self { changes, mode })
+    }
+}
+
 /// A label's most recent value changes, with proof.
 #[derive(Clone)]
 pub struct AegonHistoryProof(pub HistoryProof<Bn254, Pcs>);
@@ -205,7 +255,7 @@ impl<H: HashSuite<Fr> + Send + Sync + 'static> VkdScheme for AegonScheme<H> {
     type Commitment = AegonCommitment;
     type PublicParams = AegonParams;
     type LookupProof = AegonLookupProof;
-    type HistoryParams = u64;
+    type HistoryParams = AegonHistoryQuery;
     type HistoryProof = AegonHistoryProof;
     type AuditProof = AegonAuditProof;
     type AuditorState = AuditState<Fr>;
@@ -240,15 +290,15 @@ impl<H: HashSuite<Fr> + Send + Sync + 'static> VkdScheme for AegonScheme<H> {
         p.0.epochs(current)
     }
 
-    /// `n` is the number of most recent changes asked for.
     fn verify_history(
         pp: &AegonParams,
         cs: &[AegonCommitment],
         label: &[u8],
-        n: &u64,
+        q: &AegonHistoryQuery,
         p: &AegonHistoryProof,
     ) -> Result<()> {
-        verify_history::<Bn254, Pcs, H>(&pp.ctx, cs, &label.to_vec(), *n as usize, &p.0)
+        let n = q.changes as usize;
+        verify_history::<Bn254, Pcs, H>(&pp.ctx, cs, &label.to_vec(), n, q.mode, &p.0)
             .map(|_| ())
             .map_err(|e| VkdError::verify(format!("Aegon history: {e}")))
     }
@@ -405,8 +455,11 @@ pub fn history_client_breakdown<H: HashSuite<Fr>>(
         .last()
         .ok_or_else(|| VkdError::verify("no value changes"))?;
     let mut out = Vec::new();
-    let probes =
-        lookup_client_parts::<H>(pp, now, label, &last.value, &h.lookup, "lookup.", &mut out)?;
+    let value = last
+        .value
+        .as_ref()
+        .ok_or_else(|| VkdError::verify("no current value"))?;
+    let probes = lookup_client_parts::<H>(pp, now, label, value, &h.lookup, "lookup.", &mut out)?;
     let (r, label_ns) = timed(|| verify_history_label(&pp.ctx, cs, &probes, h));
     r.map_err(dir_err)?;
     let slot = &probes[h.lookup.ctr0 as usize];
@@ -420,7 +473,12 @@ pub fn history_client_breakdown<H: HashSuite<Fr>>(
     out.extend([
         ("label.verify_ns".to_string(), label_ns),
         ("label.bytes".to_string(), label_bytes),
-        ("label.openings".to_string(), 1 + 2 * probes.len() as u64),
+        (
+            "label.openings".to_string(),
+            (usize::from(h.index_before_registration.is_some())
+                + h.index_at_registration.len()
+                + h.index_now.len()) as u64,
+        ),
         ("value.verify_ns".to_string(), value_ns),
         ("value.bytes".to_string(), value_bytes),
         ("value.changes".to_string(), h.changes.len() as u64),
@@ -779,13 +837,13 @@ where
         self.lookup_inner(label).await
     }
 
-    async fn history(&self, label: &[u8], n: &u64) -> Result<AegonHistoryProof> {
-        let (l, n) = (label.to_vec(), *n as usize);
+    async fn history(&self, label: &[u8], q: &AegonHistoryQuery) -> Result<AegonHistoryProof> {
+        let (l, n, mode) = (label.to_vec(), q.changes as usize, q.mode);
         let (proof, cost) = self
             .blocking(move |a| {
                 a.read()
                     .unwrap()
-                    .history_with_cost(&l, n)
+                    .history_with_cost(&l, n, mode)
                     .map_err(|e| match e {
                         crate::AegonError::UnknownLabel(_) => VkdError::NotFound("label".into()),
                         e => dir_err(e),

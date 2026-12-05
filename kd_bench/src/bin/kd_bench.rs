@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use aegon::vkd::{AegonIvc, AegonParams, AegonVkd};
+use aegon::vkd::{AegonHistoryQuery, AegonIvc, AegonParams, AegonVkd};
 use akd::vkd::{AkdCommitment, AkdHistoryParams};
 use akd::HistoryParams;
 use clap::{ArgAction, Parser, ValueEnum};
@@ -145,13 +145,15 @@ impl BenchScheme for IronScheme {
 
 impl BenchScheme for AegonScheme {
     /// The `--history-window` most recent value changes (the whole history
-    /// if the label changed less often). The shards must keep at least that
-    /// many (`kd_shard_server --history-changes`).
-    fn history_query(_: u64) -> u64 {
-        history_window() as u64
+    /// if the label changed less often), in unchanged mode: the value did
+    /// not change in between or since, without the changes' own openings
+    /// (the question AKD's and IronDict's history answer). The shards must
+    /// keep at least that many (`kd_shard_server --history-changes`).
+    fn history_query(_: u64) -> AegonHistoryQuery {
+        AegonHistoryQuery::unchanged(history_window() as u64)
     }
-    fn depth_query(n: Option<u64>) -> Option<u64> {
-        Some(n.unwrap_or(u64::MAX))
+    fn depth_query(n: Option<u64>) -> Option<AegonHistoryQuery> {
+        Some(AegonHistoryQuery::unchanged(n.unwrap_or(u64::MAX)))
     }
     fn history_complete(p: &aegon::vkd::AegonHistoryProof) -> Option<bool> {
         Some(p.0.complete)
@@ -1972,8 +1974,11 @@ fn write_output(
             // each given history_updates value updates before it.
             "labels_immutable": true,
             "history_query": match args.dict {
-                Dict::Akd | Dict::Aegon => "the last history_window value changes (fewer if \
-                                            that is the whole history)",
+                Dict::Akd => "the last history_window value changes (fewer if that is \
+                              the whole history)",
+                Dict::Aegon => "the last history_window value changes, unchanged mode: the \
+                                value did not change in between or since (no openings of \
+                                the changes themselves)",
                 Dict::Irondict => "self-audit: unchanged since the shard's previous epoch \
                                    (IronDict has no per-label change history)",
             },
