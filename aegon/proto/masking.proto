@@ -8,8 +8,8 @@ package aegon.masking.v1;
 // dictionary secret; each package is consumed exactly once, at the moment
 // a dictionary turns it into a hiding opening.
 service MaskingService {
-  // Pop one pre-built masking package. Blocks (server-side) until one is
-  // available.
+  // Pop `count` (at least one) pre-built masking packages. Blocks
+  // (server-side) until they are available.
   rpc GetMaskingPackage(MaskingPackageRequest) returns (MaskingPackageResponse);
   // What this server produces packages for, so a dictionary can refuse a
   // server built for a different SRS or size.
@@ -20,11 +20,17 @@ message MaskingPackageRequest {
   // Number of variables of the polynomial about to be opened. Mismatches
   // return `FAILED_PRECONDITION`.
   uint32 num_vars = 1;
+  // Packages wanted (0 means 1). One request for all the packages of one
+  // proof saves a round trip per package.
+  uint32 count = 2;
 }
 
 message MaskingPackageResponse {
-  // Canonical-uncompressed-serialised `KZHKMaskingPackage<E>`.
+  // Canonical-uncompressed-serialised `KZHKMaskingPackage<E>`, when one
+  // package was asked for.
   bytes package_uncompressed = 1;
+  // The packages, when more than one was asked for.
+  repeated bytes packages_uncompressed = 2;
 }
 
 message InfoRequest {}

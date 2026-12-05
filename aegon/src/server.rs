@@ -1495,6 +1495,21 @@ where
                 &self.dims,
             );
         }
+        let package = self.fetch_packages(1)?.pop().expect("one package");
+        self.open_value_side_with_package(poly, com, state, slot_bits, transcript_label, &package)
+    }
+
+    /// [`Self::open_value_side_at_point`] on a hiding SRS, with the
+    /// masking package already fetched.
+    fn open_value_side_with_package(
+        &self,
+        poly: &SparseMultilinearExtension<E::ScalarField>,
+        com: &P::Commitment,
+        state: &P::State,
+        slot_bits: &[bool],
+        transcript_label: &'static [u8],
+        package: &P::MaskingPackage,
+    ) -> Result<(E::ScalarField, P::Proof), AegonError> {
         let point = bool_index_to_point::<E::ScalarField>(slot_bits);
         let usize_idx = bool_index_to_usize(slot_bits, &self.dims);
         let evaluation = poly
@@ -1502,16 +1517,6 @@ where
             .get(&usize_idx)
             .copied()
             .unwrap_or_else(<E::ScalarField as Zero>::zero);
-        // Hiding mode always has a masking source — see comment in
-        // `remask_value_side_proof`.
-        let source = self.masking_client.as_ref().ok_or_else(|| {
-            AegonError::Config(
-                "hiding-mode Aegon missing a MaskingSource — this should be impossible".into(),
-            )
-        })?;
-        let package = source
-            .fetch_package(self.log_capacity)
-            .map_err(|e| AegonError::Config(format!("masking fetch: {e}")))?;
         let mut tr = P::Transcript::new(transcript_label);
         let (proof, _) = P::open_zk_with_package(
             self.prover_param.as_ref(),
@@ -1520,9 +1525,22 @@ where
             &point,
             state,
             &mut tr,
-            &package,
+            package,
         )?;
         Ok((evaluation, proof))
+    }
+
+    /// Fetches `count` masking packages from the masking source in one
+    /// request. Hiding mode always has a masking source.
+    fn fetch_packages(&self, count: usize) -> Result<Vec<P::MaskingPackage>, AegonError> {
+        let source = self.masking_client.as_ref().ok_or_else(|| {
+            AegonError::Config(
+                "hiding-mode Aegon missing a MaskingSource — this should be impossible".into(),
+            )
+        })?;
+        source
+            .fetch_packages(self.log_capacity, count)
+            .map_err(|e| AegonError::Config(format!("masking fetch: {e}")))
     }
 
     /// Open the current `index_poly` commitment at `slot_bits`.
@@ -1769,7 +1787,10 @@ where
     /// only if they are the label's whole history. Errors with
     /// [`AegonError::HistoryNotRetained`] if `n` reaches past the
     /// changes kept.
-    pub fn history(&self, label: &Label, n: usize) -> Result<HistoryProof<E, P>, AegonError> {
+    pub fn history(&self, label: &Label, n: usize) -> Result<HistoryProof<E, P>, AegonError>
+    where
+        Self: Sync,
+    {
         self.history_with_cost(label, n).map(|(p, _)| p)
     }
 
@@ -1778,7 +1799,11 @@ where
         &self,
         label: &Label,
         n: usize,
-    ) -> Result<(HistoryProof<E, P>, HistoryCost), AegonError> {
+    ) -> Result<(HistoryProof<E, P>, HistoryCost), AegonError>
+    where
+        // The value-side openings run on scoped threads.
+        Self: Sync,
+    {
         if n == 0 {
             return Err(AegonError::Config("history of 0 changes".into()));
         }
@@ -1795,22 +1820,8 @@ where
         }
         let complete = n >= kept && !record.truncated;
 
-        let t = Instant::now();
         let mut changes = record.changes;
         changes.drain(..kept.saturating_sub(n));
-        for c in &mut changes {
-            c.value_opening = self
-                .mask(
-                    c.epoch,
-                    false,
-                    &slot_bits,
-                    (H::h_f(&c.value), c.value_opening.clone()),
-                )?
-                .1;
-            c.before = self.mask(c.epoch - 1, true, &slot_bits, c.before.clone())?;
-            c.after = self.mask(c.epoch, true, &slot_bits, c.after.clone())?;
-        }
-        let mut value_ns = ns(t);
 
         let t = Instant::now();
         let index_now = if record.registered < self.epoch {
@@ -1824,18 +1835,66 @@ where
             Vec::new()
         };
         cost.label_ns = ns(t);
+
+        // Value side: 3 re-masks per change shown, plus a fresh hiding
+        // opening of the live `rand_value` when the last change is
+        // older than now. All their masking packages come in one
+        // request, and the openings run concurrently.
         let t = Instant::now();
         let last = changes
             .last()
             .expect("a registered label has a change")
             .epoch;
-        let value_now = if last < self.epoch {
+        let want_now = last < self.epoch;
+        let value_now = if self.prover_param.is_zk() {
+            let mut packages = self.fetch_packages(3 * changes.len() + usize::from(want_now))?;
+            let now_package = if want_now { packages.pop() } else { None };
+            let slot_bits = &slot_bits;
+            std::thread::scope(|scope| {
+                // Scoped OS threads, not rayon: the MSMs inside build
+                // their own per-chunk pools, which overflow rayon
+                // worker stacks.
+                let now = now_package.map(|pkg| {
+                    scope.spawn(move || {
+                        self.open_value_side_with_package(
+                            &self.rand_value_poly,
+                            &self.rand_value_commitment,
+                            &self.rand_value_state,
+                            slot_bits,
+                            b"aegon.rand_value.open",
+                            &pkg,
+                        )
+                    })
+                });
+                let masked: Vec<_> = changes
+                    .iter_mut()
+                    .zip(packages.chunks_exact(3))
+                    .map(|(c, pkgs)| {
+                        let opening = (H::h_f(&c.value), c.value_opening.clone());
+                        let jobs = [
+                            (c.epoch, false, opening, &pkgs[0]),
+                            (c.epoch - 1, true, c.before.clone(), &pkgs[1]),
+                            (c.epoch, true, c.after.clone(), &pkgs[2]),
+                        ];
+                        let handles = jobs.map(|(epoch, rand, opening, pkg)| {
+                            scope.spawn(move || self.mask(epoch, rand, slot_bits, opening, pkg))
+                        });
+                        (c, handles)
+                    })
+                    .collect();
+                for (c, [v, b, a]) in masked {
+                    c.value_opening = join(v)?.1;
+                    c.before = join(b)?;
+                    c.after = join(a)?;
+                }
+                now.map(join).transpose()
+            })?
+        } else if want_now {
             Some(self.open_rand_value_at_slot_current(&slot_bits)?)
         } else {
             None
         };
-        value_ns += ns(t);
-        cost.value_ns = value_ns;
+        cost.value_ns = ns(t);
         let proof = HistoryProof {
             lookup,
             registered: record.registered,
@@ -1851,17 +1910,15 @@ where
 
     /// Masks a stored plain value-side opening at `slot_bits`, made at
     /// `epoch` against `rand_value` (`rand`) or `value`, into a hiding
-    /// one. Unchanged on a non-hiding SRS.
+    /// one with `package`. Hiding SRS only.
     fn mask(
         &self,
         epoch: u64,
         rand: bool,
         slot_bits: &[bool],
         (evaluation, proof): Opening<E, P>,
+        package: &P::MaskingPackage,
     ) -> Result<Opening<E, P>, AegonError> {
-        if !self.prover_param.is_zk() {
-            return Ok((evaluation, proof));
-        }
         let snap = self
             .epoch_history
             .get(&epoch)
@@ -1882,12 +1939,6 @@ where
         let tau = tau
             .as_ref()
             .ok_or_else(|| AegonError::Config("hiding SRS without tau".into()))?;
-        let source = self.masking_client.as_ref().ok_or_else(|| {
-            AegonError::Config("hiding-mode Aegon missing a MaskingSource".into())
-        })?;
-        let package = source
-            .fetch_package(self.log_capacity)
-            .map_err(|e| AegonError::Config(format!("masking fetch: {e}")))?;
         let mut tr = P::Transcript::new(transcript);
         let proof = P::remask_with_package(
             self.prover_param.as_ref(),
@@ -1897,7 +1948,7 @@ where
             proof,
             tau,
             &mut tr,
-            &package,
+            package,
         )?;
         Ok((evaluation, proof))
     }
@@ -2135,3 +2186,8 @@ fn update_rand_with_delta<F: ark_ff::Field>(
 // at a Fiat-Shamir random point, because every group element the
 // auditor needs is already in the published `EpochCommitment`. See
 // `audit::verify_invariance` for the verifier side.
+
+/// Joins a scoped thread, re-raising its panic.
+fn join<T>(h: std::thread::ScopedJoinHandle<'_, T>) -> T {
+    h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+}

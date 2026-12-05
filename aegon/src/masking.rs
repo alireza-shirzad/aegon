@@ -162,6 +162,9 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Consecutive failures after which a [`MaskingSet`] drops a member.
 const MAX_CONSECUTIVE_FAILURES: u32 = 3;
+/// Most packages one request may ask for (a history proof needs about four
+/// per value change it shows).
+const MAX_PACKAGES_PER_REQUEST: u32 = 64;
 
 // ---------- masking server --------------------------------------------
 
@@ -284,15 +287,34 @@ where
                 self.num_vars, req.num_vars
             )));
         }
-        let pkg = {
+        let count = req.count.clamp(1, MAX_PACKAGES_PER_REQUEST);
+        let pkgs = {
             let mut rx = self.rx.lock().await;
-            rx.recv()
-                .await
-                .ok_or_else(|| Status::unavailable("masking queue closed"))?
+            let mut pkgs = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                pkgs.push(
+                    rx.recv()
+                        .await
+                        .ok_or_else(|| Status::unavailable("masking queue closed"))?,
+                );
+            }
+            pkgs
         };
-        let bytes = encode(&pkg).map_err(err_to_status)?;
-        Ok(Response::new(MaskingPackageResponse {
-            package_uncompressed: bytes,
+        let mut bytes = pkgs
+            .iter()
+            .map(encode)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(err_to_status)?;
+        Ok(Response::new(if count == 1 {
+            MaskingPackageResponse {
+                package_uncompressed: bytes.pop().expect("one package"),
+                packages_uncompressed: Vec::new(),
+            }
+        } else {
+            MaskingPackageResponse {
+                package_uncompressed: Vec::new(),
+                packages_uncompressed: bytes,
+            }
         }))
     }
 
@@ -328,7 +350,8 @@ where
 enum ClientRequest {
     Fetch {
         num_vars: u32,
-        resp: std::sync::mpsc::SyncSender<Result<Vec<u8>, AegonError>>,
+        count: u32,
+        resp: std::sync::mpsc::SyncSender<Result<Vec<Vec<u8>>, AegonError>>,
     },
     Info {
         resp: std::sync::mpsc::SyncSender<Result<InfoResponse, AegonError>>,
@@ -406,14 +429,23 @@ where
                     rt.spawn(async move {
                         let timed_out = || AegonError::Config("masking request timed out".into());
                         match req {
-                            ClientRequest::Fetch { num_vars, resp } => {
+                            ClientRequest::Fetch {
+                                num_vars,
+                                count,
+                                resp,
+                            } => {
                                 let call = client.get_masking_package(Request::new(
-                                    MaskingPackageRequest { num_vars },
+                                    MaskingPackageRequest { num_vars, count },
                                 ));
                                 let result = match tokio::time::timeout(FETCH_TIMEOUT, call).await {
-                                    Ok(r) => r
-                                        .map_err(status_to_err)
-                                        .map(|r| r.into_inner().package_uncompressed),
+                                    Ok(r) => r.map_err(status_to_err).map(|r| {
+                                        let r = r.into_inner();
+                                        if r.packages_uncompressed.is_empty() {
+                                            vec![r.package_uncompressed]
+                                        } else {
+                                            r.packages_uncompressed
+                                        }
+                                    }),
                                     Err(_) => Err(timed_out()),
                                 };
                                 let _ = resp.send(result);
@@ -467,17 +499,39 @@ where
         &self,
         num_vars: usize,
     ) -> Result<(P::MaskingPackage, usize), AegonError> {
+        let (mut pkgs, len) = self.fetch_packages_sized(num_vars, 1)?;
+        Ok((pkgs.pop().expect("one package"), len))
+    }
+
+    /// `count` packages in one request, with their total encoded size.
+    pub fn fetch_packages_sized(
+        &self,
+        num_vars: usize,
+        count: usize,
+    ) -> Result<(Vec<P::MaskingPackage>, usize), AegonError> {
         let (resp, rx) = std::sync::mpsc::sync_channel(1);
         self.tx
             .send(ClientRequest::Fetch {
                 num_vars: num_vars as u32,
+                count: count as u32,
                 resp,
             })
             .map_err(|_| AegonError::Config("masking worker has stopped".into()))?;
-        let bytes = rx
+        let all = rx
             .recv()
             .map_err(|_| AegonError::Config("masking response channel dropped".into()))??;
-        Ok((decode::<P::MaskingPackage>(&bytes)?, bytes.len()))
+        if all.len() != count {
+            return Err(AegonError::Config(format!(
+                "masking server sent {} packages, {count} asked for",
+                all.len()
+            )));
+        }
+        let len = all.iter().map(Vec::len).sum();
+        let pkgs = all
+            .iter()
+            .map(|b| decode::<P::MaskingPackage>(b))
+            .collect::<Result<_, _>>()?;
+        Ok((pkgs, len))
     }
 
     /// The server's `(num_vars, srs_id)`.
@@ -532,6 +586,16 @@ where
 {
     /// Fetch one masking package for a `num_vars`-variable opening.
     fn fetch_package(&self, num_vars: usize) -> Result<P::MaskingPackage, AegonError>;
+
+    /// Fetch `count` packages, for the openings of one proof. Sources
+    /// backed by a masking server get them in one request.
+    fn fetch_packages(
+        &self,
+        num_vars: usize,
+        count: usize,
+    ) -> Result<Vec<P::MaskingPackage>, AegonError> {
+        (0..count).map(|_| self.fetch_package(num_vars)).collect()
+    }
 }
 
 impl<E, P> MaskingSource<E, P> for MaskingClient<E, P>
@@ -542,6 +606,14 @@ where
 {
     fn fetch_package(&self, num_vars: usize) -> Result<P::MaskingPackage, AegonError> {
         MaskingClient::fetch_package(self, num_vars)
+    }
+
+    fn fetch_packages(
+        &self,
+        num_vars: usize,
+        count: usize,
+    ) -> Result<Vec<P::MaskingPackage>, AegonError> {
+        self.fetch_packages_sized(num_vars, count).map(|(p, _)| p)
     }
 }
 
@@ -692,20 +764,31 @@ where
 
     /// One package: from the next member that answers, else inline.
     pub fn fetch_package(&self, num_vars: usize) -> Result<P::MaskingPackage, AegonError> {
+        let mut pkgs = self.fetch_packages(num_vars, 1)?;
+        Ok(pkgs.pop().expect("one package"))
+    }
+
+    /// `count` packages in one request to the next member that answers,
+    /// else built inline.
+    pub fn fetch_packages(
+        &self,
+        num_vars: usize,
+        count: usize,
+    ) -> Result<Vec<P::MaskingPackage>, AegonError> {
         let members: Vec<Arc<Member<E, P>>> =
             self.members.read().expect("masking set poisoned").clone();
         for _ in 0..members.len() {
             let i = self.cursor.fetch_add(1, Ordering::Relaxed) % members.len();
             let m = &members[i];
             let t = std::time::Instant::now();
-            match m.client.fetch_package_sized(num_vars) {
-                Ok((pkg, len)) => {
+            match m.client.fetch_packages_sized(num_vars, count) {
+                Ok((pkgs, len)) => {
                     m.failures.store(0, Ordering::Relaxed);
-                    self.remote.fetch_add(1, Ordering::Relaxed);
+                    self.remote.fetch_add(count as u64, Ordering::Relaxed);
                     self.remote_fetch_ns
                         .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     self.remote_bytes.fetch_add(len as u64, Ordering::Relaxed);
-                    return Ok(pkg);
+                    return Ok(pkgs);
                 }
                 Err(e) => {
                     let n = m.failures.fetch_add(1, Ordering::Relaxed) + 1;
@@ -718,17 +801,20 @@ where
                 }
             }
         }
-        self.inline.fetch_add(1, Ordering::Relaxed);
+        self.inline.fetch_add(count as u64, Ordering::Relaxed);
         let t = std::time::Instant::now();
-        let pkg =
-            <P as aegon_crypto::pcs::PolynomialCommitmentScheme<E>>::generate_masking_package(
-                self.prover_param.as_ref(),
-                num_vars,
-            )
-            .map_err(AegonError::from);
+        let pkgs = (0..count)
+            .map(|_| {
+                <P as aegon_crypto::pcs::PolynomialCommitmentScheme<E>>::generate_masking_package(
+                    self.prover_param.as_ref(),
+                    num_vars,
+                )
+                .map_err(AegonError::from)
+            })
+            .collect();
         self.inline_ns
             .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        pkg
+        pkgs
     }
 }
 
@@ -741,6 +827,14 @@ where
 {
     fn fetch_package(&self, num_vars: usize) -> Result<P::MaskingPackage, AegonError> {
         MaskingSet::fetch_package(self, num_vars)
+    }
+
+    fn fetch_packages(
+        &self,
+        num_vars: usize,
+        count: usize,
+    ) -> Result<Vec<P::MaskingPackage>, AegonError> {
+        MaskingSet::fetch_packages(self, num_vars, count)
     }
 }
 
