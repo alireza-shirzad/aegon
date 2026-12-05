@@ -42,18 +42,25 @@ impl KZHKConfig {
         Self { k, zk }
     }
 
-    /// The `k` minimizing KZH-k's aux-precomputation cost
-    /// `k(k − 1) · 2^(N/k)` for `num_vars = N`, clamped to `1 ≤ k ≤ N`.
-    /// The table behind it is documented on `aegon::presets::optimal_kzh_k`.
+    /// The `k` for `num_vars = µ`: the one with the least prover work per
+    /// hiding opening (building a masking package plus the opening), as
+    /// measured by `examples/kzhk_k_sweep.rs`. It follows the cost model
+    /// `f(k) = k(k − 1)·2^(µ/k)` minimised over `k ≥ 2` (paper §8.2,
+    /// Table 2), except where measurement beat the model by more than 5%:
+    /// µ = 9 (`k = 3`, 21% less work) and µ = 11–12 (`k = 4`, 7%). At
+    /// deployed sizes (µ = 22–27) the model's `k` is within ~4% of the
+    /// fastest and verifies and publishes faster than larger `k`.
+    /// Clamped to `1 ≤ k ≤ µ`.
     pub fn optimal_k(num_vars: usize) -> usize {
         let k = match num_vars {
             0 => 1,
-            1..=5 => 2,
-            6..=14 => 3,
-            15..=19 => 5,
-            20 => 6,
+            1..=8 => 2,
+            9..=10 => 3,
+            11..=14 => 4,
+            15..=17 => 5,
+            18..=20 => 6,
             21..=23 => 7,
-            24..=26 => 8, // n=26 is tied between 8 and 9; pick 8
+            24..=26 => 8,
             27..=28 => 9,
             29..=31 => 10,
             32..=34 => 11,

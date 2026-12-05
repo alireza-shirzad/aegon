@@ -14,32 +14,26 @@ use std::marker::PhantomData;
 
 use super::config::AegonConfig;
 
-/// Return the KZH-k `k` parameter that minimizes the aux-precomputation
-/// cost `f(k) = k(k − 1) · 2^(N/k)` for a polynomial of `log_capacity`
-/// variables. Empirically tabulated values for `N ∈ [20, 35]`; the
-/// underlying function is convex in `k`, so the surrounding ranges
-/// extrapolate sensibly. For very small `N` (below the tabulated
-/// range) we fall back to small `k` values that satisfy KZH-k's
-/// internal constraint `k ≤ N`.
+/// The KZH-k `k` for a dictionary of `log_capacity` variables:
+/// [`KZHKConfig::optimal_k`], the `k` with the least prover work per
+/// hiding opening (masking package plus opening).
 ///
-/// | N    | k*   | min work |
-/// |------|------|----------|
-/// | 20   | 6    | ~302     |
-/// | 21   | 7    | ~336     |
-/// | 22   | 7    | ~371     |
-/// | 23   | 7    | ~410     |
-/// | 24   | 8    | ~448     |
-/// | 25   | 8    | ~488     |
-/// | 26   | 8–9  | ~533     |
-/// | 27   | 9    | ~576     |
-/// | 28   | 9    | ~622     |
-/// | 29   | 10   | ~671     |
-/// | 30   | 10   | ~720     |
-/// | 31   | 10   | ~771     |
-/// | 32   | 11   | ~826     |
-/// | 33   | 11   | ~880     |
-/// | 34   | 11   | ~937     |
-/// | 35   | 12   | ~997     |
+/// | µ (log_capacity) | k |
+/// |------|----|
+/// | 1–8   | 2  |
+/// | 9–10  | 3  |
+/// | 11–14 | 4  |
+/// | 15–17 | 5  |
+/// | 18–20 | 6  |
+/// | 21–23 | 7  |
+/// | 24–26 | 8  |
+/// | 27–28 | 9  |
+/// | 29–31 | 10 |
+/// | 32–34 | 11 |
+/// | ≥ 35  | 12 |
+///
+/// Measured with `aegon_crypto/examples/kzhk_k_sweep.rs` up to µ = 24;
+/// beyond, the cost model `k(k − 1)·2^(µ/k)` (minimised over `k ≥ 2`).
 ///
 /// Operators who want a different objective (e.g. minimum proof size
 /// rather than minimum prover work) should set `.kzh_k(...)` on the
