@@ -30,11 +30,14 @@
 # runs: one VM per shard (AKD with MySQL on the same machine, IronDict or
 # Aegon in memory) and one for the coordinator. The client, which drives the
 # workload and verifies every proof as clients and auditors would, runs on
-# a small n2-standard-2 (CLIENT_MACHINE_TYPE): same CPU family, dedicated
-# cores (not shared-core), so its verification times are stable and
-# representative of a modest client machine. For more throughput than one
-# small client can drive, N_CLIENTS > 1 adds load-client VMs of the same
-# type (kd-load-1...): the throughput sweep splits its concurrency over the
+# a small n2-highmem-2 (CLIENT_MACHINE_TYPE): 2 vCPUs of the same CPU
+# family, dedicated cores (not shared-core), so its verification times are
+# stable and representative of a modest client machine. Highmem (16 GB)
+# because the benchmark derives Aegon's and IronDict's verifier keys from a
+# test SRS it generates itself, which peaks at 7.5 GB at 2^25 slots (a real
+# client would download the key). For more throughput than one
+# small client can drive, N_CLIENTS > 1 adds load-client VMs
+# (LOAD_MACHINE_TYPE, kd-load-1...; they load no parameters): the throughput sweep splits its concurrency over the
 # client and them and merges the results; each reports its CPU use, and a
 # step where a client is above 85% is flagged client-bound. Latency and
 # verification are measured on the client alone, with no other load.
@@ -45,7 +48,8 @@
 #   PROJECT=aegon-507615  ZONE=us-central1-a  N_SHARDS=8  DICT=akd
 #   MACHINE_TYPE=n2-standard-16  SHARD_DISK_GB=500 (akd) / 100 (irondict) /
 #     Aegon: by HISTORY, see aegon_disk_gb (rocksdb: 250 up to 2^23 slots, 400 at 2^24, 750 at 2^25)
-#   CLIENT_MACHINE_TYPE=n2-standard-2  N_CLIENTS=1  COORD_DISK_GB=50
+#   CLIENT_MACHINE_TYPE=n2-highmem-2  N_CLIENTS=1
+#   LOAD_MACHINE_TYPE=n2-standard-2  COORD_DISK_GB=50
 #   CLIENT_DISK_GB=20
 #   MYSQL_BUFFER_POOL=36G (akd) / 4G (aegon)  RUN=run-<timestamp>
 #   IronDict, Aegon: SHARD_LOG_CAPACITY=23 (log2 slots per shard)
@@ -71,7 +75,8 @@ REGION="${ZONE%-*}"
 N_SHARDS="${N_SHARDS:-8}"
 DICT="${DICT:-akd}"
 MACHINE_TYPE="${MACHINE_TYPE:-n2-standard-16}"
-CLIENT_MACHINE_TYPE="${CLIENT_MACHINE_TYPE:-n2-standard-2}"
+CLIENT_MACHINE_TYPE="${CLIENT_MACHINE_TYPE:-n2-highmem-2}"
+LOAD_MACHINE_TYPE="${LOAD_MACHINE_TYPE:-n2-standard-2}"
 N_CLIENTS="${N_CLIENTS:-1}"
 SHARD_LOG_CAPACITY="${SHARD_LOG_CAPACITY:-23}"
 IRON_SEED="${IRON_SEED:-1}"
@@ -233,7 +238,7 @@ cmd_up() {
   create_vm "$(coord_name)" "$COORD_TAG" "$COORD_DISK_GB" "$MACHINE_TYPE" & pids+=($!)
   create_vm "$(client_name)" "$CLIENT_TAG" "$CLIENT_DISK_GB" "$CLIENT_MACHINE_TYPE" & pids+=($!)
   for vm in $(load_names); do
-    create_vm "$vm" "$LOAD_TAG" "$CLIENT_DISK_GB" "$CLIENT_MACHINE_TYPE" & pids+=($!)
+    create_vm "$vm" "$LOAD_TAG" "$CLIENT_DISK_GB" "$LOAD_MACHINE_TYPE" & pids+=($!)
   done
   wait_all "${pids[@]}"
   log "waiting for SSH"
@@ -485,5 +490,5 @@ case "${1:-}" in
   collect) cmd_collect ;;
   status) cmd_status ;;
   down) cmd_down ;;
-  *) sed -n '2,64p' "$0"; exit 1 ;;
+  *) sed -n '2,68p' "$0"; exit 1 ;;
 esac

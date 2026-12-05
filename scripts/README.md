@@ -30,13 +30,16 @@ scripts/akd-cluster.sh down      # deletes every kd-* VM, firewall rule, NAT, ro
 ```
 
 Shards and the coordinator are `n2-standard-16`s (`MACHINE_TYPE`). The
-client is an `n2-standard-2` (`CLIENT_MACHINE_TYPE`): a small machine with
-dedicated cores (not shared-core) of the same CPU family, so the
+client is an `n2-highmem-2` (`CLIENT_MACHINE_TYPE`): a small machine with
+2 dedicated cores (not shared-core) of the same CPU family, so the
 verification times it records are stable and representative of a modest
-client. With 8 shards that is 8 x 16 + 16 + 2 = 146 N2 vCPUs.
+client. It has 16 GB because the benchmark derives Aegon's and IronDict's
+verifier keys from a test SRS it generates itself (7.5 GB peak at 2^25
+slots; a real client would download the key). With 8 shards that is 8 x 16 + 16 + 2 = 146 N2 vCPUs.
 
 For more throughput than one small client can drive, `N_CLIENTS=4` (say)
-adds load-client VMs `kd-load-1..3`, also `n2-standard-2`s (2 vCPUs each).
+adds load-client VMs `kd-load-1..3`, `n2-standard-2`s (`LOAD_MACHINE_TYPE`,
+2 vCPUs each; they load no parameters).
 `run` starts `kd_bench --mode load` on each; the throughput sweep then
 splits every concurrency level evenly over the client and the load clients
 and merges their requests. Each client reports its CPU use over the window,
