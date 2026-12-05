@@ -168,7 +168,7 @@ fn fix_one_variable_helper<F: Field>(data: &[F], nv: usize, point: &F) -> Vec<F>
     // evaluate single variable of partial point from left to right
     #[cfg(not(feature = "parallel"))]
     for i in 0..(1usize << (nv - 1)) {
-        res[i] = data[i] + (data[(i << 1) + 1] - data[i << 1]) * point;
+        res[i] = data[i << 1] + (data[(i << 1) + 1] - data[i << 1]) * point;
     }
 
     #[cfg(feature = "parallel")]
@@ -452,6 +452,23 @@ mod fix_last_sparse_vs_dense {
             .filter_map(|(i, v)| if v.is_zero() { None } else { Some((i, *v)) })
             .collect();
         SparseMultilinearExtension::from_evaluations(dense.num_vars, &pairs)
+    }
+
+    /// `fix_first_variables` agrees with arkworks' `fix_variables` (which
+    /// also fixes the first, lowest-order variables), on the serial and the
+    /// parallel path alike.
+    #[test]
+    fn fix_first_matches_arkworks() {
+        use ark_poly::MultilinearExtension;
+        let mut rng = test_rng();
+        for nv in 1..=6 {
+            let evals: Vec<Fr> = (0..(1usize << nv)).map(|_| Fr::rand(&mut rng)).collect();
+            let poly = DenseMultilinearExtension::from_evaluations_vec(nv, evals);
+            for k in 1..=nv {
+                let point: Vec<Fr> = (0..k).map(|_| Fr::rand(&mut rng)).collect();
+                assert_eq!(fix_first_variables(&poly, &point), poly.fix_variables(&point));
+            }
+        }
     }
 
     /// Compare dense fix_last vs sparse fix_last on the *same* polynomial.
