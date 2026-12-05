@@ -280,6 +280,17 @@ struct Args {
     samples_per_level: usize,
     #[arg(long, default_value_t = 100)]
     audit_samples: usize,
+    /// Fixed-size audit epochs: at the end of each level, after every other
+    /// measurement of the level, one epoch of this many new labels per size,
+    /// each audited `--audit-epoch-samples` times. The `audit` phase audits
+    /// the level's last preload epoch, whose size is whatever the preload
+    /// leaves over; these give audit cost at chosen epoch sizes. Later
+    /// levels preload up to their fill, so they are unaffected. `0` skips;
+    /// a size that would fill the directory past 95% is skipped.
+    #[arg(long, value_delimiter = ',', default_value = "10000,100000")]
+    audit_epoch_sizes: Vec<u64>,
+    #[arg(long, default_value_t = 10)]
+    audit_epoch_samples: usize,
     #[arg(long, value_delimiter = ',', default_value = "1,4,16,64,256,512,1024")]
     throughput_concurrencies: Vec<usize>,
     #[arg(long, default_value_t = 20)]
@@ -2042,6 +2053,54 @@ async fn main() {
             memory.push(phase_entry(phase, m));
         }
         let masking = masking_state(&args.masking_controls).await;
+
+        // Fixed-size audit epochs, last: every other measurement of the
+        // level ran before these labels were added.
+        let mut audit_epochs = Vec::new();
+        for &n in args.audit_epoch_sizes.iter().filter(|&&n| n > 0) {
+            if (current + n) * 100 > cap * 95 {
+                eprintln!("  audit epoch of {n}: skipped, it would fill the directory past 95%");
+                continue;
+            }
+            let batch = (current..current + n)
+                .map(|i| (label_of(i), value_of(i, 0)))
+                .collect();
+            let t = target.publish(batch).await;
+            current += n;
+            last_batch = n;
+            let mut samples = Vec::new();
+            for i in 0..args.audit_epoch_samples {
+                if let Some(a) = target.audit_sample(i, n).await {
+                    samples.push(a);
+                }
+            }
+            let med = |f: fn(&AuditSample) -> u64| {
+                pct(samples.iter().map(|a| f(a) as f64).collect(), 50.0)
+            };
+            eprintln!(
+                "  audit epoch of {n} updates: publish {:.0} ms; audit median gen {:.1} ms, \
+                 round trip {:.1} ms, verify {:.1} ms, {} B, {}/{} ok",
+                t.total_ms,
+                med(|a| a.audit_invariance_ns) / 1e6,
+                med(|a| a.rtt_ns) / 1e6,
+                med(|a| a.audit_verify_ns) / 1e6,
+                med(|a| a.audit_proof_bytes) as u64,
+                samples.iter().filter(|a| a.audit_verify_ok).count(),
+                samples.len(),
+            );
+            audit_epochs.push(json!({
+                "updates": n,
+                "publish_ms": t.total_ms,
+                "publish_slowest_shard_parts": t.slowest_shard_parts,
+                "samples": samples,
+            }));
+        }
+        if !audit_epochs.is_empty() {
+            memory.push(phase_entry(
+                "audit_epochs",
+                target.phase_memory(&args.mysql).await,
+            ));
+        }
         print_memory(&memory);
 
         levels.push(json!({
@@ -2069,6 +2128,8 @@ async fn main() {
             "concurrency_sweep": conc,
             "history_concurrency_sweep": history_conc,
             "masking": masking,
+            // Fixed-size epochs, audited at the end of the level.
+            "audit_epochs": audit_epochs,
         }));
         // Write after every level so a long run that dies keeps what it has.
         write_output(
