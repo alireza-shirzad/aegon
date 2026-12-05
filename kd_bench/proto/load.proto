@@ -1,0 +1,40 @@
+// Load generation for the throughput sweep: the main client (kd_bench)
+// asks each load client (kd_bench --mode load, on its own small machine)
+// to run its share of the closed loop, then merges the results.
+syntax = "proto3";
+
+package kd_bench.load;
+
+service Load {
+  // Runs `concurrency` tasks issuing requests back to back for
+  // `warmup_ms`, then counts the requests that start and finish within the
+  // next `window_ms`.
+  rpc Run(RunRequest) returns (RunReply);
+}
+
+message RunRequest {
+  uint32 concurrency = 1;
+  uint64 warmup_ms = 2;
+  uint64 window_ms = 3;
+  // History queries instead of lookups.
+  bool history = 4;
+  // Labels are drawn uniformly from the first `labels` registered.
+  uint64 labels = 5;
+  // Every shard's epoch (IronDict's history query depends on it).
+  repeated uint64 epochs = 6;
+  // AKD and Aegon: the history query's window.
+  uint64 history_window = 7;
+  // Distinct per client, so clients draw different labels.
+  uint64 seed = 8;
+}
+
+message RunReply {
+  // Latency of every counted request, in microseconds.
+  repeated uint64 latencies_us = 1;
+  uint64 errors = 2;
+  string first_error = 3;
+  // The measured window, in seconds.
+  double window_s = 4;
+  // The machine's CPU use over the window, percent of all cores.
+  double cpu_pct = 5;
+}

@@ -20,7 +20,8 @@ use akd::HistoryParams;
 use clap::{ArgAction, Parser, ValueEnum};
 use iron_key::vkd::{IronScheme, IronVkd};
 use kd_bench::records::{
-    pct, rss_kb, AuditSample, ConcSample, FastForwardSample, LookupSample, PublishBatchSample,
+    cpu_pct, cpu_ticks, pct, rss_kb, AuditSample, ClientShare, ConcSample, FastForwardSample,
+    LookupSample, PublishBatchSample, CLIENT_BOUND_PCT,
 };
 use kd_bench::{akd_vrf_public_key, open_mysql_shard, MySqlAkdShard, MySqlArgs};
 use rand::rngs::StdRng;
@@ -213,6 +214,11 @@ enum Mode {
     /// sharded_kd: a coordinator (`--coordinator`) over remote shards of
     /// `--dict`.
     Sharded,
+    /// A load client: serves the load-control service on `--load-listen`
+    /// and, when the main client (`--load-clients`) asks, runs its share of
+    /// the throughput sweep against `--coordinator`. It decodes replies but
+    /// does not verify, so it loads no parameters.
+    Load,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -255,8 +261,9 @@ struct Args {
     /// masking packages came from at each level.
     #[arg(long, value_delimiter = ',')]
     masking_controls: Vec<String>,
-    /// log2 of the keyspace (small=20, medium=26, large=32).
-    #[arg(long)]
+    /// log2 of the keyspace (small=20, medium=26, large=32). Not used in
+    /// load mode.
+    #[arg(long, default_value_t = 0, required_if_eq_any([("mode", "sharded"), ("mode", "unsharded")]))]
     true_log_capacity: u32,
     #[arg(long, value_delimiter = ',', default_value = "1,30,60,90")]
     fill_percents: Vec<u32>,
@@ -302,7 +309,8 @@ struct Args {
     /// version. IronDict has no per-label change history, so it skips this.
     #[arg(long, value_delimiter = ',', default_value = "1")]
     history_depths: Vec<String>,
-    #[arg(long)]
+    /// Where to write the JSON results. Not used in load mode.
+    #[arg(long, default_value = "", required_if_eq_any([("mode", "sharded"), ("mode", "unsharded")]))]
     output: String,
     /// Unsharded mode: the MySQL to use.
     #[command(flatten)]
@@ -319,6 +327,13 @@ struct Args {
     /// throughput sweep.
     #[arg(long, default_value_t = 1024)]
     max_conns: usize,
+    /// Sharded mode: load clients (`kd_bench --mode load`, `host:port`)
+    /// that share the throughput sweep's concurrency with this client.
+    #[arg(long, value_delimiter = ',')]
+    load_clients: Vec<String>,
+    /// Load mode: the address to serve the load-control service on.
+    #[arg(long, default_value = "0.0.0.0:7600")]
+    load_listen: String,
     /// Sharded mode: connect to the coordinator over TLS, trusting this PEM
     /// CA certificate (plaintext gRPC without it).
     #[arg(long)]
@@ -910,6 +925,16 @@ enum LookupHandle {
 }
 
 impl LookupHandle {
+    /// Every shard's epoch, as the client last saw them (sharded).
+    fn epochs(&self) -> Vec<u64> {
+        match self {
+            Self::Unsharded(_) => Vec::new(),
+            Self::ShardedAkd(_, e) | Self::ShardedIron(_, e) | Self::ShardedAegon(_, e) => {
+                e.to_vec()
+            }
+        }
+    }
+
     async fn run(&self, label: &[u8], history: bool) -> sharded_kd::Result<()> {
         match (self, history) {
             (Self::Unsharded(s), false) => s.lookup(label).await.map(drop),
@@ -1129,86 +1154,316 @@ impl Target {
     }
 }
 
-/// Closed-loop throughput: `c` tasks issue lookups back to back. After the
-/// warmup, a measurement window opens; a request is counted (in qps and in
-/// the latency percentiles) only if it starts after the window opens and
+/// One client's part of a closed-loop throughput step.
+struct LoopResult {
+    /// Latency of each counted request, in microseconds.
+    lat_us: Vec<u64>,
+    errors: u64,
+    first_error: Option<String>,
+    window_s: f64,
+    /// This machine's CPU use over the window, percent of all cores.
+    cpu_pct: f64,
+}
+
+/// Closed loop: `c` tasks issue requests back to back. After the warmup,
+/// a measurement window opens; a request is counted (in qps and in the
+/// latency percentiles) only if it starts after the window opens and
 /// finishes before it closes. Requests draining after the window are not
 /// counted, and `window_s` is the window alone.
 ///
 /// (The original harness counted warmup latencies in its percentiles and
 /// drained requests in its qps; this one does not.)
-async fn throughput_sweep(h: LookupHandle, total: u64, args: &Args) -> Vec<ConcSample> {
+async fn closed_loop(
+    h: LookupHandle,
+    c: usize,
+    warmup: Duration,
+    window: Duration,
+    history: bool,
+    labels: u64,
+    seed: u64,
+) -> LoopResult {
+    let measuring = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
+    let errors = Arc::new(AtomicU64::new(0));
+    let first_error = Arc::new(Mutex::new(None::<String>));
+    let lat = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let tasks: Vec<_> = (0..c)
+        .map(|tid| {
+            let (h, measuring, stop, errors, first_error, lat) = (
+                h.clone(),
+                measuring.clone(),
+                stop.clone(),
+                errors.clone(),
+                first_error.clone(),
+                lat.clone(),
+            );
+            tokio::spawn(async move {
+                let mut rng = StdRng::seed_from_u64(seed.wrapping_add(tid as u64));
+                let mut local = Vec::new();
+                while !stop.load(Ordering::Acquire) {
+                    let label = label_of(rng.random_range(0..labels));
+                    let in_window = measuring.load(Ordering::Acquire);
+                    let t = Instant::now();
+                    let r = h.run(&label, history).await;
+                    let us = t.elapsed().as_micros() as u64;
+                    if !in_window || stop.load(Ordering::Acquire) {
+                        continue; // warmup, or finished after the window closed
+                    }
+                    if let Err(e) = r {
+                        if errors.fetch_add(1, Ordering::Relaxed) == 0 {
+                            *first_error.lock().unwrap() = Some(e.to_string());
+                        }
+                    } else {
+                        local.push(us);
+                    }
+                }
+                lat.lock().unwrap().extend(local);
+            })
+        })
+        .collect();
+    tokio::time::sleep(warmup).await;
+    measuring.store(true, Ordering::Release);
+    let cpu0 = cpu_ticks();
+    let t0 = Instant::now();
+    tokio::time::sleep(window).await;
+    stop.store(true, Ordering::Release);
+    let window_s = t0.elapsed().as_secs_f64();
+    let cpu = cpu_pct(cpu0, cpu_ticks());
+    for t in tasks {
+        let _ = t.await;
+    }
+    let lat_us = std::mem::take(&mut *lat.lock().unwrap());
+    let first_error = first_error.lock().unwrap().take();
+    LoopResult {
+        lat_us,
+        errors: errors.load(Ordering::Relaxed),
+        first_error,
+        window_s,
+        cpu_pct: cpu,
+    }
+}
+
+type LoadClient = kd_bench::load::load_client::LoadClient<tonic::transport::Channel>;
+
+/// Connects to the load clients (`--load-clients`).
+async fn connect_load_clients(addrs: &[String]) -> Vec<(String, LoadClient)> {
+    let mut out = Vec::new();
+    for a in addrs {
+        let url = if a.contains("://") {
+            a.clone()
+        } else {
+            format!("http://{a}")
+        };
+        let c = LoadClient::connect(url)
+            .await
+            .unwrap_or_else(|e| panic!("connect to load client {a}: {e}"))
+            .max_decoding_message_size(256 << 20);
+        out.push((a.clone(), c));
+    }
+    out
+}
+
+/// Throughput over concurrency. Each step's concurrency is split evenly
+/// between this client and the load clients, which start together and run
+/// the same warmup and window; their counted requests are merged.
+async fn throughput_sweep(
+    h: LookupHandle,
+    total: u64,
+    args: &Args,
+    loaders: &[(String, LoadClient)],
+) -> Vec<ConcSample> {
     let history = args.throughput_lookup_kind == "history";
+    let warmup = Duration::from_secs(args.throughput_warmup_secs);
+    let window = Duration::from_secs(args.throughput_window_secs);
+    let epochs = h.epochs();
+    let k = 1 + loaders.len();
     let mut out = Vec::new();
     for &c in &args.throughput_concurrencies {
-        let measuring = Arc::new(AtomicBool::new(false));
-        let stop = Arc::new(AtomicBool::new(false));
-        let errors = Arc::new(AtomicU64::new(0));
-        let lat = Arc::new(Mutex::new(Vec::<u64>::new()));
-        let tasks: Vec<_> = (0..c)
-            .map(|tid| {
-                let (h, measuring, stop, errors, lat) = (
-                    h.clone(),
-                    measuring.clone(),
-                    stop.clone(),
-                    errors.clone(),
-                    lat.clone(),
-                );
-                tokio::spawn(async move {
-                    let mut rng = StdRng::seed_from_u64(tid as u64 + 0x42);
-                    let mut local = Vec::new();
-                    while !stop.load(Ordering::Acquire) {
-                        let label = label_of(rng.random_range(0..total));
-                        let in_window = measuring.load(Ordering::Acquire);
-                        let t = Instant::now();
-                        let r = h.run(&label, history).await;
-                        let us = t.elapsed().as_micros() as u64;
-                        if !in_window || stop.load(Ordering::Acquire) {
-                            continue; // warmup, or finished after the window closed
-                        }
-                        if let Err(e) = r {
-                            if errors.fetch_add(1, Ordering::Relaxed) == 0 {
-                                eprintln!("  throughput c={c}: first error: {e}");
-                            }
-                        } else {
-                            local.push(us);
-                        }
-                    }
-                    lat.lock().unwrap().extend(local);
-                })
-            })
-            .collect();
-        tokio::time::sleep(Duration::from_secs(args.throughput_warmup_secs)).await;
-        measuring.store(true, Ordering::Release);
-        let t0 = Instant::now();
-        tokio::time::sleep(Duration::from_secs(args.throughput_window_secs)).await;
-        stop.store(true, Ordering::Release);
-        let window = t0.elapsed().as_secs_f64();
-        for t in tasks {
-            let _ = t.await;
+        let share = |i: usize| c / k + usize::from(i < c % k);
+        let remote = loaders.iter().enumerate().map(|(i, (addr, client))| {
+            let (mut client, addr, n) = (client.clone(), addr.clone(), share(i + 1));
+            let req = kd_bench::load::RunRequest {
+                concurrency: n as u32,
+                warmup_ms: warmup.as_millis() as u64,
+                window_ms: window.as_millis() as u64,
+                history,
+                labels: total,
+                epochs: epochs.clone(),
+                history_window: history_window() as u64,
+                seed: 0x42 + ((i as u64 + 1) << 32),
+            };
+            async move {
+                if n == 0 {
+                    return None;
+                }
+                let r = client
+                    .run(req)
+                    .await
+                    .unwrap_or_else(|e| panic!("load client {addr}: {}", e.message()))
+                    .into_inner();
+                Some((addr, n, r))
+            }
+        });
+        let local = closed_loop(h.clone(), share(0), warmup, window, history, total, 0x42);
+        let (local, remote) = tokio::join!(local, futures_util::future::join_all(remote));
+
+        let mut lat_us = Vec::new();
+        let mut clients = Vec::new();
+        let mut first_error = local.first_error.clone();
+        let mut add =
+            |client: String, n: usize, lat: Vec<u64>, errors: u64, window_s: f64, cpu_pct: f64| {
+                clients.push(ClientShare {
+                    client,
+                    concurrency: n,
+                    n_requests: lat.len() as u64,
+                    errors,
+                    window_s,
+                    qps: lat.len() as f64 / window_s,
+                    cpu_pct,
+                });
+                lat_us.extend(lat);
+            };
+        add(
+            "main".into(),
+            share(0),
+            local.lat_us,
+            local.errors,
+            local.window_s,
+            local.cpu_pct,
+        );
+        for (addr, n, r) in remote.into_iter().flatten() {
+            if first_error.is_none() && !r.first_error.is_empty() {
+                first_error = Some(format!("{addr}: {}", r.first_error));
+            }
+            add(addr, n, r.latencies_us, r.errors, r.window_s, r.cpu_pct);
         }
-        let ms: Vec<f64> = std::mem::take(&mut *lat.lock().unwrap())
-            .into_iter()
-            .map(|u| u as f64 / 1e3)
-            .collect();
-        let n = ms.len() as u64;
+        if let Some(e) = first_error {
+            eprintln!("  throughput c={c}: first error: {e}");
+        }
+        let ms: Vec<f64> = lat_us.into_iter().map(|u| u as f64 / 1e3).collect();
+        let max_cpu = clients.iter().map(|s| s.cpu_pct).fold(0.0, f64::max);
         let sample = ConcSample {
             concurrency: c,
-            n_requests: n,
-            errors: errors.load(Ordering::Relaxed),
-            window_s: window,
-            qps: n as f64 / window,
+            n_requests: ms.len() as u64,
+            errors: clients.iter().map(|s| s.errors).sum(),
+            window_s: local.window_s,
+            qps: clients.iter().map(|s| s.qps).sum(),
             latency_ms_p50: pct(ms.clone(), 50.0),
             latency_ms_p90: pct(ms.clone(), 90.0),
             latency_ms_p99: pct(ms, 99.0),
+            client_bound: max_cpu > CLIENT_BOUND_PCT,
+            clients,
         };
         eprintln!(
-            "  throughput c={c}: {:.0} qps p50={:.1}ms p99={:.1}ms errors={}",
-            sample.qps, sample.latency_ms_p50, sample.latency_ms_p99, sample.errors
+            "  throughput c={c}: {:.0} qps p50={:.1}ms p99={:.1}ms errors={} ({k} clients, busiest CPU {max_cpu:.0}%){}",
+            sample.qps,
+            sample.latency_ms_p50,
+            sample.latency_ms_p99,
+            sample.errors,
+            if sample.client_bound { " CLIENT-BOUND: add load clients" } else { "" }
         );
         out.push(sample);
     }
     out
+}
+
+/// A load client's connection to the coordinator, by directory.
+enum LoadDir {
+    Akd(Arc<Sharded<AkdScheme>>),
+    Iron(Arc<Sharded<IronScheme>>),
+    Aegon(Arc<Sharded<AegonScheme>>),
+}
+
+impl LoadDir {
+    fn handle(&self, epochs: Vec<u64>) -> LookupHandle {
+        let e = Arc::new(epochs);
+        match self {
+            Self::Akd(d) => LookupHandle::ShardedAkd(d.clone(), e),
+            Self::Iron(d) => LookupHandle::ShardedIron(d.clone(), e),
+            Self::Aegon(d) => LookupHandle::ShardedAegon(d.clone(), e),
+        }
+    }
+}
+
+struct LoadService {
+    dir: LoadDir,
+}
+
+#[tonic::async_trait]
+impl kd_bench::load::load_server::Load for LoadService {
+    async fn run(
+        &self,
+        req: tonic::Request<kd_bench::load::RunRequest>,
+    ) -> Result<tonic::Response<kd_bench::load::RunReply>, tonic::Status> {
+        let r = req.into_inner();
+        let w = *HISTORY_WINDOW.get_or_init(|| r.history_window as usize);
+        if w as u64 != r.history_window {
+            return Err(tonic::Status::invalid_argument(format!(
+                "history window {} after {w}",
+                r.history_window
+            )));
+        }
+        let out = closed_loop(
+            self.dir.handle(r.epochs),
+            r.concurrency as usize,
+            Duration::from_millis(r.warmup_ms),
+            Duration::from_millis(r.window_ms),
+            r.history,
+            r.labels.max(1),
+            r.seed,
+        )
+        .await;
+        Ok(tonic::Response::new(kd_bench::load::RunReply {
+            latencies_us: out.lat_us,
+            errors: out.errors,
+            first_error: out.first_error.unwrap_or_default(),
+            window_s: out.window_s,
+            cpu_pct: out.cpu_pct,
+        }))
+    }
+}
+
+/// `--mode load`: connects to the coordinator without parameters and
+/// serves the load-control service until killed.
+async fn serve_load(args: &Args) {
+    let addr = args
+        .coordinator
+        .as_deref()
+        .expect("load mode needs --coordinator");
+    let tls = args.coordinator_tls_ca.as_ref().map(|ca| {
+        sharded_kd::remote::client_tls(ca, args.coordinator_tls_domain.as_deref())
+            .expect("--coordinator-tls-ca")
+    });
+    async fn connect<S: VkdScheme>(
+        addr: &str,
+        max_conns: usize,
+        tls: Option<sharded_kd::remote::ClientTlsConfig>,
+    ) -> Arc<Sharded<S>> {
+        Arc::new(
+            Sharded::<S>::connect_unverified(addr, max_conns, tls)
+                .await
+                .expect("connect to the coordinator"),
+        )
+    }
+    let dir = match args.dict {
+        Dict::Akd => LoadDir::Akd(connect(addr, args.max_conns, tls).await),
+        Dict::Irondict => LoadDir::Iron(connect(addr, args.max_conns, tls).await),
+        Dict::Aegon => LoadDir::Aegon(connect(addr, args.max_conns, tls).await),
+    };
+    let listen: std::net::SocketAddr = args.load_listen.parse().expect("--load-listen");
+    // Scripts wait for this line.
+    eprintln!(
+        "kd_bench load client: {:?} via {addr}, serving on {listen}",
+        args.dict
+    );
+    tonic::transport::Server::builder()
+        .add_service(
+            kd_bench::load::load_server::LoadServer::new(LoadService { dir })
+                .max_encoding_message_size(256 << 20),
+        )
+        .serve(listen)
+        .await
+        .expect("load-control service");
 }
 
 #[tokio::main(flavor = "multi_thread")]
@@ -1216,6 +1471,9 @@ async fn main() {
     // Memory monitoring for this process (see `phase_memory`).
     sharded_kd::memwatch::start();
     let args = Args::parse();
+    if let Mode::Load = args.mode {
+        return serve_load(&args).await;
+    }
     assert!(
         args.history_window > 0,
         "--history-window must be at least 1"
@@ -1246,6 +1504,7 @@ async fn main() {
         (Mode::Unsharded, Dict::Irondict | Dict::Aegon) => {
             panic!("unsharded mode runs AKD over MySQL only")
         }
+        (Mode::Load, _) => unreachable!("handled above"),
         (Mode::Sharded, Dict::Akd) => Target::ShardedAkd(Box::new(
             ShardedTarget::connect(
                 coordinator(),
@@ -1298,9 +1557,15 @@ async fn main() {
         }
     };
     let setup_ms = setup.elapsed().as_millis() as u64;
+    assert!(
+        args.load_clients.is_empty() || matches!(args.mode, Mode::Sharded),
+        "--load-clients needs sharded mode"
+    );
+    let loaders = connect_load_clients(&args.load_clients).await;
     let n_shards = match args.mode {
         Mode::Unsharded => 1,
         Mode::Sharded => args.n_shards,
+        Mode::Load => unreachable!(),
     };
     let log_n = n_shards.trailing_zeros();
     eprintln!(
@@ -1574,7 +1839,13 @@ async fn main() {
         // Labels registered before the last publish: IronDict's history
         // query ("unchanged since the previous epoch") fails for a label
         // registered in the last epoch.
-        let conc = throughput_sweep(target.handle(), (current - last_batch).max(1), &args).await;
+        let conc = throughput_sweep(
+            target.handle(),
+            (current - last_batch).max(1),
+            &args,
+            &loaders,
+        )
+        .await;
         let masking = masking_state(&args.masking_controls).await;
         // Read after every timed phase of the level, so it costs them nothing.
         let throughput_memory = target.phase_memory(&args.mysql).await;
@@ -1637,6 +1908,7 @@ fn write_output(
         (Mode::Sharded, Dict::Akd) => "akd-mysql-sharded",
         (Mode::Sharded, Dict::Irondict) => "irondict-sharded",
         (Mode::Sharded, Dict::Aegon) => "aegon-sharded",
+        (Mode::Load, _) => unreachable!(),
     };
     let private = args.dict == Dict::Akd || args.zk;
     let out = json!({

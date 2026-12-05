@@ -20,7 +20,7 @@ command and environment list.
 
 ```bash
 export DICT=aegon N_SHARDS=8 SHARD_LOG_CAPACITY=25 ZONE=us-central1-a
-scripts/akd-cluster.sh up        # VPC, NAT, firewall, 8 shards + coordinator + client VMs
+scripts/akd-cluster.sh up        # VPC, NAT, firewall, 8 shards + coordinator + client VMs (+ load clients)
 scripts/akd-cluster.sh deploy    # build and copy the binaries
 scripts/akd-cluster.sh start     # fresh shard servers (Aegon: each with its local masking server), then a fresh coordinator
 RUN=medium scripts/akd-cluster.sh run --true-log-capacity 26 --publish-batch-size 131072
@@ -34,6 +34,15 @@ client is an `n2-standard-2` (`CLIENT_MACHINE_TYPE`): a small machine with
 dedicated cores (not shared-core) of the same CPU family, so the
 verification times it records are stable and representative of a modest
 client. With 8 shards that is 8 x 16 + 16 + 2 = 146 N2 vCPUs.
+
+For more throughput than one small client can drive, `N_CLIENTS=4` (say)
+adds load-client VMs `kd-load-1..3`, also `n2-standard-2`s (2 vCPUs each).
+`run` starts `kd_bench --mode load` on each; the throughput sweep then
+splits every concurrency level evenly over the client and the load clients
+and merges their requests. Each client reports its CPU use over the window,
+and a level where any client is above 85% is marked `client_bound` (and
+printed as CLIENT-BOUND): add load clients and rerun the sweep. Latency and
+verification are still measured on the client alone, with no other load.
 `down` fails loudly if any VM is left.
 
 ## Aegon specifics
@@ -51,8 +60,9 @@ client. With 8 shards that is 8 x 16 + 16 + 2 = 146 N2 vCPUs.
 ## Network
 
 VMs have no external IPs: SSH goes through IAP and outbound traffic through
-Cloud NAT. Firewall rules allow only: SSH from IAP, client → coordinator
-on 7500 (`Coordinator` service), coordinator → shards on 7000 (`Shard`
+Cloud NAT. Firewall rules allow only: SSH from IAP, client and load
+clients → coordinator on 7500 (`Coordinator` service), client → load
+clients on 7600 (load control), coordinator → shards on 7000 (`Shard`
 service), and client → shards on 7100 (masking control, read by `kd_bench`
 to record where masking packages came from). Local masking servers
 listen on 127.0.0.1 only. All of this traffic is plaintext

@@ -192,11 +192,65 @@ pub struct ConcSample {
     pub concurrency: usize,
     pub n_requests: u64,
     pub errors: u64,
+    /// The main client's window (each client measures its own; they start
+    /// together and last as long).
     pub window_s: f64,
+    /// Sum over the clients of their requests over their window.
     pub qps: f64,
     pub latency_ms_p50: f64,
     pub latency_ms_p90: f64,
     pub latency_ms_p99: f64,
+    /// Each client's share: the main client first, then the load clients.
+    #[serde(default)]
+    pub clients: Vec<ClientShare>,
+    /// Whether some client's CPU was busy above `CLIENT_BOUND_PCT`: the
+    /// sweep may then measure the clients rather than the servers.
+    #[serde(default)]
+    pub client_bound: bool,
+}
+
+/// A client's CPU use (percent of all its cores) above which a throughput
+/// step is flagged client-bound.
+pub const CLIENT_BOUND_PCT: f64 = 85.0;
+
+/// One client's part of a throughput step.
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct ClientShare {
+    /// `main` or the load client's address.
+    pub client: String,
+    pub concurrency: usize,
+    pub n_requests: u64,
+    pub errors: u64,
+    pub window_s: f64,
+    pub qps: f64,
+    /// The client machine's CPU use over the window, percent of all cores.
+    pub cpu_pct: f64,
+}
+
+/// The machine's CPU time so far (from `/proc/stat`), in clock ticks:
+/// (busy, total). Busy excludes idle and I/O wait.
+pub fn cpu_ticks() -> (u64, u64) {
+    let stat = std::fs::read_to_string("/proc/stat").unwrap_or_default();
+    let v: Vec<u64> = stat
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|x| x.parse().ok())
+        .collect();
+    let total: u64 = v.iter().take(8).sum();
+    let idle = v.get(3).copied().unwrap_or(0) + v.get(4).copied().unwrap_or(0);
+    (total - idle, total)
+}
+
+/// CPU use in percent between two `cpu_ticks` readings.
+pub fn cpu_pct(before: (u64, u64), after: (u64, u64)) -> f64 {
+    let total = after.1.saturating_sub(before.1);
+    if total == 0 {
+        return 0.0;
+    }
+    after.0.saturating_sub(before.0) as f64 * 100.0 / total as f64
 }
 
 #[derive(Serialize, Deserialize)]

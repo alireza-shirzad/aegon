@@ -370,7 +370,9 @@ pub struct Stats {
 /// `max_conns` in flight at once.
 pub struct RemoteCoordinator<S: VkdScheme, R: ShardRouter, V: VectorCommitment> {
     addr: String,
-    params: ShardedParams<S, R, V>,
+    /// `None` when connected unverified (load generators).
+    params: Option<ShardedParams<S, R, V>>,
+    log_n_shards: u32,
     clients: Vec<CoordinatorClient<Channel>>,
     next: AtomicUsize,
     permits: Semaphore,
@@ -438,6 +440,24 @@ impl<S: VkdScheme, R: ShardRouter, V: VectorCommitment> RemoteCoordinator<S, R, 
         max_conns: usize,
         tls: Option<ClientTlsConfig>,
     ) -> Result<Self> {
+        let mut c = Self::connect_unverified(addr, max_conns, tls).await?;
+        c.params = Some(ShardedParams {
+            inner,
+            router_pk,
+            vc,
+            log_n_shards: c.log_n_shards,
+        });
+        Ok(c)
+    }
+
+    /// Connects without verification parameters, for clients that only
+    /// request and decode proofs (load generators); [`Self::params`]
+    /// panics on such a connection.
+    pub async fn connect_unverified(
+        addr: impl ToString,
+        max_conns: usize,
+        tls: Option<ClientTlsConfig>,
+    ) -> Result<Self> {
         let addr = addr.to_string();
         let err =
             |e: &dyn std::fmt::Display| VkdError::Directory(format!("coordinator {addr}: {e}"));
@@ -454,12 +474,8 @@ impl<S: VkdScheme, R: ShardRouter, V: VectorCommitment> RemoteCoordinator<S, R, 
         }
         let mut c = Self {
             addr: addr.clone(),
-            params: ShardedParams {
-                inner,
-                router_pk,
-                vc,
-                log_n_shards: 0,
-            },
+            params: None,
+            log_n_shards: 0,
             clients,
             next: AtomicUsize::new(0),
             permits: Semaphore::new(max_conns),
@@ -467,18 +483,20 @@ impl<S: VkdScheme, R: ShardRouter, V: VectorCommitment> RemoteCoordinator<S, R, 
         let info = c
             .call(pb::Empty {}, |mut c, r| async move { c.info(r).await })
             .await?;
-        c.params.log_n_shards = info.log_n_shards;
+        c.log_n_shards = info.log_n_shards;
         Ok(c)
     }
 
     /// Verification parameters for clients and auditors.
     pub fn params(&self) -> ShardedParams<S, R, V> {
-        self.params.clone()
+        self.params
+            .clone()
+            .expect("connected without verification parameters")
     }
 
     /// Number of shards.
     pub fn n_shards(&self) -> usize {
-        1 << self.params.log_n_shards
+        1 << self.log_n_shards
     }
 
     fn client(&self) -> CoordinatorClient<Channel> {

@@ -123,6 +123,7 @@ Every connection between machines is gRPC (HTTP/2):
 | coordinator → shard | `Shard` (`sharded_kd/proto/shard.proto`): commitment, publish, lookup, history, audit, fast-forward, stats |
 | shard → masking server | `MaskingService` (`aegon/proto/masking.proto`) |
 | masking server / operator → shard | `MaskingControl`: attach, detach, list |
+| benchmark client → load clients | `Load` (`kd_bench/proto/load.proto`): run a share of a throughput level (benchmark only) |
 
 The only other protocol is MySQL's, between an AKD shard (or an Aegon shard
 with `--history-store mysql`) and its local database.

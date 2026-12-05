@@ -8,6 +8,12 @@
 //!   schema of the original AKD benchmark, plus real verification timings.
 
 pub mod history_mysql;
+/// The load-control service (`proto/load.proto`): load clients run their
+/// share of the throughput sweep for the main client.
+#[allow(missing_docs, clippy::all)]
+pub mod load {
+    tonic::include_proto!("kd_bench.load");
+}
 pub mod history_rocksdb;
 pub mod mysql;
 pub mod records;

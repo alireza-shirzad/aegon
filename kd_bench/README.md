@@ -20,7 +20,13 @@ MySQL storage as in WhatsApp's deployment, and IronDict sharded the same way.
     verifies every proof, as clients and auditors would. It builds its
     verification parameters from public information: AKD's VRF key,
     IronDict's SRS from the same `--iron-seed`, and Aegon's SRS and slot-VRF
-    key (`--slot-vrf-pk`).
+    key (`--slot-vrf-pk`). `--load-clients host:port,...` shares the
+    throughput sweep with load clients.
+  - `--mode load --dict D --coordinator host:port`: a load client on its
+    own machine. It serves a load-control gRPC service
+    (`proto/load.proto`, `--load-listen`, default 0.0.0.0:7600) and runs
+    its share of each throughput level when the main client asks. It
+    decodes replies but does not verify, so it loads no parameters.
 - `kd_coordinator`: the coordinator on its own machine, a
   `sharded_kd::ShardedDirectory` over the shards (`--shards host:port,...`)
   served over gRPC (`sharded_kd::coordinator`). It routes labels, fans
@@ -167,7 +173,15 @@ sharding overhead and framing); `akd_*_proof_bytes` are the bare AKD proofs
 
 Throughput: a request counts only if it starts after the warmup and finishes
 inside the measurement window. (The original harness included warmup
-requests in its latency percentiles.)
+requests in its latency percentiles.) With `--load-clients`, each level's
+concurrency is split evenly over this client and the load clients, which
+start together with the same warmup and window. `qps` is the sum of each
+client's requests over its own window, and the percentiles are over every
+client's requests. `clients[]` gives each client's share (`client`,
+`concurrency`, `n_requests`, `errors`, `window_s`, `qps`, `cpu_pct`: its
+machine's CPU use over the window, percent of all cores), and
+`client_bound` is true if any client was above 85%: the level may then
+measure the clients rather than the servers.
 
 ## Running
 

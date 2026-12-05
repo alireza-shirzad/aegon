@@ -2179,12 +2179,15 @@ dependencies = [
  "iron-key",
  "log",
  "mysql_async",
+ "prost",
  "rand 0.9.2",
  "rocksdb",
  "serde",
  "serde_json",
  "sharded_kd",
  "tokio",
+ "tonic",
+ "tonic-build",
  "vkd",
 ]
 

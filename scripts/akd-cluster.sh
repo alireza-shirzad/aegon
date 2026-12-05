@@ -6,7 +6,7 @@
 #
 # Commands:
 #   up       VPC + Cloud NAT + firewall + N shard VMs + a coordinator VM + a
-#            client VM
+#            client VM (+ N_CLIENTS-1 load-client VMs)
 #   deploy   Build kd_shard_server, kd_coordinator, kd_bench (and
 #            aegon_masking_server) locally, copy them (and, for AKD, install
 #            Docker)
@@ -14,8 +14,10 @@
 #            MySQL 8.4 in Docker, host network; Aegon: with a masking server
 #            on the same VM, at http://127.0.0.1:50061, unless MASKING=none).
 #            Then start a fresh kd_coordinator over them.
-#   run      Start kd_bench on the client VM in the background (args after
-#            `run` are passed to kd_bench; --coordinator is filled in)
+#   run      Start fresh load clients (kd_bench --mode load) on the load VMs,
+#            then kd_bench on the client VM in the background (args after
+#            `run` are passed to kd_bench; --coordinator and --load-clients
+#            are filled in)
 #   tail     Follow the bench log
 #   progress Print the bench's latest progress line and whether it is running
 #   stop     Stop kd_bench, the coordinator and the shard servers (VMs keep
@@ -30,15 +32,21 @@
 # workload and verifies every proof as clients and auditors would, runs on
 # a small n2-standard-2 (CLIENT_MACHINE_TYPE): same CPU family, dedicated
 # cores (not shared-core), so its verification times are stable and
-# representative of a modest client machine. Client -> coordinator ->
-# shards is gRPC. VMs have no external IPs; SSH goes through IAP and
+# representative of a modest client machine. For more throughput than one
+# small client can drive, N_CLIENTS > 1 adds load-client VMs of the same
+# type (kd-load-1...): the throughput sweep splits its concurrency over the
+# client and them and merges the results; each reports its CPU use, and a
+# step where a client is above 85% is flagged client-bound. Latency and
+# verification are measured on the client alone, with no other load.
+# Client -> coordinator -> shards is gRPC. VMs have no external IPs; SSH goes through IAP and
 # outbound traffic through Cloud NAT.
 #
 # Environment (defaults):
 #   PROJECT=aegon-507615  ZONE=us-central1-a  N_SHARDS=8  DICT=akd
 #   MACHINE_TYPE=n2-standard-16  SHARD_DISK_GB=500 (akd) / 100 (irondict) /
 #     Aegon: by HISTORY, see aegon_disk_gb (rocksdb: 250 up to 2^23 slots, 400 at 2^24, 750 at 2^25)
-#   CLIENT_MACHINE_TYPE=n2-standard-2  COORD_DISK_GB=50  CLIENT_DISK_GB=20
+#   CLIENT_MACHINE_TYPE=n2-standard-2  N_CLIENTS=1  COORD_DISK_GB=50
+#   CLIENT_DISK_GB=20
 #   MYSQL_BUFFER_POOL=36G (akd) / 4G (aegon)  RUN=run-<timestamp>
 #   IronDict, Aegon: SHARD_LOG_CAPACITY=23 (log2 slots per shard)
 #   IronDict: IRON_SEED=1
@@ -64,6 +72,7 @@ N_SHARDS="${N_SHARDS:-8}"
 DICT="${DICT:-akd}"
 MACHINE_TYPE="${MACHINE_TYPE:-n2-standard-16}"
 CLIENT_MACHINE_TYPE="${CLIENT_MACHINE_TYPE:-n2-standard-2}"
+N_CLIENTS="${N_CLIENTS:-1}"
 SHARD_LOG_CAPACITY="${SHARD_LOG_CAPACITY:-23}"
 IRON_SEED="${IRON_SEED:-1}"
 IVC="${IVC:-true}"
@@ -114,12 +123,15 @@ FW_SSH="${PREFIX}-ssh"
 FW_SHARD="${PREFIX}-shard"
 FW_CONTROL="${PREFIX}-control"
 FW_COORD="${PREFIX}-coordinator"
+FW_LOAD="${PREFIX}-load"
 SHARD_TAG="${PREFIX}-shard"
 COORD_TAG="${PREFIX}-coordinator"
 CLIENT_TAG="${PREFIX}-client"
+LOAD_TAG="${PREFIX}-load"
 SHARD_PORT=7000
 CONTROL_PORT=7100
 COORD_PORT=7500
+LOAD_PORT=7600
 MASK_PORT=50061
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 
@@ -129,10 +141,11 @@ die() { echo "error: $*" >&2; exit 1; }
 shard_name() { echo "${SHARD_TAG}-$1"; }
 coord_name() { echo "${COORD_TAG}"; }
 client_name() { echo "${CLIENT_TAG}"; }
+load_names() { local i; for ((i = 1; i < N_CLIENTS; i++)); do echo "${LOAD_TAG}-$i"; done; }
 history_store_args() {
   echo "--history-store $HISTORY --history-path \$HOME/aegon-history"
 }
-all_names() { for i in $(seq 0 $((N_SHARDS - 1))); do shard_name "$i"; done; coord_name; client_name; }
+all_names() { for i in $(seq 0 $((N_SHARDS - 1))); do shard_name "$i"; done; coord_name; client_name; load_names; }
 
 remote() { local vm="$1"; shift; gc compute ssh "$vm" --zone="$ZONE" --tunnel-through-iap --quiet --command="$*"; }
 copy_to() { local vm="$1"; shift; gc compute scp --zone="$ZONE" --tunnel-through-iap --quiet "$@" "$vm:"; }
@@ -161,6 +174,7 @@ local_masking_cmd() {
 
 [[ $((N_SHARDS & (N_SHARDS - 1))) -eq 0 && $N_SHARDS -gt 0 ]] || die "N_SHARDS must be a power of two"
 [[ "$DICT" == akd || "$DICT" == irondict || "$DICT" == aegon ]] || die "DICT must be akd, irondict or aegon"
+[[ "$N_CLIENTS" =~ ^[1-9][0-9]*$ ]] || die "N_CLIENTS must be at least 1"
 
 # Waits for the given background PIDs; fails if any of them failed.
 wait_all() {
@@ -205,21 +219,28 @@ cmd_up() {
     gc compute firewall-rules create "$FW_CONTROL" --network="$NETWORK" --allow="tcp:${CONTROL_PORT}" \
       --source-tags="$CLIENT_TAG" --target-tags="$SHARD_TAG" >/dev/null; }
   gc compute firewall-rules describe "$FW_COORD" >/dev/null 2>&1 || {
-    log "firewall: client -> coordinator on $COORD_PORT (Coordinator service)"
+    log "firewall: client, load clients -> coordinator on $COORD_PORT (Coordinator service)"
     gc compute firewall-rules create "$FW_COORD" --network="$NETWORK" --allow="tcp:${COORD_PORT}" \
-      --source-tags="$CLIENT_TAG" --target-tags="$COORD_TAG" >/dev/null; }
+      --source-tags="$CLIENT_TAG,$LOAD_TAG" --target-tags="$COORD_TAG" >/dev/null; }
+  gc compute firewall-rules describe "$FW_LOAD" >/dev/null 2>&1 || {
+    log "firewall: client -> load clients on $LOAD_PORT (load control)"
+    gc compute firewall-rules create "$FW_LOAD" --network="$NETWORK" --allow="tcp:${LOAD_PORT}" \
+      --source-tags="$CLIENT_TAG" --target-tags="$LOAD_TAG" >/dev/null; }
   local pids=()
   for i in $(seq 0 $((N_SHARDS - 1))); do
     create_vm "$(shard_name "$i")" "$SHARD_TAG" "$SHARD_DISK_GB" "$MACHINE_TYPE" & pids+=($!)
   done
   create_vm "$(coord_name)" "$COORD_TAG" "$COORD_DISK_GB" "$MACHINE_TYPE" & pids+=($!)
   create_vm "$(client_name)" "$CLIENT_TAG" "$CLIENT_DISK_GB" "$CLIENT_MACHINE_TYPE" & pids+=($!)
+  for vm in $(load_names); do
+    create_vm "$vm" "$LOAD_TAG" "$CLIENT_DISK_GB" "$CLIENT_MACHINE_TYPE" & pids+=($!)
+  done
   wait_all "${pids[@]}"
   log "waiting for SSH"
   for vm in $(all_names); do
     until remote "$vm" true >/dev/null 2>&1; do sleep 5; done
   done
-  log "up: $N_SHARDS shards + coordinator + client in $ZONE"
+  log "up: $N_SHARDS shards + coordinator + $N_CLIENTS client(s) in $ZONE"
 }
 
 cmd_deploy() {
@@ -238,7 +259,9 @@ cmd_deploy() {
     ) & pids+=($!)
   done
   ( set -e; copy_to "$(coord_name)" "$bin/kd_coordinator"; log "$(coord_name) deployed" ) & pids+=($!)
-  ( set -e; copy_to "$(client_name)" "$bin/kd_bench"; log "$(client_name) deployed" ) & pids+=($!)
+  for vm in $(client_name) $(load_names); do
+    ( set -e; copy_to "$vm" "$bin/kd_bench"; log "$vm deployed" ) & pids+=($!)
+  done
   if [[ "$DICT" == aegon ]]; then
     (cd "$REPO" && cargo build --release -p aegon --bin aegon_masking_server)
     for i in $(seq 0 $((N_SHARDS - 1))); do
@@ -352,6 +375,25 @@ cmd_run() {
     [[ -n "$pk" ]] || { echo "no slot VRF key in shard 0's log; run start first" >&2; exit 1; }
     extra="--ivc $IVC --slot-vrf-pk $pk --masking-controls $(control_addrs) $(kzh_k_arg)"
   fi
+  local loads=() pids=() vm
+  for vm in $(load_names); do
+    loads+=("$(internal_ip "$vm"):$LOAD_PORT")
+    remote "$vm" "
+      set -e
+      pkill -x kd_bench || true
+      sleep 1
+      rm -f load.log
+      ulimit -n \$(ulimit -Hn)
+      setsid nohup ./kd_bench --mode load --dict $DICT --coordinator $coord \
+        --load-listen 0.0.0.0:$LOAD_PORT > load.log 2>&1 < /dev/null &
+      for _ in \$(seq 1 60); do grep -q serving load.log && exit 0; sleep 1; done
+      cat load.log; exit 1" & pids+=($!)
+  done
+  [[ ${#pids[@]} -eq 0 ]] || wait_all "${pids[@]}"
+  if [[ ${#loads[@]} -gt 0 ]]; then
+    extra="$extra --load-clients $(IFS=,; echo "${loads[*]}")"
+    log "${#loads[@]} load client(s) up"
+  fi
   log "starting kd_bench ($RUN) against the coordinator of $N_SHARDS shards"
   # Only kd_bench itself goes to the background (a backgrounded `a && b`
   # list would keep this SSH session open until the benchmark ends).
@@ -378,7 +420,7 @@ cmd_progress() {
 }
 
 cmd_stop() {
-  remote "$(client_name)" "pkill -x kd_bench || true"
+  for vm in $(client_name) $(load_names); do remote "$vm" "pkill -x kd_bench || true"; done
   remote "$(coord_name)" "pkill -x kd_coordinator || true"
   for i in $(seq 0 $((N_SHARDS - 1))); do remote "$(shard_name "$i")" "pkill -x kd_shard_server || true; pkill -x aegon_masking_s || true" & done
   wait; log "stopped"
@@ -392,6 +434,9 @@ cmd_collect() {
   mkdir -p "$dest"
   gc compute scp --zone="$ZONE" --tunnel-through-iap --quiet "$(client_name):$RUN/*" "$dest/"
   gc compute scp --zone="$ZONE" --tunnel-through-iap --quiet "$(coord_name):coordinator.log" "$dest/coordinator.log" || true
+  for vm in $(load_names); do
+    gc compute scp --zone="$ZONE" --tunnel-through-iap --quiet "$vm:load.log" "$dest/$vm.log" || true
+  done
   for i in $(seq 0 $((N_SHARDS - 1))); do
     gc compute scp --zone="$ZONE" --tunnel-through-iap --quiet "$(shard_name "$i"):shard.log" "$dest/shard$i.log" || true
     if [[ "$DICT" == akd || ( "$DICT" == aegon && "$HISTORY" == mysql ) ]]; then
@@ -417,7 +462,7 @@ cmd_down() {
   local vms; vms="$(leftover_vms)"
   # shellcheck disable=SC2086
   [[ -z "$vms" ]] || gc compute instances delete $vms --zone="$ZONE" --quiet
-  for fw in "$FW_SSH" "$FW_SHARD" "$FW_CONTROL" "$FW_COORD"; do
+  for fw in "$FW_SSH" "$FW_SHARD" "$FW_CONTROL" "$FW_COORD" "$FW_LOAD"; do
     gc compute firewall-rules delete "$fw" --quiet 2>/dev/null || true
   done
   gc compute routers nats delete "$NAT" --router="$ROUTER" --region="$REGION" --quiet 2>/dev/null || true
@@ -440,5 +485,5 @@ case "${1:-}" in
   collect) cmd_collect ;;
   status) cmd_status ;;
   down) cmd_down ;;
-  *) sed -n '2,56p' "$0"; exit 1 ;;
+  *) sed -n '2,64p' "$0"; exit 1 ;;
 esac
