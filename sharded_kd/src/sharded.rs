@@ -740,18 +740,26 @@ impl<S: VkdScheme, R: ShardRouter, V: VectorCommitment> ShardedAuditor<S, R, V> 
             return Err(VkdError::verify("wrong number of inner audit proofs"));
         }
         // Every shard advances exactly one epoch per global epoch.
-        let mut states = self.states.clone();
-        for (j, p) in proof.inner.iter().enumerate() {
-            let (old, new) = (&self.commitments[j], &proof.commitments[j]);
+        for (j, (old, new)) in self.commitments.iter().zip(&proof.commitments).enumerate() {
             if S::commitment_epoch(new) != S::commitment_epoch(old) + 1 {
                 return Err(VkdError::verify(format!(
                     "shard {j} did not advance exactly one epoch"
                 )));
             }
-            S::verify_audit(&self.params.inner, &mut states[j], old, new, p)
-                .await
-                .map_err(|e| VkdError::verify(format!("shard {j}: {e}")))?;
         }
+        // All shards' transitions in one call, so a scheme can check them
+        // together (`VkdScheme::verify_audits`; the default goes one by one
+        // and names the failing shard as "transition j").
+        let mut states = self.states.clone();
+        let items = states
+            .iter_mut()
+            .zip(self.commitments.iter().zip(&proof.commitments))
+            .zip(&proof.inner)
+            .map(|((st, (old, new)), p)| (st, old, new, p))
+            .collect();
+        S::verify_audits(&self.params.inner, items)
+            .await
+            .map_err(|e| VkdError::verify(format!("shards: {e}")))?;
         self.epoch = next.epoch;
         self.commitments = proof.commitments.clone();
         self.states = states;
