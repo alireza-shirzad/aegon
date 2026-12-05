@@ -52,7 +52,8 @@
 # Environment (defaults):
 #   PROJECT=aegon-507615  ZONE=us-central1-a  N_SHARDS=8  DICT=akd
 #   MACHINE_TYPE=n2-standard-16  SHARD_DISK_GB=500 (akd) / 100 (irondict) /
-#     Aegon: by HISTORY, see aegon_disk_gb (rocksdb: 250 up to 2^23 slots, 400 at 2^24, 750 at 2^25)
+#     Aegon: by HISTORY, see aegon_disk_gb (mysql: 500 up to 2^25 slots, as AKD;
+#     rocksdb: 250 up to 2^23, 400 at 2^24, 750 at 2^25)
 #   CLIENT_ZONE=us-east1-b  CLIENT_MACHINE_TYPE=n2-highmem-2  N_LOAD=4
 #   LOAD_MACHINE_TYPE=n2-standard-2  COORD_DISK_GB=50
 #   CLIENT_DISK_GB=20
@@ -61,9 +62,11 @@
 #   IronDict: IRON_SEED=1
 #   Aegon: IVC=true (one IVC per shard)  KZH_K=<preset>
 #          MASKING=local|none  MASKING_PRODUCERS=4
-#          HISTORY=rocksdb|mysql|file|memory (the one database each shard
-#          keeps history records in; rocksdb: ~/aegon-history on the shard's
-#          disk; mysql: a MySQL on the shard, as AKD's; file: ~/aegon-history)
+#          HISTORY=mysql|rocksdb|file|memory (the one database each shard
+#          keeps history records in; mysql: a MySQL on the shard, as AKD's;
+#          rocksdb: ~/aegon-history on the shard's disk; file:
+#          ~/aegon-history). Default mysql, the same database and disk as AKD
+#          for the comparison (kd_shard_server's own default is rocksdb)
 #          HISTORY_CHANGES=5 (changes each shard keeps per label: the
 #          deepest Aegon history query)
 #   History workload (all three): HISTORY_UPDATES=9 value changes per sampled
@@ -95,7 +98,7 @@ IVC="${IVC:-true}"
 KZH_K="${KZH_K:-}"
 MASKING="${MASKING:-local}"
 MASKING_PRODUCERS="${MASKING_PRODUCERS:-4}"
-HISTORY="${HISTORY:-rocksdb}"
+HISTORY="${HISTORY:-mysql}"
 HISTORY_CHANGES="${HISTORY_CHANGES:-5}"
 HISTORY_UPDATES="${HISTORY_UPDATES:-9}"
 HISTORY_WINDOW="${HISTORY_WINDOW:-1}"
@@ -105,19 +108,20 @@ case "$DICT" in
 esac
 HISTORY_DEPTHS="${HISTORY_DEPTHS:-$default_depths}"
 # Aegon keeps every label's history record on the shard's disk: measured
-# 117 GB of records at 90% of 2^23 slots (about 15.5 KB per label, 21 KB near
-# full), 4x that at 2^25. On disk a record takes about 1.0x its size in a
-# file, 1.15-1.3x in RocksDB (blob files, plus write-ahead log and replaced
-# records awaiting garbage collection) and 1.65-1.9x in MySQL (a 20 KB record
-# fills two 16 KB pages). Sizes in GB up to 2^23 / at 2^24 / at 2^25,
-# doubling per bit beyond.
+# 82 GiB per shard in RocksDB at 90% of 2^25 slots (about 11.4 KiB per label,
+# 2026-12-05). On disk a record takes about 1.0x its size in a file,
+# 1.15-1.3x in RocksDB (blob files, plus write-ahead log and replaced records
+# awaiting garbage collection) and 1.65-1.9x in MySQL (a record spans 16 KB
+# pages), so about 160 GB in MySQL at 2^25. MySQL gets AKD's 500 GB: pd-ssd
+# IOPS grow with size, so both databases get the same disk. Sizes in GB up
+# to 2^23 / at 2^24 / at 2^25, doubling per bit beyond.
 aegon_disk_gb() {
   local l=$SHARD_LOG_CAPACITY sizes
   case "$HISTORY" in
     memory) echo 100; return ;;
     file) sizes=(200 350 600) ;;
     rocksdb) sizes=(250 400 750) ;;
-    mysql) sizes=(350 600 1100) ;;
+    mysql) sizes=(500 500 500) ;;
     *) die "HISTORY must be rocksdb, mysql, file or memory" ;;
   esac
   if (( l <= 23 )); then echo "${sizes[0]}"
@@ -517,5 +521,5 @@ case "${1:-}" in
   collect) cmd_collect ;;
   status) cmd_status ;;
   down) cmd_down ;;
-  *) sed -n '2,78p' "$0"; exit 1 ;;
+  *) sed -n '2,81p' "$0"; exit 1 ;;
 esac
