@@ -107,8 +107,8 @@ pub async fn akd_vrf_public_key() -> Vec<u8> {
 }
 
 /// Bytes the MySQL database `m.mysql_db` occupies (data and indexes), from
-/// `information_schema`, which InnoDB updates periodically rather than on
-/// every write. `None` if MySQL cannot be queried.
+/// `information_schema` after refreshing each table's statistics. `None`
+/// if MySQL cannot be queried. Call between measured phases only.
 pub async fn mysql_db_bytes(m: &MySqlArgs) -> Option<u64> {
     use mysql_async::prelude::Queryable;
     let opts = mysql_async::OptsBuilder::default()
@@ -117,6 +117,24 @@ pub async fn mysql_db_bytes(m: &MySqlArgs) -> Option<u64> {
         .user(Some(m.mysql_user.clone()))
         .pass(Some(m.mysql_password.clone()));
     let mut conn = mysql_async::Conn::new(opts).await.ok()?;
+    // InnoDB updates page counts in the background and information_schema
+    // caches them (a day by default): refresh every table (ANALYZE samples
+    // a few pages) and read uncached, as `MySqlHistoryStore` does.
+    let tables: Vec<String> = conn
+        .exec(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = ?",
+            (m.mysql_db.clone(),),
+        )
+        .await
+        .ok()?;
+    for t in &tables {
+        conn.query_drop(format!("ANALYZE TABLE `{}`.`{t}`", m.mysql_db))
+            .await
+            .ok()?;
+    }
+    conn.query_drop("SET SESSION information_schema_stats_expiry = 0")
+        .await
+        .ok()?;
     let bytes: Option<u64> = conn
         .exec_first(
             "SELECT CAST(COALESCE(SUM(data_length + index_length), 0) AS UNSIGNED) \

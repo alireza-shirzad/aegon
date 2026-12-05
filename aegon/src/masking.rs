@@ -180,6 +180,41 @@ where
     srs_id: String,
     /// Packages built and the time spent building them.
     built: Arc<(AtomicU64, AtomicU64)>,
+    /// Packages served, how many of them had to be waited for, and the
+    /// total wait (ns).
+    served: Arc<[AtomicU64; 3]>,
+}
+
+/// A masking server's counters ([`MaskingClient::stats`]): packages built
+/// and the time spent building them (summed over producers), packages
+/// served, and how many of those were not ready when asked for, with the
+/// total time spent waiting for them. Waits mean the producers are not
+/// keeping up with demand.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MaskingServerStats {
+    /// Packages built so far.
+    pub packages_built: u64,
+    /// Time spent building them (ns, summed over producers).
+    pub build_ns: u64,
+    /// Packages handed out.
+    pub packages_served: u64,
+    /// Of those, packages that were not ready when asked for.
+    pub packages_waited: u64,
+    /// Total time spent waiting for them (ns).
+    pub wait_ns: u64,
+}
+
+impl std::ops::Add for MaskingServerStats {
+    type Output = Self;
+    fn add(self, o: Self) -> Self {
+        Self {
+            packages_built: self.packages_built + o.packages_built,
+            build_ns: self.build_ns + o.build_ns,
+            packages_served: self.packages_served + o.packages_served,
+            packages_waited: self.packages_waited + o.packages_waited,
+            wait_ns: self.wait_ns + o.wait_ns,
+        }
+    }
 }
 
 impl<E, P> MaskingServer<E, P>
@@ -250,6 +285,7 @@ where
             num_vars: num_vars as u32,
             srs_id,
             built,
+            served: Arc::new(Default::default()),
         }
     }
 
@@ -291,12 +327,22 @@ where
         let pkgs = {
             let mut rx = self.rx.lock().await;
             let mut pkgs = Vec::with_capacity(count as usize);
+            let closed = || Status::unavailable("masking queue closed");
             for _ in 0..count {
-                pkgs.push(
-                    rx.recv()
-                        .await
-                        .ok_or_else(|| Status::unavailable("masking queue closed"))?,
-                );
+                let pkg = match rx.try_recv() {
+                    Ok(p) => p,
+                    Err(mpsc::error::TryRecvError::Empty) => {
+                        // Not built yet: the producers are behind.
+                        let t = std::time::Instant::now();
+                        let p = rx.recv().await.ok_or_else(closed)?;
+                        self.served[1].fetch_add(1, Ordering::Relaxed);
+                        self.served[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        p
+                    }
+                    Err(mpsc::error::TryRecvError::Disconnected) => return Err(closed()),
+                };
+                self.served[0].fetch_add(1, Ordering::Relaxed);
+                pkgs.push(pkg);
             }
             pkgs
         };
@@ -324,6 +370,9 @@ where
             srs_id: self.srs_id.clone(),
             packages_built: self.built.0.load(Ordering::Relaxed),
             build_ns: self.built.1.load(Ordering::Relaxed),
+            packages_served: self.served[0].load(Ordering::Relaxed),
+            packages_waited: self.served[1].load(Ordering::Relaxed),
+            wait_ns: self.served[2].load(Ordering::Relaxed),
         }))
     }
 }
@@ -546,9 +595,8 @@ where
         Ok((info.num_vars as usize, info.srs_id))
     }
 
-    /// The server's packages built so far and the total time spent
-    /// building them (ns).
-    pub fn build_stats(&self) -> Result<(u64, u64), AegonError> {
+    /// The server's counters ([`MaskingServerStats`]).
+    pub fn stats(&self) -> Result<MaskingServerStats, AegonError> {
         let (resp, rx) = std::sync::mpsc::sync_channel(1);
         self.tx
             .send(ClientRequest::Info { resp })
@@ -556,7 +604,13 @@ where
         let info = rx
             .recv()
             .map_err(|_| AegonError::Config("masking response channel dropped".into()))??;
-        Ok((info.packages_built, info.build_ns))
+        Ok(MaskingServerStats {
+            packages_built: info.packages_built,
+            build_ns: info.build_ns,
+            packages_served: info.packages_served,
+            packages_waited: info.packages_waited,
+            wait_ns: info.wait_ns,
+        })
     }
 }
 
@@ -750,16 +804,15 @@ where
         }
     }
 
-    /// Packages built by the attached masking servers and their total build
-    /// time (ns), summed over members that answer. Blocks on one request
-    /// per member; call between measurements.
-    pub fn member_build_stats(&self) -> (u64, u64) {
+    /// The attached masking servers' counters, summed over members that
+    /// answer. Blocks on one request per member; call between measurements.
+    pub fn member_stats(&self) -> MaskingServerStats {
         let members: Vec<Arc<Member<E, P>>> =
             self.members.read().expect("masking set poisoned").clone();
         members
             .iter()
-            .filter_map(|m| m.client.build_stats().ok())
-            .fold((0, 0), |(n, ns), (a, b)| (n + a, ns + b))
+            .filter_map(|m| m.client.stats().ok())
+            .fold(MaskingServerStats::default(), |a, b| a + b)
     }
 
     /// One package: from the next member that answers, else inline.

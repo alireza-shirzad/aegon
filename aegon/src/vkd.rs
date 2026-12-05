@@ -879,17 +879,22 @@ where
         ];
         if let Some(set) = self.masking.clone() {
             let m = set.stats();
-            let (built, build_ns) = tokio::task::spawn_blocking(move || set.member_build_stats())
+            let s = tokio::task::spawn_blocking(move || set.member_stats())
                 .await
-                .unwrap_or((0, 0));
+                .unwrap_or_default();
             out.extend([
                 ("masking.remote_packages".to_string(), m.remote),
                 ("masking.remote_fetch_ns".into(), m.remote_fetch_ns),
                 ("masking.remote_bytes".into(), m.remote_bytes),
                 ("masking.inline_packages".into(), m.inline),
                 ("masking.inline_ns".into(), m.inline_ns),
-                ("masking.servers_packages_built".into(), built),
-                ("masking.servers_build_ns".into(), build_ns),
+                ("masking.servers_packages_built".into(), s.packages_built),
+                ("masking.servers_build_ns".into(), s.build_ns),
+                // Packages that were not ready when asked for: the
+                // servers' producers did not keep up.
+                ("masking.servers_packages_served".into(), s.packages_served),
+                ("masking.servers_packages_waited".into(), s.packages_waited),
+                ("masking.servers_wait_ns".into(), s.wait_ns),
             ]);
         }
         out

@@ -43,6 +43,12 @@ message InfoResponse {
   // building them (nanoseconds, summed over producers).
   uint64 packages_built = 3;
   uint64 build_ns = 4;
+  // Packages handed out so far; of those, how many were not ready when
+  // asked for (the queue was empty), and the total time spent waiting for
+  // them (nanoseconds). Waiting means the producers are not keeping up.
+  uint64 packages_served = 5;
+  uint64 packages_waited = 6;
+  uint64 wait_ns = 7;
 }
 
 // Hosted by a dictionary server: attach and detach masking servers at
