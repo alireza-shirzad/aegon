@@ -1,0 +1,119 @@
+// The coordinator of a sharded key directory, as served by
+// `sharded_kd::coordinator`: it routes labels, fans publishes out to the
+// shards, keeps the vector commitment over their commitments, and answers
+// clients and auditors.
+//
+// Generic over the directory: proofs, commitments and query parameters are
+// the `Wire` encodings of `sharded_kd`'s types, as bytes. Errors are gRPC
+// statuses.
+syntax = "proto3";
+
+package sharded_kd.coordinator;
+
+service Coordinator {
+  // The shard count, for clients building their verification parameters.
+  rpc Info(Empty) returns (InfoReply);
+  // A top commitment (the bulletin-board entry) of an epoch, or the latest.
+  rpc Top(EpochRequest) returns (TopReply);
+  // Every shard's commitment at an epoch, or the latest.
+  rpc Commitments(EpochRequest) returns (CommitmentsReply);
+  // The shard a label lives in.
+  rpc Route(LabelRequest) returns (RouteReply);
+  // Publishes one global epoch.
+  rpc Publish(PublishRequest) returns (PublishReply);
+  rpc Lookup(LabelRequest) returns (ProofReply);
+  rpc History(HistoryRequest) returns (ProofReply);
+  // For directories that support it: the label's shard, fast-forwarded to
+  // the current epoch.
+  rpc FastForward(LabelRequest) returns (ProofReply);
+  // Proof that the epoch after `prev_epoch` follows from it.
+  rpc Audit(AuditRequest) returns (AuditReply);
+  // The coordinator's statistics, then every shard's.
+  rpc Stats(Empty) returns (StatsReply);
+}
+
+message Empty {}
+
+message InfoReply { uint32 log_n_shards = 1; }
+
+message EpochRequest {
+  // The latest epoch (`epoch` is ignored).
+  bool latest = 1;
+  uint64 epoch = 2;
+}
+
+message TopReply {
+  // False if the epoch has not been published.
+  bool found = 1;
+  uint64 epoch = 2;
+  bytes digest = 3;
+}
+
+message CommitmentsReply {
+  bool found = 1;
+  // By shard; each the scheme's commitment, `Wire`-encoded.
+  repeated bytes commitments = 2;
+}
+
+message LabelRequest { bytes label = 1; }
+message RouteReply { uint32 shard = 1; }
+
+message Update {
+  bytes label = 1;
+  bytes value = 2;
+}
+
+message PublishRequest { repeated Update updates = 1; }
+
+message PublishReply {
+  uint64 epoch = 1;
+  bytes digest = 2;
+  // The coordinator's timing of the publish (`sharded_kd::PublishReport`).
+  uint64 route_ns = 3;
+  repeated uint64 shard_ns = 4;
+  uint64 vc_ns = 5;
+  uint64 total_ns = 6;
+  // Coordinator-shard traffic of the publish, as gRPC messages.
+  uint64 to_shards_bytes = 7;
+  uint64 from_shards_bytes = 8;
+}
+
+message HistoryRequest {
+  bytes label = 1;
+  // The scheme's `HistoryParams`, `Wire`-encoded.
+  bytes params = 2;
+}
+
+message Stat {
+  string name = 1;
+  uint64 value = 2;
+}
+
+message ProofReply {
+  // The sharded proof, `Wire`-encoded.
+  bytes proof = 1;
+  // Time the coordinator spent answering (the shard's included).
+  uint64 coordinator_ns = 2;
+  // The label's shard, the time it spent computing its part, and that time
+  // by part.
+  uint32 shard = 3;
+  uint64 shard_server_ns = 4;
+  repeated Stat breakdown = 5;
+}
+
+message AuditRequest { uint64 prev_epoch = 1; }
+
+message AuditReply {
+  bytes proof = 1;
+  uint64 coordinator_ns = 2;
+  // Each shard's time proving its part, by shard.
+  repeated uint64 shard_server_ns = 3;
+}
+
+message ShardStats { repeated Stat stats = 1; }
+
+message StatsReply {
+  // The coordinator process's memory since the previous stats request.
+  repeated Stat coordinator = 1;
+  repeated ShardStats shards = 2;
+}

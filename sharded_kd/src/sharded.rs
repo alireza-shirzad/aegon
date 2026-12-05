@@ -190,7 +190,6 @@ pub struct ShardedDirectory<D: VkdServer, R: ShardRouter, V: VectorCommitment> {
     router: Arc<R>,
     vc: V,
     log_n: u32,
-    params: ShardedParams<D::Scheme, R, V>,
     state: RwLock<State<D::Scheme, V>>,
 }
 
@@ -214,18 +213,11 @@ impl<D: VkdServer, R: ShardRouter, V: VectorCommitment> ShardedDirectory<D, R, V
             .iter()
             .map(|c| BTreeMap::from([(D::Scheme::commitment_epoch(c), 0u64)]))
             .collect();
-        let params = ShardedParams {
-            inner: shards[0].public_params(),
-            router_pk: router.public_key(),
-            vc: vc.clone(),
-            log_n_shards: log_n,
-        };
         Ok(Self {
             shards: shards.into_iter().map(Arc::new).collect(),
             router: Arc::new(router),
             vc,
             log_n,
-            params,
             state: RwLock::new(State {
                 epochs: vec![EpochState {
                     commitments,
@@ -237,9 +229,15 @@ impl<D: VkdServer, R: ShardRouter, V: VectorCommitment> ShardedDirectory<D, R, V
         })
     }
 
-    /// Verification parameters for clients and auditors.
+    /// Verification parameters for clients and auditors (the inner
+    /// scheme's from the first shard).
     pub fn params(&self) -> ShardedParams<D::Scheme, R, V> {
-        self.params.clone()
+        ShardedParams {
+            inner: self.shards[0].public_params(),
+            router_pk: self.router.public_key(),
+            vc: self.vc.clone(),
+            log_n_shards: self.log_n,
+        }
     }
 
     /// Number of shards.

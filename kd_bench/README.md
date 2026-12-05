@@ -15,9 +15,17 @@ MySQL storage as in WhatsApp's deployment, and IronDict sharded the same way.
   last epoch, publish latency at several batch sizes, and a lookup throughput
   sweep over concurrency.
   - `--mode unsharded`: one AKD in this process over MySQL (the original baseline).
-  - `--mode sharded --dict akd|irondict --shards host:port,...`: `sharded_kd`
-    over remote shards; this process is the coordinator and the client.
-    IronDict's client derives the shards' SRS from the same `--iron-seed`.
+  - `--mode sharded --dict akd|irondict|aegon --coordinator host:port
+    --n-shards N`: the client. It drives a `kd_coordinator` over gRPC and
+    verifies every proof, as clients and auditors would. It builds its
+    verification parameters from public information: AKD's VRF key,
+    IronDict's SRS from the same `--iron-seed`, and Aegon's SRS and slot-VRF
+    key (`--slot-vrf-pk`).
+- `kd_coordinator`: the coordinator on its own machine, a
+  `sharded_kd::ShardedDirectory` over the shards (`--shards host:port,...`)
+  served over gRPC (`sharded_kd::coordinator`). It routes labels, fans
+  publishes out, keeps the vector commitment and assembles sharded proofs.
+  It never verifies, so it loads no SRS.
 
 Labels are immutable: a label is never renamed, deleted or re-registered;
 only its value changes. Every directory gets the same workload. Before each
@@ -136,10 +144,15 @@ separately, to time them.
 Legacy fields keep their original meaning: `client_lookup_*_ns` is the
 server call only, and `audit_invariance_ns` is audit-proof *generation*.
 
-In sharded mode, `server_lookup_*_ns` is what the coordinator observes
-(routing, the shard's proving, and the coordinator-shard round trip), and
-`audit_invariance_ns` is the slowest shard's proving time (shards prove in
-parallel); `server_fetch_ns` adds collecting the proofs over the network.
+In sharded mode, `server_lookup_*_ns` is what the client observes (the
+client-coordinator round trip included). `coordinator_*_ns` is the
+coordinator's time to answer (routing, the VC opening, and the
+coordinator-shard round trip), and `shard_server_*_ns` is the shard's
+proving alone. Each comes back with its own reply, so the split is exact
+under concurrency. `audit_invariance_ns` is the slowest shard's proving
+time (shards prove in parallel); `server_fetch_ns` adds collecting the
+proofs over the network. The memory entries per phase are `shards`,
+`coordinator` and `client`.
 `*_lookup_*_bytes` are what the client receives (sharded: including the
 sharding overhead and framing); `akd_*_proof_bytes` are the bare AKD proofs
 (bincode), comparable across modes.
@@ -157,7 +170,8 @@ docker run -d --name kdb-mysql -p 127.0.0.1:3307:3306 -e MYSQL_ROOT_PASSWORD=exa
 cargo build --release -p kd_bench
 target/release/kd_shard_server --listen 127.0.0.1:7001 --mysql-port 3307 --mysql-db akd_s1 --reset &
 target/release/kd_shard_server --listen 127.0.0.1:7002 --mysql-port 3307 --mysql-db akd_s2 --reset &
-target/release/kd_bench --mode sharded --shards 127.0.0.1:7001,127.0.0.1:7002 \
+target/release/kd_coordinator --listen 127.0.0.1:7500 --shards 127.0.0.1:7001,127.0.0.1:7002 &
+target/release/kd_bench --mode sharded --coordinator 127.0.0.1:7500 --n-shards 2 \
   --true-log-capacity 14 --fill-percents 1,10 --publish-batch-size 512 --output out.json
 ```
 

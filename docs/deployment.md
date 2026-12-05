@@ -119,6 +119,7 @@ Every connection between machines is gRPC (HTTP/2):
 
 | Link | Service |
 | :-- | :-- |
+| client / auditor → coordinator | `Coordinator` (`sharded_kd/proto/coordinator.proto`): top commitments, shard commitments, route, publish, lookup, history, fast-forward, audit, stats |
 | coordinator → shard | `Shard` (`sharded_kd/proto/shard.proto`): commitment, publish, lookup, history, audit, fast-forward, stats |
 | shard → masking server | `MaskingService` (`aegon/proto/masking.proto`) |
 | masking server / operator → shard | `MaskingControl`: attach, detach, list |
@@ -136,9 +137,11 @@ for shards in one rack or in different data centers:
 - HTTP/2 keepalives every 30 s, so idle connections survive NATs and load
   balancers; a 10 s connect timeout; messages up to 4 GiB.
 - Optional TLS on every server (`--tls-cert`, `--tls-key` on
-  `kd_shard_server` and `aegon_masking_server`; the shard's masking-control
-  service uses the same certificate). Clients trust a CA with
-  `kd_bench --shard-tls-ca` (and `--shard-tls-domain`), and
+  `kd_shard_server`, `kd_coordinator` and `aegon_masking_server`; the
+  shard's masking-control service uses the same certificate). Clients trust
+  a CA with `kd_bench --coordinator-tls-ca` (and
+  `--coordinator-tls-domain`), `kd_coordinator --shard-tls-ca` (and
+  `--shard-tls-domain`), and
   `--tls-ca` on `kd_shard_server`, `aegon_masking_server` and
   `aegon_masking_ctl` for `https://` masking endpoints; without a CA,
   `https://` endpoints are checked against the system's roots.

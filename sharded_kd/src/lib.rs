@@ -31,12 +31,18 @@
 //!   its genesis ([`ShardedDirectory::fast_forward_prove`],
 //!   [`ShardedParams::fast_forward_verify`]).
 //!
+//! Shards and the coordinator can each run on their own machine, over gRPC:
+//! [`remote`] serves a shard and is the coordinator's client of it;
+//! [`coordinator`] serves the coordinator and is the client's and
+//! auditor's client of it.
+//!
 //! The directory interface is the [`vkd`] crate: a directory implements
 //! [`VkdServer`] and [`VkdScheme`] in its own crate, and this crate shards any
 //! such directory without knowing which it is.
 
 #![deny(missing_docs)]
 
+pub mod coordinator;
 pub mod memwatch;
 pub mod remote;
 pub mod router;

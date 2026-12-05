@@ -37,6 +37,7 @@ own crate; this crate knows none of them.
 | `vc` | `VectorCommitment`; `MerkleVc` (SHA-256) |
 | `sharded` | `ShardedDirectory`, `ShardedParams` (client verifiers), `ShardedAuditor` |
 | `remote` | `serve` any `VkdServer` over gRPC (`proto/shard.proto`, optional TLS); `RemoteShard` client |
+| `coordinator` | `serve` a `ShardedDirectory` over `RemoteShard`s over gRPC (`proto/coordinator.proto`); `RemoteCoordinator` client for clients and auditors |
 | `toy` | a naive directory for testing the transform |
 
 Directories that implement `vkd`:

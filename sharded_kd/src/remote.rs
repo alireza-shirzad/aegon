@@ -54,7 +54,7 @@ use pb::shard_server::{Shard, ShardServer};
 
 /// The largest message either side accepts: gRPC's own limit (a 32-bit
 /// length). An AKD audit proof for a large epoch can reach hundreds of MB.
-const MAX_MSG_BYTES: usize = u32::MAX as usize;
+pub(crate) const MAX_MSG_BYTES: usize = u32::MAX as usize;
 const CONNECTION_WINDOW: u32 = 64 << 20;
 const STREAM_WINDOW: u32 = 16 << 20;
 const MAX_STREAMS: u32 = 4096;
@@ -62,9 +62,97 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const KEEPALIVE: Duration = Duration::from_secs(30);
 /// gRPC's per-message prefix (compression flag and length).
 const GRPC_PREFIX: u64 = 5;
+/// HTTP/2 connections per client: enough to spread decoding over the
+/// server's connection tasks, few enough to stay cheap.
+pub(crate) const MAX_CHANNELS: usize = 8;
 
-fn io_err(e: impl std::fmt::Display) -> std::io::Error {
+pub(crate) fn io_err(e: impl std::fmt::Display) -> std::io::Error {
     std::io::Error::other(e.to_string())
+}
+
+/// A tuned endpoint for `addr` (`host:port`, or a URL), over TLS if `tls`
+/// is given.
+pub(crate) fn endpoint(
+    addr: &str,
+    tls: Option<ClientTlsConfig>,
+) -> std::result::Result<Endpoint, String> {
+    let url = if addr.contains("://") {
+        addr.to_string()
+    } else if tls.is_some() {
+        format!("https://{addr}")
+    } else {
+        format!("http://{addr}")
+    };
+    let mut endpoint = Endpoint::from_shared(url)
+        .map_err(|e| e.to_string())?
+        .initial_connection_window_size(CONNECTION_WINDOW)
+        .initial_stream_window_size(STREAM_WINDOW)
+        .connect_timeout(CONNECT_TIMEOUT)
+        .tcp_nodelay(true)
+        .http2_keep_alive_interval(KEEPALIVE)
+        .keep_alive_while_idle(true);
+    if let Some(tls) = tls {
+        endpoint = endpoint.tls_config(tls).map_err(|e| e.to_string())?;
+    }
+    Ok(endpoint)
+}
+
+/// A tuned server, over TLS if `tls` is given.
+pub(crate) fn server(tls: Option<ServerTlsConfig>) -> std::io::Result<Server> {
+    let mut server = Server::builder()
+        .initial_connection_window_size(CONNECTION_WINDOW)
+        .initial_stream_window_size(STREAM_WINDOW)
+        .max_concurrent_streams(MAX_STREAMS);
+    if let Some(tls) = tls {
+        server = server.tls_config(tls).map_err(io_err)?;
+    }
+    Ok(server)
+}
+
+/// The connections `listener` accepts, with Nagle off. Accept errors (e.g. a
+/// connection reset during the handshake, or running out of file
+/// descriptors) are logged and skipped.
+pub(crate) fn incoming(
+    listener: TcpListener,
+    who: &'static str,
+) -> impl tokio_stream::Stream<Item = std::io::Result<tokio::net::TcpStream>> {
+    tokio_stream::wrappers::TcpListenerStream::new(listener).filter_map(move |s| {
+        match s.and_then(|s| s.set_nodelay(true).map(|()| s)) {
+            Ok(s) => Some(Ok(s)),
+            Err(e) => {
+                eprintln!("{who}: accept failed: {e}");
+                None
+            }
+        }
+    })
+}
+
+/// What a shard reported about one request: the time it spent computing
+/// the reply, and that time by part (lookup, history, fast-forward).
+#[derive(Clone, Debug, Default)]
+pub struct ShardReply {
+    /// Server compute time.
+    pub server_ns: u64,
+    /// The directory's per-part server times.
+    pub breakdown: Vec<(String, u64)>,
+}
+
+tokio::task_local! {
+    static TRACE: std::cell::RefCell<Option<ShardReply>>;
+}
+
+/// Runs `f` and returns what the last [`RemoteShard`] request made within
+/// it, on the same task, reported. Unlike
+/// [`VkdServer::last_server_ns`], correct when many requests run at once
+/// (a coordinator serving concurrent lookups). Requests `f` spawns onto
+/// other tasks are not seen.
+pub async fn traced<F: Future>(f: F) -> (F::Output, Option<ShardReply>) {
+    TRACE
+        .scope(std::cell::RefCell::new(None), async {
+            let out = f.await;
+            (out, TRACE.with(|t| t.borrow_mut().take()))
+        })
+        .await
 }
 
 /// Server TLS from a PEM certificate chain and its private key.
@@ -251,28 +339,12 @@ async fn serve_with<H: Handler>(
     tls: Option<ServerTlsConfig>,
 ) -> std::io::Result<()> {
     crate::memwatch::start();
-    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener).filter_map(|s| match s
-        .and_then(|s| s.set_nodelay(true).map(|()| s))
-    {
-        Ok(s) => Some(Ok::<_, std::io::Error>(s)),
-        Err(e) => {
-            eprintln!("shard: accept failed: {e}");
-            None
-        }
-    });
-    let mut server = Server::builder()
-        .initial_connection_window_size(CONNECTION_WINDOW)
-        .initial_stream_window_size(STREAM_WINDOW)
-        .max_concurrent_streams(MAX_STREAMS);
-    if let Some(tls) = tls {
-        server = server.tls_config(tls).map_err(io_err)?;
-    }
     let service = ShardServer::new(Service(Arc::new(handler)))
         .max_decoding_message_size(MAX_MSG_BYTES)
         .max_encoding_message_size(MAX_MSG_BYTES);
-    server
+    server(tls)?
         .add_service(service)
-        .serve_with_incoming(incoming)
+        .serve_with_incoming(incoming(listener, "shard"))
         .await
         .map_err(io_err)
 }
@@ -288,7 +360,8 @@ async fn serve_with<H: Handler>(
 /// progress rather than by failing a request.
 pub struct RemoteShard<S: VkdScheme> {
     addr: String,
-    pp: S::PublicParams,
+    /// `None` for a coordinator's client, which never verifies.
+    pp: Option<S::PublicParams>,
     clients: Vec<ShardClient<Channel>>,
     next: AtomicUsize,
     permits: Semaphore,
@@ -298,10 +371,6 @@ pub struct RemoteShard<S: VkdScheme> {
     bytes_sent: AtomicU64,
     bytes_received: AtomicU64,
 }
-
-/// HTTP/2 connections per shard: enough to spread decoding over the
-/// server's connection tasks, few enough to stay cheap.
-const MAX_CHANNELS: usize = 8;
 
 impl<S: VkdScheme> RemoteShard<S> {
     /// A plaintext client for the shard at `addr` (`host:port`, or a URL),
@@ -323,26 +392,31 @@ impl<S: VkdScheme> RemoteShard<S> {
         max_conns: usize,
         tls: Option<ClientTlsConfig>,
     ) -> Result<Self> {
+        Self::open(addr, Some(pp), max_conns, tls).await
+    }
+
+    /// A client for a coordinator, which forwards requests and assembles
+    /// proofs but never verifies, so needs no public parameters (for Aegon,
+    /// an SRS and IVC setup). Its [`VkdServer::public_params`] panics, and
+    /// so does [`ShardedDirectory::params`](crate::ShardedDirectory::params)
+    /// over it.
+    pub async fn connect_unverified(
+        addr: impl ToString,
+        max_conns: usize,
+        tls: Option<ClientTlsConfig>,
+    ) -> Result<Self> {
+        Self::open(addr, None, max_conns, tls).await
+    }
+
+    async fn open(
+        addr: impl ToString,
+        pp: Option<S::PublicParams>,
+        max_conns: usize,
+        tls: Option<ClientTlsConfig>,
+    ) -> Result<Self> {
         let addr = addr.to_string();
         let err = |e: &dyn std::fmt::Display| VkdError::Directory(format!("shard {addr}: {e}"));
-        let url = if addr.contains("://") {
-            addr.clone()
-        } else if tls.is_some() {
-            format!("https://{addr}")
-        } else {
-            format!("http://{addr}")
-        };
-        let mut endpoint = Endpoint::from_shared(url)
-            .map_err(|e| err(&e))?
-            .initial_connection_window_size(CONNECTION_WINDOW)
-            .initial_stream_window_size(STREAM_WINDOW)
-            .connect_timeout(CONNECT_TIMEOUT)
-            .tcp_nodelay(true)
-            .http2_keep_alive_interval(KEEPALIVE)
-            .keep_alive_while_idle(true);
-        if let Some(tls) = tls {
-            endpoint = endpoint.tls_config(tls).map_err(|e| err(&e))?;
-        }
+        let endpoint = endpoint(&addr, tls).map_err(|e| err(&e))?;
         let max_conns = max_conns.max(1);
         let mut clients = Vec::new();
         for _ in 0..max_conns.min(MAX_CHANNELS) {
@@ -414,11 +488,18 @@ impl<S: VkdScheme> RemoteShard<S> {
         self.last_response_bytes.store(received, Ordering::Relaxed);
         self.last_server_ns
             .store(reply.server_ns, Ordering::Relaxed);
-        *self.last_breakdown.lock().unwrap() = reply
+        let breakdown: Vec<(String, u64)> = reply
             .breakdown
             .into_iter()
             .map(|s| (s.name, s.value))
             .collect();
+        let _ = TRACE.try_with(|t| {
+            *t.borrow_mut() = Some(ShardReply {
+                server_ns: reply.server_ns,
+                breakdown: breakdown.clone(),
+            })
+        });
+        *self.last_breakdown.lock().unwrap() = breakdown;
         Ok(reply.payload)
     }
 }
@@ -428,7 +509,9 @@ impl<S: VkdScheme> VkdServer for RemoteShard<S> {
     type Scheme = S;
 
     fn public_params(&self) -> S::PublicParams {
-        self.pp.clone()
+        self.pp
+            .clone()
+            .expect("a shard client connected without public parameters (connect_unverified)")
     }
 
     async fn publish(&self, updates: Vec<(Label, Value)>) -> Result<S::Commitment> {

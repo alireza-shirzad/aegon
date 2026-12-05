@@ -1,7 +1,8 @@
 # scripts/
 
-`akd-cluster.sh` runs the sharded key-directory benchmark on GCE: `kd_bench`
-on one VM driving `kd_shard_server` shards on others, for AKD (`DICT=akd`,
+`akd-cluster.sh` runs the sharded key-directory benchmark on GCE:
+`kd_shard_server` shards on one VM each, a `kd_coordinator` on its own VM,
+and `kd_bench` as the client on a small VM, for AKD (`DICT=akd`,
 MySQL on each shard), IronDict (`DICT=irondict`) or Aegon (`DICT=aegon`,
 each shard with a masking server on its own VM). Run it without arguments for the full
 command and environment list.
@@ -19,16 +20,21 @@ command and environment list.
 
 ```bash
 export DICT=aegon N_SHARDS=8 SHARD_LOG_CAPACITY=25 ZONE=us-central1-a
-scripts/akd-cluster.sh up        # VPC, NAT, firewall, 8 shards + bench VM
+scripts/akd-cluster.sh up        # VPC, NAT, firewall, 8 shards + coordinator + client VMs
 scripts/akd-cluster.sh deploy    # build and copy the binaries
-scripts/akd-cluster.sh start     # fresh shard servers (Aegon: each with its local masking server)
+scripts/akd-cluster.sh start     # fresh shard servers (Aegon: each with its local masking server), then a fresh coordinator
 RUN=medium scripts/akd-cluster.sh run --true-log-capacity 26 --publish-batch-size 131072
 RUN=medium scripts/akd-cluster.sh progress
 RUN=medium scripts/akd-cluster.sh collect   # -> bench-results/$DICT-sharded/$RUN/
 scripts/akd-cluster.sh down      # deletes every kd-* VM, firewall rule, NAT, router and the VPC
 ```
 
-Every VM is an `n2-standard-16`. `down` fails loudly if any VM is left.
+Shards and the coordinator are `n2-standard-16`s (`MACHINE_TYPE`). The
+client is an `n2-standard-2` (`CLIENT_MACHINE_TYPE`): a small machine with
+dedicated cores (not shared-core) of the same CPU family, so the
+verification times it records are stable and representative of a modest
+client. With 8 shards that is 8 x 16 + 16 + 2 = 146 N2 vCPUs.
+`down` fails loudly if any VM is left.
 
 ## Aegon specifics
 
@@ -45,7 +51,9 @@ Every VM is an `n2-standard-16`. `down` fails loudly if any VM is left.
 ## Network
 
 VMs have no external IPs: SSH goes through IAP and outbound traffic through
-Cloud NAT. Firewall rules allow only: SSH from IAP, and bench → shards on
-7000 (shard protocol) and 7100 (masking control). Local masking servers
+Cloud NAT. Firewall rules allow only: SSH from IAP, client → coordinator
+on 7500 (`Coordinator` service), coordinator → shards on 7000 (`Shard`
+service), and client → shards on 7100 (masking control, read by `kd_bench`
+to record where masking packages came from). Local masking servers
 listen on 127.0.0.1 only. All of this traffic is plaintext
 and unauthenticated (see `SECURITY.md`).

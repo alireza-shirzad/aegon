@@ -1,5 +1,7 @@
-//! Workload driver: AKD unsharded (in-process over MySQL), or sharded_kd over
-//! remote shards of AKD, IronDict or Aegon (`--dict`). Same flow and JSON schema as
+//! Workload driver: AKD unsharded (in-process over MySQL), or sharded_kd
+//! over remote shards of AKD, IronDict or Aegon (`--dict`). Sharded, this is
+//! the client machine: it drives the coordinator (`kd_coordinator`, on its
+//! own machine) over gRPC, as clients and auditors would. Same flow and JSON schema as
 //! the original `akd_compat_bench`, plus real client and auditor
 //! verification.
 //!
@@ -24,9 +26,9 @@ use kd_bench::{akd_vrf_public_key, open_mysql_shard, MySqlAkdShard, MySqlArgs};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use serde_json::json;
-use sharded_kd::remote::RemoteShard;
+use sharded_kd::coordinator::RemoteCoordinator;
 use sharded_kd::{
-    EcVrfRouter, FastForwardScheme, MerkleVc, ShardedAuditor, ShardedDirectory, ShardedParams,
+    EcVrfRouter, FastForwardScheme, MerkleVc, ShardRouter, ShardedAuditor, ShardedParams,
     TopCommitment, VkdScheme, VkdServer, Wire,
 };
 
@@ -49,7 +51,8 @@ fn akd_history() -> AkdHistoryParams {
     AkdHistoryParams(HistoryParams::MostRecent(history_window()))
 }
 
-type Sharded<S> = ShardedDirectory<RemoteShard<S>, EcVrfRouter, MerkleVc>;
+/// The coordinator, on another machine.
+type Sharded<S> = RemoteCoordinator<S, EcVrfRouter, MerkleVc>;
 
 /// What the workload needs to know about a directory beyond the `vkd`
 /// traits.
@@ -207,7 +210,8 @@ fn breakdown(server: Vec<(String, u64)>, client: Vec<(String, u64)>) -> BTreeMap
 enum Mode {
     /// One AKD directory in this process over MySQL (the original baseline).
     Unsharded,
-    /// sharded_kd over remote shards (`--shards`) of `--dict`.
+    /// sharded_kd: a coordinator (`--coordinator`) over remote shards of
+    /// `--dict`.
     Sharded,
 }
 
@@ -303,28 +307,32 @@ struct Args {
     /// Unsharded mode: the MySQL to use.
     #[command(flatten)]
     mysql: MySqlArgs,
-    /// Sharded mode: shard server addresses (a power of two of them).
-    #[arg(long, value_delimiter = ',')]
-    shards: Vec<String>,
-    /// Requests in flight from the coordinator to each shard at once (over
-    /// a few gRPC connections); the default is high enough not to throttle
-    /// the throughput sweep.
-    #[arg(long, default_value_t = 1024)]
-    max_conns_per_shard: usize,
-    /// Sharded mode: connect to the shards over TLS, trusting this PEM CA
-    /// certificate (plaintext gRPC without it).
+    /// Sharded mode: the coordinator's address (`kd_coordinator`).
     #[arg(long)]
-    shard_tls_ca: Option<std::path::PathBuf>,
-    /// With `--shard-tls-ca`: the name to check in the shards' certificates
-    /// (default: the host in each shard's address).
-    #[arg(long, requires = "shard_tls_ca")]
-    shard_tls_domain: Option<String>,
+    coordinator: Option<String>,
+    /// Sharded mode: the number of shards (a power of two; checked against
+    /// the coordinator). Sets the default `--shard-log-capacity`.
+    #[arg(long, default_value_t = 1)]
+    n_shards: usize,
+    /// Requests in flight to the coordinator at once (over a few gRPC
+    /// connections); the default is high enough not to throttle the
+    /// throughput sweep.
+    #[arg(long, default_value_t = 1024)]
+    max_conns: usize,
+    /// Sharded mode: connect to the coordinator over TLS, trusting this PEM
+    /// CA certificate (plaintext gRPC without it).
+    #[arg(long)]
+    coordinator_tls_ca: Option<std::path::PathBuf>,
+    /// With `--coordinator-tls-ca`: the name to check in the coordinator's
+    /// certificate (default: the host in its address).
+    #[arg(long, requires = "coordinator_tls_ca")]
+    coordinator_tls_domain: Option<String>,
 }
 
 /// Log2 of each shard's slots for IronDict and Aegon.
 fn shard_log_capacity(args: &Args) -> usize {
     args.shard_log_capacity
-        .unwrap_or(args.true_log_capacity as usize - args.shards.len().trailing_zeros() as usize)
+        .unwrap_or(args.true_log_capacity as usize - args.n_shards.trailing_zeros() as usize)
 }
 
 /// Aegon's KZH-k `k`: `--kzh-k`, else the preset for the shard size.
@@ -396,7 +404,7 @@ struct PublishTiming {
     total_ms: f64,
     route_ms: f64,
     max_shard_ms: f64,
-    /// Coordinator-shard traffic of the publish (frames included).
+    /// Coordinator-shard traffic of the publish (gRPC messages).
     to_shards_bytes: u64,
     from_shards_bytes: u64,
     /// What the epoch posts to the bulletin board: the top commitment
@@ -429,12 +437,15 @@ impl PublishTotals {
     }
 }
 
-/// sharded_kd over remote shards of one directory, and the posted top
+/// The coordinator of remote shards of one directory, and the posted top
 /// commitments (the bulletin board a client reads past epochs from).
 struct ShardedTarget<S: BenchScheme> {
     dir: Arc<Sharded<S>>,
     params: ShardedParams<S, EcVrfRouter, MerkleVc>,
     board: Vec<TopCommitment>,
+    /// Every shard's epoch at the latest top commitment (for history
+    /// queries that depend on it).
+    epochs: Arc<Vec<u64>>,
     /// For chained audits: an auditor that has verified every epoch
     /// published so far, and its state one epoch earlier (where audit
     /// samples start). `None` if the chain broke (reported when it did).
@@ -463,39 +474,47 @@ struct Measured {
 }
 
 impl<S: BenchScheme> ShardedTarget<S> {
+    /// Connects to the coordinator at `addr`; its shards must be `n`.
+    /// The verification parameters are built from public information: the
+    /// directory's `pp`, and the routing key (the published test key).
     async fn connect(
-        addrs: &[String],
+        addr: &str,
+        n: usize,
         pp: S::PublicParams,
         max_conns: usize,
         tls: Option<sharded_kd::remote::ClientTlsConfig>,
     ) -> Self {
-        assert!(
-            addrs.len().is_power_of_two(),
-            "--shards must list a power of two of addresses"
+        let dir = Sharded::<S>::connect(
+            addr,
+            pp,
+            EcVrfRouter::insecure_fixed().public_key(),
+            MerkleVc,
+            max_conns,
+            tls,
+        )
+        .await
+        .expect("connect to the coordinator");
+        assert_eq!(
+            dir.n_shards(),
+            n,
+            "the coordinator has {} shards, --n-shards says {n}",
+            dir.n_shards()
         );
-        let mut shards = Vec::new();
-        for a in addrs {
-            shards.push(
-                RemoteShard::<S>::connect_with(a.clone(), pp.clone(), max_conns, tls.clone())
-                    .await
-                    .expect("connect to shard"),
-            );
-        }
-        let dir = ShardedDirectory::new(shards, EcVrfRouter::insecure_fixed(), MerkleVc)
-            .await
-            .expect("sharded directory");
         let params = dir.params();
-        let board = vec![dir.top().await];
-        let follower = if S::CHAINED_AUDIT {
-            let genesis = dir.commitments_at(0).await.expect("genesis commitments");
-            Some(Auditor::new(params.clone(), &board[0], genesis).expect("auditor at genesis"))
-        } else {
-            None
-        };
+        let board = vec![dir.top().await.expect("top commitment")];
+        let genesis = dir
+            .commitments_at(0)
+            .await
+            .expect("genesis commitments")
+            .expect("genesis commitments");
+        let epochs = Arc::new(genesis.iter().map(S::commitment_epoch).collect());
+        let follower = S::CHAINED_AUDIT
+            .then(|| Auditor::new(params.clone(), &board[0], genesis).expect("auditor at genesis"));
         Self {
             dir: Arc::new(dir),
             params,
             board,
+            epochs,
             follower,
             before_last: None,
         }
@@ -508,7 +527,7 @@ impl<S: BenchScheme> ShardedTarget<S> {
         };
         let before = follower.clone();
         let result = match self.dir.audit(top.epoch - 1).await {
-            Ok(p) => follower.verify_next(&top, &p).await,
+            Ok(a) => follower.verify_next(&top, &a.proof).await,
             Err(e) => Err(e),
         };
         match result {
@@ -525,34 +544,22 @@ impl<S: BenchScheme> ShardedTarget<S> {
     }
 
     async fn shard_epochs(&self) -> Vec<u64> {
-        self.dir
-            .commitments_at(0)
-            .await
-            .expect("genesis commitments")
-            .iter()
-            .map(S::commitment_epoch)
-            .collect()
-    }
-
-    /// Bytes sent to and received from all shards so far.
-    fn traffic(&self) -> (u64, u64) {
-        (0..self.dir.n_shards())
-            .map(|j| self.dir.shard(j).bytes_transferred())
-            .fold((0, 0), |(a, b), (x, y)| (a + x, b + y))
+        self.epochs.to_vec()
     }
 
     async fn publish(&mut self, batch: Vec<(Vec<u8>, Vec<u8>)>) -> PublishTiming {
-        let before = self.traffic();
-        let (top, r) = self.dir.publish_with_report(batch).await.expect("publish");
-        let after = self.traffic();
-        // Measured after the publish returns, so it adds nothing to its time.
+        let p = self.dir.publish(batch).await.expect("publish");
+        let (top, r) = (p.top, &p.report);
+        // Read after the publish returns, so it adds nothing to its time.
         let commitments = self
             .dir
             .commitments_at(top.epoch)
             .await
-            .expect("commitments");
+            .expect("commitments")
+            .expect("commitments of the new epoch");
         let board_shard_commitments_bytes =
             commitments.iter().map(|c| c.to_wire().len() as u64).sum();
+        self.epochs = Arc::new(commitments.iter().map(S::commitment_epoch).collect());
         self.board.push(top);
         self.follow(top).await;
         let max_shard = r.shard_ns.iter().max().copied().unwrap_or(0);
@@ -560,50 +567,57 @@ impl<S: BenchScheme> ShardedTarget<S> {
             total_ms: r.total_ns as f64 / 1e6,
             route_ms: r.route_ns as f64 / 1e6,
             max_shard_ms: max_shard as f64 / 1e6,
-            to_shards_bytes: after.0 - before.0,
-            from_shards_bytes: after.1 - before.1,
+            to_shards_bytes: p.to_shards_bytes,
+            from_shards_bytes: p.from_shards_bytes,
             board_top_bytes: 8 + top.digest.len() as u64,
             board_shard_commitments_bytes,
         }
     }
 
-    /// Every shard's statistics (process memory, storage, masking).
-    async fn shard_stats(&self) -> Vec<BTreeMap<String, u64>> {
-        let mut out = Vec::new();
-        for j in 0..self.dir.n_shards() {
-            out.push(self.dir.shard(j).server_stats().await.into_iter().collect());
-        }
-        out
+    /// The coordinator's statistics (memory) and every shard's (process
+    /// memory, storage, masking).
+    async fn stats(&self) -> sharded_kd::coordinator::Stats {
+        self.dir.stats().await.expect("stats")
     }
 
-    /// The history query for `label` (it depends on the label's shard's
-    /// current epoch for IronDict).
-    async fn history_query(dir: &Sharded<S>, label: &[u8]) -> S::HistoryParams {
-        let top = dir.top().await;
-        let cs = dir.commitments_at(top.epoch).await.expect("commitments");
-        S::history_query(S::commitment_epoch(&cs[dir.shard_of(label) as usize]))
-    }
-
-    async fn run(dir: &Sharded<S>, label: &[u8], history: bool) -> bool {
-        if history {
-            let q = Self::history_query(dir, label).await;
-            dir.history(label, &q).await.is_ok()
+    /// The history query for `label`: it depends on the label's shard's
+    /// current epoch (IronDict). Shards advance in lockstep, so when they
+    /// started together the label's shard need not be asked for.
+    async fn history_query(dir: &Sharded<S>, epochs: &[u64], label: &[u8]) -> S::HistoryParams {
+        let e = if epochs.iter().all(|&e| e == epochs[0]) {
+            epochs[0]
         } else {
-            dir.lookup(label).await.is_ok()
+            epochs[dir.shard_of(label).await.expect("route") as usize]
+        };
+        S::history_query(e)
+    }
+
+    async fn run(
+        dir: &Sharded<S>,
+        epochs: &[u64],
+        label: &[u8],
+        history: bool,
+    ) -> sharded_kd::Result<()> {
+        if history {
+            let q = Self::history_query(dir, epochs, label).await;
+            dir.history(label, &q).await.map(drop)
+        } else {
+            dir.lookup(label).await.map(drop)
         }
     }
 
     async fn lookup_sample(&self, s: &mut LookupSample, label: &[u8]) -> Measured {
         let (dir, params) = (&self.dir, &self.params);
         let mut m = Measured::default();
-        let top = dir.top().await;
+        let top = dir.top().await.expect("top");
         let t = Instant::now();
-        let p = dir.lookup(label).await.expect("lookup");
+        let served = dir.lookup(label).await.expect("lookup");
         m.value_ns = ns(t);
+        let p = served.proof;
         s.shard_idx = p.shard;
-        let shard = dir.shard(p.shard as usize);
-        s.shard_server_value_ns = shard.last_server_ns().unwrap_or(0);
-        let server_parts = shard.last_server_breakdown();
+        s.shard_server_value_ns = served.shard_server_ns;
+        s.coordinator_value_ns = served.coordinator_ns;
+        let server_parts = served.breakdown;
         let t = Instant::now();
         m.ok_v = params.verify_lookup(&top, label, &p).is_ok();
         m.value_verify_ns = ns(t);
@@ -619,13 +633,14 @@ impl<S: BenchScheme> ShardedTarget<S> {
         m.data_bytes = S::value_len(&p.inner);
         s.shard_overhead_bytes = p.overhead_bytes() as u64;
 
-        let q = Self::history_query(dir, label).await;
+        let q = Self::history_query(dir, &self.epochs, label).await;
         let t = Instant::now();
-        let h = dir.history(label, &q).await.expect("history");
+        let served = dir.history(label, &q).await.expect("history");
         m.hist_ns = ns(t);
-        let shard = dir.shard(h.shard as usize);
-        s.shard_server_history_ns = shard.last_server_ns().unwrap_or(0);
-        let server_parts = shard.last_server_breakdown();
+        let h = served.proof;
+        s.shard_server_history_ns = served.shard_server_ns;
+        s.coordinator_history_ns = served.coordinator_ns;
+        let server_parts = served.breakdown;
         let board = |e: u64| self.board.get(e as usize).cloned();
         let t = Instant::now();
         m.ok_h = params.verify_history(&top, board, label, &q, &h).is_ok();
@@ -645,21 +660,16 @@ impl<S: BenchScheme> ShardedTarget<S> {
 
     async fn audit_sample(&self, s: &mut AuditSample) -> bool {
         let dir = &self.dir;
-        let g = dir.top().await.epoch;
+        let g = dir.top().await.expect("top").epoch;
         if g == 0 {
             return false;
         }
         let t = Instant::now();
-        let p = dir.audit(g - 1).await.expect("audit");
+        let a = dir.audit(g - 1).await.expect("audit");
         s.server_fetch_ns = ns(t);
         // Shards prove in parallel; generation time is the slowest one.
-        s.audit_invariance_ns = p
-            .inner
-            .iter()
-            .enumerate()
-            .filter_map(|(j, _)| dir.shard(j).last_server_ns())
-            .max()
-            .unwrap_or(0);
+        s.audit_invariance_ns = a.shard_server_ns.iter().copied().max().unwrap_or(0);
+        let p = a.proof;
         s.audit_proof_bytes = p.to_wire().len() as u64;
         s.audit_shards = p.inner.len() as u32;
         let mut auditor = match &self.before_last {
@@ -667,7 +677,7 @@ impl<S: BenchScheme> ShardedTarget<S> {
             _ => ShardedAuditor::new(
                 self.params.clone(),
                 &self.board[g as usize - 1],
-                dir.commitments_at(g - 1).await.unwrap(),
+                dir.commitments_at(g - 1).await.unwrap().unwrap(),
             )
             .expect("auditor"),
         };
@@ -691,19 +701,19 @@ impl<S: BenchScheme> ShardedTarget<S> {
             d => Some(d.parse().expect("--history-depths: a number or `full`")),
         })
         .expect("this directory answers history depths");
-        let top = dir.top().await;
+        let top = dir.top().await.expect("top");
         let t = Instant::now();
-        let h = match dir.history(&label, &n).await {
+        let served = match dir.history(&label, &n).await {
             Ok(h) => h,
             Err(e) => {
                 return json!({ "depth": depth, "label_idx": label_idx, "ok": false,
                                "error": e.to_string() })
             }
         };
-        let coordinator_ns = ns(t);
-        let shard = dir.shard(h.shard as usize);
-        let shard_server_ns = shard.last_server_ns().unwrap_or(0);
-        let server_parts = shard.last_server_breakdown();
+        let client_ns = ns(t);
+        let (coordinator_ns, shard_server_ns) = (served.coordinator_ns, served.shard_server_ns);
+        let server_parts = served.breakdown;
+        let h = served.proof;
         let board = |e: u64| self.board.get(e as usize).cloned();
         let t = Instant::now();
         let ok = params.verify_history(&top, board, &label, &n, &h).is_ok();
@@ -723,6 +733,7 @@ impl<S: BenchScheme> ShardedTarget<S> {
             "ok": ok,
             "entries": S::history_entries(&h.inner),
             "complete": S::history_complete(&h.inner),
+            "client_ns": client_ns,
             "coordinator_ns": coordinator_ns,
             "shard_server_ns": shard_server_ns,
             "verify_ns": verify_ns,
@@ -763,21 +774,23 @@ impl<S: BenchScheme + FastForwardScheme> ShardedTarget<S> {
     /// A client fast-forwards its label's shard to the current epoch.
     async fn fast_forward_sample(&self, sample_idx: usize, label: &[u8]) -> FastForwardSample {
         let dir = &self.dir;
-        let top = dir.top().await;
+        let top = dir.top().await.expect("top");
         let t = Instant::now();
-        let p = dir.fast_forward_prove(label).await.expect("fast-forward");
+        let served = dir.fast_forward_prove(label).await.expect("fast-forward");
+        let fetch_ns = ns(t);
+        let p = served.proof;
         let mut s = FastForwardSample {
             sample_idx,
             shard_idx: p.shard,
             global_epoch: top.epoch,
             shard_epoch: S::commitment_epoch(&p.at.commitment),
-            server_fetch_ns: ns(t),
-            shard_server_ns: dir.shard(p.shard as usize).last_server_ns().unwrap_or(0),
+            server_fetch_ns: fetch_ns,
+            shard_server_ns: served.shard_server_ns,
             proof_bytes: p.to_wire().len() as u64,
             inner_proof_bytes: p.inner.to_wire().len() as u64,
             ..Default::default()
         };
-        let parts = dir.shard(p.shard as usize).last_server_breakdown();
+        let parts = served.breakdown;
         let part = |k: &str| parts.iter().find(|(n, _)| n == k).map(|(_, v)| *v);
         s.cached = part("cached") == Some(1);
         s.compress_ns = part("compress_ns").unwrap_or(0);
@@ -832,7 +845,7 @@ fn print_memory(memory: &[serde_json::Value]) {
         })
         .collect();
     eprintln!(
-        "  memory (shard peak/coordinator peak, least available): {}",
+        "  memory (shard peak/coordinator peak, least available on a shard): {}",
         parts.join(", ")
     );
 }
@@ -855,59 +868,65 @@ enum Target {
 #[derive(Clone)]
 enum LookupHandle {
     Unsharded(Arc<MySqlAkdShard>),
-    ShardedAkd(Arc<Sharded<AkdScheme>>),
-    ShardedIron(Arc<Sharded<IronScheme>>),
-    ShardedAegon(Arc<Sharded<AegonScheme>>),
+    ShardedAkd(Arc<Sharded<AkdScheme>>, Arc<Vec<u64>>),
+    ShardedIron(Arc<Sharded<IronScheme>>, Arc<Vec<u64>>),
+    ShardedAegon(Arc<Sharded<AegonScheme>>, Arc<Vec<u64>>),
 }
 
 impl LookupHandle {
-    async fn run(&self, label: &[u8], history: bool) -> bool {
+    async fn run(&self, label: &[u8], history: bool) -> sharded_kd::Result<()> {
         match (self, history) {
-            (Self::Unsharded(s), false) => s.lookup(label).await.is_ok(),
-            (Self::Unsharded(s), true) => s.history(label, &akd_history()).await.is_ok(),
-            (Self::ShardedAkd(d), h) => ShardedTarget::run(d, label, h).await,
-            (Self::ShardedIron(d), h) => ShardedTarget::run(d, label, h).await,
-            (Self::ShardedAegon(d), h) => ShardedTarget::run(d, label, h).await,
+            (Self::Unsharded(s), false) => s.lookup(label).await.map(drop),
+            (Self::Unsharded(s), true) => s.history(label, &akd_history()).await.map(drop),
+            (Self::ShardedAkd(d, e), h) => ShardedTarget::run(d, e, label, h).await,
+            (Self::ShardedIron(d, e), h) => ShardedTarget::run(d, e, label, h).await,
+            (Self::ShardedAegon(d, e), h) => ShardedTarget::run(d, e, label, h).await,
         }
     }
 }
 
 impl Target {
-    /// Every shard's statistics; read between measurements. Unsharded:
-    /// this process's memory and the MySQL database size.
-    async fn shard_stats(&self, mysql: &MySqlArgs) -> Vec<BTreeMap<String, u64>> {
-        match self {
-            // The directory runs in this process: its memory is the
-            // coordinator's (`phase_memory`); MySQL's is in the machine's.
-            Self::Unsharded { .. } => {
+    /// Memory over the phase that just ended, read between timed phases
+    /// (`memwatch` windows: each process's exact peak resident set, its
+    /// machine's peak use; each read starts the next phase's window):
+    ///
+    /// * sharded: every shard's statistics (memory, storage, masking), the
+    ///   coordinator's, and this process's (the client's);
+    /// * unsharded: the directory runs in this process, so its memory is
+    ///   the coordinator's; the shard entry is the MySQL database size.
+    async fn phase_memory(&self, mysql: &MySqlArgs) -> serde_json::Value {
+        fn map(v: Vec<(String, u64)>) -> BTreeMap<String, u64> {
+            v.into_iter().collect()
+        }
+        let remote = match self {
+            Self::Unsharded { .. } => None,
+            Self::ShardedAkd(t) => Some(t.stats().await),
+            Self::ShardedIron(t) => Some(t.stats().await),
+            Self::ShardedAegon(t) => Some(t.stats().await),
+        };
+        let local = map(sharded_kd::memwatch::take());
+        match remote {
+            Some(r) => json!({
+                "shards": r.shards.into_iter().map(map).collect::<Vec<_>>(),
+                "coordinator": map(r.coordinator),
+                "client": local,
+            }),
+            None => {
                 let mut m = BTreeMap::new();
                 if let Some(b) = kd_bench::mysql_db_bytes(mysql).await {
-                    m.insert("mysql_bytes".into(), b);
+                    m.insert("mysql_bytes".to_string(), b);
                 }
-                vec![m]
+                json!({ "shards": [m], "coordinator": local })
             }
-            Self::ShardedAkd(t) => t.shard_stats().await,
-            Self::ShardedIron(t) => t.shard_stats().await,
-            Self::ShardedAegon(t) => t.shard_stats().await,
         }
-    }
-
-    /// Memory over the phase that just ended, read between timed phases:
-    /// every shard's statistics (`memwatch` windows: the shard server's
-    /// exact peak resident set, the shard machine's peak use) and this
-    /// process's. Each read starts the next phase's window.
-    async fn phase_memory(&self, mysql: &MySqlArgs) -> serde_json::Value {
-        let shards = self.shard_stats(mysql).await;
-        let coordinator: BTreeMap<String, u64> = sharded_kd::memwatch::take().into_iter().collect();
-        json!({ "shards": shards, "coordinator": coordinator })
     }
 
     fn handle(&self) -> LookupHandle {
         match self {
             Self::Unsharded { shard, .. } => LookupHandle::Unsharded(Arc::clone(shard)),
-            Self::ShardedAkd(t) => LookupHandle::ShardedAkd(Arc::clone(&t.dir)),
-            Self::ShardedIron(t) => LookupHandle::ShardedIron(Arc::clone(&t.dir)),
-            Self::ShardedAegon(t) => LookupHandle::ShardedAegon(Arc::clone(&t.dir)),
+            Self::ShardedAkd(t) => LookupHandle::ShardedAkd(t.dir.clone(), t.epochs.clone()),
+            Self::ShardedIron(t) => LookupHandle::ShardedIron(t.dir.clone(), t.epochs.clone()),
+            Self::ShardedAegon(t) => LookupHandle::ShardedAegon(t.dir.clone(), t.epochs.clone()),
         }
     }
 
@@ -1098,15 +1117,17 @@ async fn throughput_sweep(h: LookupHandle, total: u64, args: &Args) -> Vec<ConcS
                         let label = label_of(rng.random_range(0..total));
                         let in_window = measuring.load(Ordering::Acquire);
                         let t = Instant::now();
-                        let ok = h.run(&label, history).await;
+                        let r = h.run(&label, history).await;
                         let us = t.elapsed().as_micros() as u64;
                         if !in_window || stop.load(Ordering::Acquire) {
                             continue; // warmup, or finished after the window closed
                         }
-                        if ok {
-                            local.push(us);
+                        if let Err(e) = r {
+                            if errors.fetch_add(1, Ordering::Relaxed) == 0 {
+                                eprintln!("  throughput c={c}: first error: {e}");
+                            }
                         } else {
-                            errors.fetch_add(1, Ordering::Relaxed);
+                            local.push(us);
                         }
                     }
                     lat.lock().unwrap().extend(local);
@@ -1158,10 +1179,15 @@ async fn main() {
     HISTORY_WINDOW.set(args.history_window).unwrap();
     let setup = Instant::now();
     let mut kzh_k = 0;
-    let shard_tls = args.shard_tls_ca.as_ref().map(|ca| {
-        sharded_kd::remote::client_tls(ca, args.shard_tls_domain.as_deref())
-            .expect("--shard-tls-ca")
+    let tls = args.coordinator_tls_ca.as_ref().map(|ca| {
+        sharded_kd::remote::client_tls(ca, args.coordinator_tls_domain.as_deref())
+            .expect("--coordinator-tls-ca")
     });
+    let coordinator = || {
+        args.coordinator
+            .as_deref()
+            .expect("sharded mode needs --coordinator")
+    };
     let mut target = match (args.mode, args.dict) {
         (Mode::Unsharded, Dict::Akd) => {
             let shard = open_mysql_shard(&args.mysql).await;
@@ -1178,10 +1204,11 @@ async fn main() {
         }
         (Mode::Sharded, Dict::Akd) => Target::ShardedAkd(Box::new(
             ShardedTarget::connect(
-                &args.shards,
+                coordinator(),
+                args.n_shards,
                 akd_vrf_public_key().await,
-                args.max_conns_per_shard,
-                shard_tls,
+                args.max_conns,
+                tls,
             )
             .await,
         )),
@@ -1194,7 +1221,7 @@ async fn main() {
             kzh_k = vk.vk.get_dimensions().len();
             drop(pp);
             Target::ShardedIron(Box::new(
-                ShardedTarget::connect(&args.shards, vk, args.max_conns_per_shard, shard_tls).await,
+                ShardedTarget::connect(coordinator(), args.n_shards, vk, args.max_conns, tls).await,
             ))
         }
         (Mode::Sharded, Dict::Aegon) => {
@@ -1216,10 +1243,11 @@ async fn main() {
             let ivc = args.ivc.then(|| AegonIvc::setup(&ctx).expect("IVC setup"));
             Target::ShardedAegon(Box::new(
                 ShardedTarget::connect(
-                    &args.shards,
+                    coordinator(),
+                    args.n_shards,
                     AegonParams { ctx, ivc },
-                    args.max_conns_per_shard,
-                    shard_tls,
+                    args.max_conns,
+                    tls,
                 )
                 .await,
             ))
@@ -1228,7 +1256,7 @@ async fn main() {
     let setup_ms = setup.elapsed().as_millis() as u64;
     let n_shards = match args.mode {
         Mode::Unsharded => 1,
-        Mode::Sharded => args.shards.len(),
+        Mode::Sharded => args.n_shards,
     };
     let log_n = n_shards.trailing_zeros();
     eprintln!(
@@ -1491,7 +1519,10 @@ async fn main() {
             target.phase_memory(&args.mysql).await,
         ));
 
-        let conc = throughput_sweep(target.handle(), current.max(1), &args).await;
+        // Labels registered before the last publish: IronDict's history
+        // query ("unchanged since the previous epoch") fails for a label
+        // registered in the last epoch.
+        let conc = throughput_sweep(target.handle(), (current - last_batch).max(1), &args).await;
         let masking = masking_state(&args.masking_controls).await;
         // Read after every timed phase of the level, so it costs them nothing.
         let throughput_memory = target.phase_memory(&args.mysql).await;
