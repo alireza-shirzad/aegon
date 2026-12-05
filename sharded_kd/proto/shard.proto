@@ -44,6 +44,20 @@ message HistoryRequest {
 message AuditRequest { uint64 prev_epoch = 1; }
 message FastForwardRequest { uint64 epoch = 1; }
 
+// A fast-forward prover apart from the shards
+// (`sharded_kd::remote::serve_fast_forward_prover`): it keeps every
+// shard's IVC, so the shards do not fold or compress.
+service FastForwardProver {
+  // Shard `shard`'s fast-forward proof for its epoch `epoch`, with the
+  // prover's time by part.
+  rpc Prove(ProveRequest) returns (Reply);
+}
+
+message ProveRequest {
+  uint32 shard = 1;
+  uint64 epoch = 2;
+}
+
 message Stat {
   string name = 1;
   uint64 value = 2;

@@ -22,7 +22,10 @@
 //!
 //! A directory that supports fast-forward is served with
 //! [`serve_fast_forward`], and a [`RemoteShard`] of a [`FastForwardScheme`]
-//! forwards [`FastForwardServer::fast_forward_prove`] to it.
+//! forwards [`FastForwardServer::fast_forward_prove`] to it. Fast-forward
+//! can instead run on a server of its own, apart from the shards: a
+//! [`FastForwardBackend`] served with [`serve_fast_forward_prover`], which
+//! a coordinator reaches through [`RemoteFastForward`].
 
 use std::future::Future;
 use std::path::Path;
@@ -49,6 +52,8 @@ use crate::{
 pub mod pb {
     tonic::include_proto!("sharded_kd.shard");
 }
+use pb::fast_forward_prover_client::FastForwardProverClient;
+use pb::fast_forward_prover_server::{FastForwardProver, FastForwardProverServer};
 use pb::shard_client::ShardClient;
 use pb::shard_server::{Shard, ShardServer};
 
@@ -654,5 +659,123 @@ impl<S: FastForwardScheme> FastForwardServer for RemoteShard<S> {
             .call(req, |mut c, r| async move { c.fast_forward(r).await })
             .await?;
         S::FastForwardProof::from_wire(&out)
+    }
+}
+
+// ---------- fast-forward apart from the shards ------------------------
+
+/// Fast-forward proofs for every shard, computed apart from the shards
+/// (e.g. on a server of its own that follows the published commitments).
+#[async_trait]
+pub trait FastForwardBackend<S: FastForwardScheme>: Send + Sync + 'static {
+    /// Shard `shard`'s proof for its epoch `epoch`, and the time spent by
+    /// part.
+    async fn fast_forward_prove(
+        &self,
+        shard: u32,
+        epoch: u64,
+    ) -> Result<(S::FastForwardProof, Vec<(String, u64)>)>;
+}
+
+struct ProverService<S, B>(Arc<B>, std::marker::PhantomData<fn() -> S>);
+
+#[async_trait]
+impl<S: FastForwardScheme, B: FastForwardBackend<S>> FastForwardProver for ProverService<S, B> {
+    async fn prove(&self, req: Request<pb::ProveRequest>) -> Rpc<pb::Reply> {
+        let req = req.into_inner();
+        let t = Instant::now();
+        let (proof, parts) = self
+            .0
+            .fast_forward_prove(req.shard, req.epoch)
+            .await
+            .map_err(status)?;
+        Ok(Response::new(pb::Reply {
+            payload: proof.to_wire(),
+            server_ns: t.elapsed().as_nanos() as u64,
+            breakdown: stats(parts),
+            epochs: Vec::new(),
+        }))
+    }
+}
+
+/// Serves `backend` as the `FastForwardProver` gRPC service on `listener`
+/// until the process exits, over TLS if `tls` is given.
+pub async fn serve_fast_forward_prover<S: FastForwardScheme, B: FastForwardBackend<S>>(
+    backend: Arc<B>,
+    listener: TcpListener,
+    tls: Option<ServerTlsConfig>,
+) -> std::io::Result<()> {
+    crate::memwatch::start();
+    let service =
+        FastForwardProverServer::new(ProverService::<S, B>(backend, std::marker::PhantomData))
+            .max_decoding_message_size(MAX_MSG_BYTES)
+            .max_encoding_message_size(MAX_MSG_BYTES);
+    server(tls)?
+        .add_service(service)
+        .serve_with_incoming(incoming(listener, "fast-forward prover"))
+        .await
+        .map_err(io_err)
+}
+
+/// A [`FastForwardBackend`] on another machine (see
+/// [`serve_fast_forward_prover`]). Connects lazily, so it can be created
+/// before the prover is up. Like [`RemoteShard`], a request made within
+/// [`traced`] reports the prover's time and parts.
+pub struct RemoteFastForward<S: FastForwardScheme> {
+    addr: String,
+    client: FastForwardProverClient<Channel>,
+    _s: std::marker::PhantomData<fn() -> S>,
+}
+
+impl<S: FastForwardScheme> RemoteFastForward<S> {
+    /// A client for the prover at `addr` (`host:port`, or a URL), over TLS
+    /// if `tls` is given.
+    pub fn connect_lazy(addr: impl ToString, tls: Option<ClientTlsConfig>) -> Result<Self> {
+        let addr = addr.to_string();
+        let channel = endpoint(&addr, tls)
+            .map_err(|e| VkdError::Directory(format!("fast-forward prover {addr}: {e}")))?
+            .connect_lazy();
+        Ok(Self {
+            addr,
+            client: FastForwardProverClient::new(channel)
+                .max_decoding_message_size(MAX_MSG_BYTES)
+                .max_encoding_message_size(MAX_MSG_BYTES),
+            _s: std::marker::PhantomData,
+        })
+    }
+}
+
+#[async_trait]
+impl<S: FastForwardScheme> FastForwardBackend<S> for RemoteFastForward<S> {
+    async fn fast_forward_prove(
+        &self,
+        shard: u32,
+        epoch: u64,
+    ) -> Result<(S::FastForwardProof, Vec<(String, u64)>)> {
+        let reply = self
+            .client
+            .clone()
+            .prove(pb::ProveRequest { shard, epoch })
+            .await
+            .map_err(|s| {
+                VkdError::Directory(format!(
+                    "fast-forward prover {}: {}",
+                    self.addr,
+                    s.message()
+                ))
+            })?
+            .into_inner();
+        let breakdown: Vec<(String, u64)> = reply
+            .breakdown
+            .into_iter()
+            .map(|s| (s.name, s.value))
+            .collect();
+        let _ = TRACE.try_with(|t| {
+            *t.borrow_mut() = Some(ShardReply {
+                server_ns: reply.server_ns,
+                breakdown: breakdown.clone(),
+            })
+        });
+        Ok((S::FastForwardProof::from_wire(&reply.payload)?, breakdown))
     }
 }

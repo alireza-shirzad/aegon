@@ -9,8 +9,8 @@
 use std::sync::Arc;
 
 use clap::{Parser, ValueEnum};
-use sharded_kd::coordinator::{serve, serve_fast_forward, Coord};
-use sharded_kd::remote::{client_tls, server_tls, ClientTlsConfig, RemoteShard};
+use sharded_kd::coordinator::{serve, serve_fast_forward, serve_remote_fast_forward, Coord};
+use sharded_kd::remote::{client_tls, server_tls, ClientTlsConfig, RemoteFastForward, RemoteShard};
 use sharded_kd::{EcVrfRouter, MerkleVc, ShardedDirectory, VkdScheme};
 
 type AegonScheme = aegon::vkd::AegonScheme<aegon::Sha256Hash>;
@@ -55,6 +55,11 @@ struct Args {
     /// (default: the host in each shard's address).
     #[arg(long, requires = "shard_tls_ca")]
     shard_tls_domain: Option<String>,
+    /// Aegon: get fast-forward proofs from this `kd_ff_server` (which
+    /// keeps every shard's IVC) instead of from the shards. Over TLS with
+    /// `--shard-tls-ca`.
+    #[arg(long)]
+    fast_forward_server: Option<String>,
 }
 
 async fn connect<S: VkdScheme>(
@@ -108,14 +113,28 @@ async fn main() -> std::io::Result<()> {
     match args.dict {
         Dict::Akd => serve(connect::<AkdScheme>(&args, shard_tls).await, listener, tls).await,
         Dict::Irondict => serve(connect::<IronScheme>(&args, shard_tls).await, listener, tls).await,
-        // Fast-forward requests fail at the shards unless they run `--ivc`.
-        Dict::Aegon => {
-            serve_fast_forward(
-                connect::<AegonScheme>(&args, shard_tls).await,
-                listener,
-                tls,
-            )
-            .await
-        }
+        Dict::Aegon => match &args.fast_forward_server {
+            Some(addr) => {
+                let ff = RemoteFastForward::connect_lazy(addr, shard_tls.clone())
+                    .unwrap_or_else(|e| panic!("fast-forward server {addr}: {e}"));
+                eprintln!("kd_coordinator: fast-forward proofs from {addr}");
+                serve_remote_fast_forward(
+                    connect::<AegonScheme>(&args, shard_tls).await,
+                    ff,
+                    listener,
+                    tls,
+                )
+                .await
+            }
+            // Fast-forward requests fail at the shards unless they run `--ivc`.
+            None => {
+                serve_fast_forward(
+                    connect::<AegonScheme>(&args, shard_tls).await,
+                    listener,
+                    tls,
+                )
+                .await
+            }
+        },
     }
 }

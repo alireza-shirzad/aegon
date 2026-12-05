@@ -35,6 +35,16 @@ MySQL storage as in WhatsApp's deployment, and IronDict sharded the same way.
   served over gRPC (`sharded_kd::coordinator`). It routes labels, fans
   publishes out, keeps the vector commitment and assembles sharded proofs.
   It never verifies, so it loads no SRS.
+  With `--fast-forward-server host:port` (Aegon) it gets fast-forward
+  proofs from a `kd_ff_server` instead of from the shards.
+- `kd_ff_server`: Aegon fast-forward on its own machine. It follows the
+  coordinator's published commitments (`--coordinator`), keeps one IVC per
+  shard (a fold worker thread each) and serves the `FastForwardProver`
+  gRPC service (`--listen`, default 0.0.0.0:7600). An epoch's fold reads
+  only public data, so it holds no secrets. The shards then run with
+  `--ivc false`. `--log-capacity`, `--kzh-k` and `--zk` must match the
+  shards'. Start it on a fresh deployment (it folds from each shard's
+  genesis).
 
 Labels are immutable: a label is never renamed, deleted or re-registered;
 only its value changes. Every directory gets the same workload. Before each
@@ -121,8 +131,15 @@ serves later requests at that epoch from cache. Each sample records
 `fast_forward.compress` and `fast_forward.cached` give the count and median
 time of each kind. A level has at most one uncached sample per shard.
 
+Where the IVC runs: in each shard (`kd_shard_server --ivc true`), or on a
+separate `kd_ff_server` (`scripts/akd-cluster.sh` with `FF_SERVER=true`,
+the default), which leaves the shards' CPUs to publishes and lookups.
+Either way, a sample's `shard_server_ns` and `compress_ns` are the time on
+whichever machine proved it.
+
 Folding each epoch into a shard's IVC runs on a background worker, fed by
-publishes, so publish times exclude it. Each sample also records the shard's
+publishes (or, on `kd_ff_server`, by the commitments it follows), so
+publish times exclude it. Each sample also records the shard's
 fold time for that epoch (`fold_ns`), how long the request waited for that
 fold (`wait_fold_ns`), the backlog of unfolded epochs (`fold_backlog`), and
 the median and max fold time over the shard's recent epochs

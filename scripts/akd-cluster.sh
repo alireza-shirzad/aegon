@@ -7,13 +7,15 @@
 # Commands:
 #   up       VPC + Cloud NAT + firewall + N shard VMs + a coordinator VM + a
 #            client VM (+ N_LOAD load-client VMs), clients in CLIENT_ZONE
+#            (+ Aegon with FF_SERVER=true: a fast-forward VM, kd-ff)
 #   deploy   Build kd_shard_server, kd_coordinator, kd_bench (and
 #            aegon_masking_server) locally, copy them (and, for AKD, install
 #            Docker)
 #   start    On every shard: start a fresh kd_shard_server (AKD: on a fresh
 #            MySQL 8.4 in Docker, host network; Aegon: with a masking server
 #            on the same VM, at http://127.0.0.1:50061, unless MASKING=none).
-#            Then start a fresh kd_coordinator over them.
+#            Then start a fresh kd_coordinator over them (and, Aegon with
+#            FF_SERVER=true, a fresh kd_ff_server following it).
 #   run      Start fresh load clients (kd_bench --mode load) on the load VMs,
 #            then kd_bench on the client VM in the background (args after
 #            `run` are passed to kd_bench; --coordinator and --load-clients
@@ -61,6 +63,12 @@
 #   IronDict, Aegon: SHARD_LOG_CAPACITY=23 (log2 slots per shard)
 #   IronDict: IRON_SEED=1
 #   Aegon: IVC=true (one IVC per shard)  KZH_K=<preset>
+#          FF_SERVER=true: the IVCs (fold every epoch, compress on request)
+#          run on a VM of their own (kd-ff, MACHINE_TYPE, in ZONE) running
+#          kd_ff_server, which follows the coordinator's published
+#          commitments; the shards run without IVC, so fast-forward work
+#          never competes with their publishes and lookups. FF_SERVER=false:
+#          each shard runs its own IVC (kd_shard_server --ivc).
 #          MASKING=local|none  MASKING_PRODUCERS=4
 #          HISTORY=mysql|rocksdb|file|memory (the one database each shard
 #          keeps history records in; mysql: a MySQL on the shard, as AKD's;
@@ -95,6 +103,7 @@ N_LOAD="${N_LOAD:-4}"
 SHARD_LOG_CAPACITY="${SHARD_LOG_CAPACITY:-23}"
 IRON_SEED="${IRON_SEED:-1}"
 IVC="${IVC:-true}"
+FF_SERVER="${FF_SERVER:-true}"
 KZH_K="${KZH_K:-}"
 MASKING="${MASKING:-local}"
 MASKING_PRODUCERS="${MASKING_PRODUCERS:-4}"
@@ -151,15 +160,18 @@ FW_SHARD="${PREFIX}-shard"
 FW_CONTROL="${PREFIX}-control"
 FW_COORD="${PREFIX}-coordinator"
 FW_LOAD="${PREFIX}-load"
+FW_FF="${PREFIX}-ff"
 SHARD_TAG="${PREFIX}-shard"
 COORD_TAG="${PREFIX}-coordinator"
 CLIENT_TAG="${PREFIX}-client"
 LOAD_TAG="${PREFIX}-load"
+FF_TAG="${PREFIX}-ff"
 SHARD_PORT=7000
 CONTROL_PORT=7100
 COORD_PORT=7500
 LOAD_PORT=7600
 MASK_PORT=50061
+FF_PORT=7700
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 
 gc() { gcloud --project="$PROJECT" "$@"; }
@@ -169,12 +181,17 @@ shard_name() { echo "${SHARD_TAG}-$1"; }
 coord_name() { echo "${COORD_TAG}"; }
 client_name() { echo "${CLIENT_TAG}"; }
 load_names() { local i; for ((i = 1; i <= N_LOAD; i++)); do echo "${LOAD_TAG}-$i"; done; }
+# Aegon fast-forward on its own VM (FF_SERVER=true)?
+uses_ff() { [[ "$DICT" == aegon && "$IVC" == true && "$FF_SERVER" == true ]]; }
+ff_names() { if uses_ff; then echo "$FF_TAG"; fi; }
+# The shards run IVC only when no fast-forward VM does.
+shard_ivc() { if uses_ff; then echo false; else echo "$IVC"; fi; }
 # Clients run in CLIENT_ZONE, servers in ZONE.
 vm_zone() { case "$1" in "$CLIENT_TAG"|"$LOAD_TAG"-*) echo "$CLIENT_ZONE" ;; *) echo "$ZONE" ;; esac; }
 history_store_args() {
   echo "--history-store $HISTORY --history-path \$HOME/aegon-history"
 }
-all_names() { for i in $(seq 0 $((N_SHARDS - 1))); do shard_name "$i"; done; coord_name; client_name; load_names; }
+all_names() { for i in $(seq 0 $((N_SHARDS - 1))); do shard_name "$i"; done; coord_name; ff_names; client_name; load_names; }
 
 remote() { local vm="$1"; shift; gc compute ssh "$vm" --zone="$(vm_zone "$vm")" --tunnel-through-iap --quiet --command="$*"; }
 copy_to() { local vm="$1"; shift; gc compute scp --zone="$(vm_zone "$vm")" --tunnel-through-iap --quiet "$@" "$vm:"; }
@@ -254,6 +271,12 @@ cmd_up() {
     log "firewall: client, load clients -> coordinator on $COORD_PORT (Coordinator service)"
     gc compute firewall-rules create "$FW_COORD" --network="$NETWORK" --allow="tcp:${COORD_PORT}" \
       --source-tags="$CLIENT_TAG,$LOAD_TAG" --target-tags="$COORD_TAG" >/dev/null; }
+  if uses_ff; then
+    gc compute firewall-rules describe "$FW_FF" >/dev/null 2>&1 || {
+      log "firewall: coordinator <-> fast-forward server on $FF_PORT, $COORD_PORT"
+      gc compute firewall-rules create "$FW_FF" --network="$NETWORK" --allow="tcp:${FF_PORT},tcp:${COORD_PORT}" \
+        --source-tags="$COORD_TAG,$FF_TAG" --target-tags="$COORD_TAG,$FF_TAG" >/dev/null; }
+  fi
   gc compute firewall-rules describe "$FW_LOAD" >/dev/null 2>&1 || {
     log "firewall: client -> load clients on $LOAD_PORT (load control)"
     gc compute firewall-rules create "$FW_LOAD" --network="$NETWORK" --allow="tcp:${LOAD_PORT}" \
@@ -263,6 +286,9 @@ cmd_up() {
     create_vm "$(shard_name "$i")" "$SHARD_TAG" "$SHARD_DISK_GB" "$MACHINE_TYPE" & pids+=($!)
   done
   create_vm "$(coord_name)" "$COORD_TAG" "$COORD_DISK_GB" "$MACHINE_TYPE" & pids+=($!)
+  for vm in $(ff_names); do
+    create_vm "$vm" "$FF_TAG" "$COORD_DISK_GB" "$MACHINE_TYPE" & pids+=($!)
+  done
   create_vm "$(client_name)" "$CLIENT_TAG" "$CLIENT_DISK_GB" "$CLIENT_MACHINE_TYPE" & pids+=($!)
   for vm in $(load_names); do
     create_vm "$vm" "$LOAD_TAG" "$CLIENT_DISK_GB" "$LOAD_MACHINE_TYPE" & pids+=($!)
@@ -272,7 +298,7 @@ cmd_up() {
   for vm in $(all_names); do
     until remote "$vm" true >/dev/null 2>&1; do sleep 5; done
   done
-  log "up: $N_SHARDS shards + coordinator in $ZONE, client + $N_LOAD load client(s) in $CLIENT_ZONE"
+  log "up: $N_SHARDS shards + coordinator$(uses_ff && echo ' + fast-forward server') in $ZONE, client + $N_LOAD load client(s) in $CLIENT_ZONE"
 }
 
 cmd_deploy() {
@@ -291,6 +317,9 @@ cmd_deploy() {
     ) & pids+=($!)
   done
   ( set -e; copy_to "$(coord_name)" "$bin/kd_coordinator"; log "$(coord_name) deployed" ) & pids+=($!)
+  for vm in $(ff_names); do
+    ( set -e; copy_to "$vm" "$bin/kd_ff_server"; log "$vm deployed" ) & pids+=($!)
+  done
   for vm in $(client_name) $(load_names); do
     ( set -e; copy_to "$vm" "$bin/kd_bench"; log "$vm deployed" ) & pids+=($!)
   done
@@ -358,12 +387,12 @@ cmd_start() {
           pkill -x aegon_masking_s || true
           $([[ "$HISTORY" == mysql ]] && start_mysql_cmd)
           $(local_masking_cmd)
-          $(start_server_cmd --dict aegon --log-capacity "$SHARD_LOG_CAPACITY" $(kzh_k_arg) --ivc "$IVC" --history-changes "$HISTORY_CHANGES" $(history_store_args) --mysql-db aegon --masking-control "0.0.0.0:$CONTROL_PORT" $(masking_servers_arg))
+          $(start_server_cmd --dict aegon --log-capacity "$SHARD_LOG_CAPACITY" $(kzh_k_arg) --ivc "$(shard_ivc)" --history-changes "$HISTORY_CHANGES" $(history_store_args) --mysql-db aegon --masking-control "0.0.0.0:$CONTROL_PORT" $(masking_servers_arg))
           if [ $MASKING = local ]; then
             for _ in \$(seq 1 900); do grep -q 'masking server .* attached' shard.log && exit 0; sleep 2; done
             cat masking.log shard.log; exit 1
           fi"
-        log "$vm: kd_shard_server (Aegon 2^$SHARD_LOG_CAPACITY, ivc=$IVC, masking=$MASKING, history=$HISTORY) up"
+        log "$vm: kd_shard_server (Aegon 2^$SHARD_LOG_CAPACITY, ivc=$(shard_ivc), masking=$MASKING, history=$HISTORY) up"
       else
         remote "$vm" "
           set -e
@@ -376,24 +405,45 @@ cmd_start() {
   done
   wait_all "${pids[@]}"
   start_coordinator
+  if uses_ff; then start_ff_server; fi
 }
 
 # A fresh kd_coordinator over the (freshly started) shards; waits until it
 # serves.
 start_coordinator() {
-  local shards
+  local shards ff=""
   shards="$(shard_addrs)"
+  if uses_ff; then ff="--fast-forward-server $(internal_ip "$FF_TAG"):$FF_PORT"; fi
   remote "$(coord_name)" "
     set -e
     pkill -x kd_coordinator || true
     sleep 1
     rm -f coordinator.log
     ulimit -n \$(ulimit -Hn)
-    setsid nohup ./kd_coordinator --dict $DICT --listen 0.0.0.0:$COORD_PORT --shards $shards \
+    setsid nohup ./kd_coordinator --dict $DICT --listen 0.0.0.0:$COORD_PORT --shards $shards $ff \
       > coordinator.log 2>&1 < /dev/null &
     for _ in \$(seq 1 120); do grep -q serving coordinator.log && exit 0; sleep 1; done
     cat coordinator.log; exit 1"
   log "$(coord_name): kd_coordinator over $N_SHARDS shards up"
+}
+
+# A fresh kd_ff_server (every shard's IVC) following the fresh coordinator;
+# waits until it serves (it first builds the SRS and the Nova parameters).
+start_ff_server() {
+  local coord
+  coord="$(internal_ip "$(coord_name)"):$COORD_PORT"
+  # shellcheck disable=SC2046 # kzh_k_arg is empty or two words
+  remote "$FF_TAG" "
+    set -e
+    pkill -x kd_ff_server || true
+    sleep 1
+    rm -f ff.log
+    export AEGON_SRS_CACHE=\$HOME/srs RUST_MIN_STACK=67108864
+    setsid nohup ./kd_ff_server --listen 0.0.0.0:$FF_PORT --coordinator $coord \
+      --log-capacity $SHARD_LOG_CAPACITY $(kzh_k_arg) > ff.log 2>&1 < /dev/null &
+    for _ in \$(seq 1 1800); do grep -q serving ff.log && exit 0; sleep 1; done
+    cat ff.log; exit 1"
+  log "$FF_TAG: kd_ff_server (IVC for $N_SHARDS shards) up"
 }
 
 cmd_run() {
@@ -455,6 +505,7 @@ cmd_progress() {
 cmd_stop() {
   for vm in $(client_name) $(load_names); do remote "$vm" "pkill -x kd_bench || true"; done
   remote "$(coord_name)" "pkill -x kd_coordinator || true"
+  for vm in $(ff_names); do remote "$vm" "pkill -x kd_ff_server || true"; done
   for i in $(seq 0 $((N_SHARDS - 1))); do remote "$(shard_name "$i")" "pkill -x kd_shard_server || true; pkill -x aegon_masking_s || true" & done
   wait; log "stopped"
 }
@@ -467,6 +518,7 @@ cmd_collect() {
   mkdir -p "$dest"
   copy_from "$(client_name)" "$RUN/*" "$dest/"
   copy_from "$(coord_name)" coordinator.log "$dest/coordinator.log" || true
+  for vm in $(ff_names); do copy_from "$vm" ff.log "$dest/ff.log" || true; done
   for vm in $(load_names); do
     copy_from "$vm" load.log "$dest/$vm.log" || true
   done
@@ -498,7 +550,7 @@ cmd_down() {
     # shellcheck disable=SC2086
     [[ -z "$vms" ]] || gc compute instances delete $vms --zone="$z" --quiet
   done
-  for fw in "$FW_SSH" "$FW_SHARD" "$FW_CONTROL" "$FW_COORD" "$FW_LOAD"; do
+  for fw in "$FW_SSH" "$FW_SHARD" "$FW_CONTROL" "$FW_COORD" "$FW_LOAD" "$FW_FF"; do
     gc compute firewall-rules delete "$fw" --quiet 2>/dev/null || true
   done
   gc compute routers nats delete "$NAT" --router="$ROUTER" --region="$REGION" --quiet 2>/dev/null || true
@@ -521,5 +573,5 @@ case "${1:-}" in
   collect) cmd_collect ;;
   status) cmd_status ;;
   down) cmd_down ;;
-  *) sed -n '2,81p' "$0"; exit 1 ;;
+  *) sed -n '2,89p' "$0"; exit 1 ;;
 esac

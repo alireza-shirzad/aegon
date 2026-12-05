@@ -111,6 +111,28 @@ impl<S: FastForwardScheme, R: ShardRouter, V: VectorCommitment> Handler
     }
 }
 
+/// Fast-forward from a prover apart from the shards.
+struct WithRemoteFastForward<S: FastForwardScheme, R: ShardRouter, V: VectorCommitment>(
+    Arc<Coord<S, R, V>>,
+    crate::remote::RemoteFastForward<S>,
+);
+
+#[async_trait]
+impl<S: FastForwardScheme, R: ShardRouter, V: VectorCommitment> Handler
+    for WithRemoteFastForward<S, R, V>
+{
+    type S = S;
+    type R = R;
+    type V = V;
+    fn dir(&self) -> &Coord<S, R, V> {
+        &self.0
+    }
+    async fn fast_forward(&self, label: &[u8]) -> Result<(Vec<u8>, u32)> {
+        let p = self.0.fast_forward_prove_via(label, &self.1).await?;
+        Ok((p.to_wire(), p.shard))
+    }
+}
+
 struct Service<H>(Arc<H>);
 
 /// Bytes sent to and received from all shards so far.
@@ -297,6 +319,22 @@ pub async fn serve_fast_forward<S: FastForwardScheme, R: ShardRouter, V: VectorC
     tls: Option<ServerTlsConfig>,
 ) -> std::io::Result<()> {
     serve_with(WithFastForward(dir), listener, tls).await
+}
+
+/// Like [`serve_fast_forward`], with fast-forward proofs from the prover
+/// `ff` (a [`crate::remote::serve_fast_forward_prover`] apart from the
+/// shards) instead of from the shards.
+pub async fn serve_remote_fast_forward<
+    S: FastForwardScheme,
+    R: ShardRouter,
+    V: VectorCommitment,
+>(
+    dir: Arc<Coord<S, R, V>>,
+    ff: crate::remote::RemoteFastForward<S>,
+    listener: TcpListener,
+    tls: Option<ServerTlsConfig>,
+) -> std::io::Result<()> {
+    serve_with(WithRemoteFastForward(dir, ff), listener, tls).await
 }
 
 async fn serve_with<H: Handler>(

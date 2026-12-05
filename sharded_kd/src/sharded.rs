@@ -545,6 +545,46 @@ impl<D: FastForwardServer, R: ShardRouter, V: VectorCommitment> ShardedDirectory
     }
 }
 
+impl<D: VkdServer, R: ShardRouter, V: VectorCommitment> ShardedDirectory<D, R, V>
+where
+    D::Scheme: FastForwardScheme,
+{
+    /// [`Self::fast_forward_prove`] with the shard's proof from `backend`
+    /// (a fast-forward server apart from the shards) instead of the shard.
+    /// The state lock is not held while `backend` proves, so publishes go
+    /// on meanwhile; the backend proves the shard epoch read here.
+    pub async fn fast_forward_prove_via<
+        B: crate::remote::FastForwardBackend<D::Scheme> + ?Sized,
+    >(
+        &self,
+        label: &[u8],
+        backend: &B,
+    ) -> Result<ShardedFastForwardProof<D::Scheme, R, V>> {
+        let (shard, route) = self.router.route(label, self.log_n);
+        let j = shard as usize;
+        let at = {
+            let st = self.state.read().await;
+            let g = st.epochs.len() - 1;
+            let e = &st.epochs[g];
+            ShardOpening {
+                global_epoch: g as u64,
+                vc_root: e.vc.clone(),
+                commitment: e.commitments[j].clone(),
+                opening: self.vc.open(&e.data, j),
+            }
+        };
+        let (inner, _) = backend
+            .fast_forward_prove(shard, D::Scheme::commitment_epoch(&at.commitment))
+            .await?;
+        Ok(ShardedFastForwardProof {
+            shard,
+            route,
+            at,
+            inner,
+        })
+    }
+}
+
 // ------------------------------------------------------------------ verifiers
 
 impl<S: FastForwardScheme, R: ShardRouter, V: VectorCommitment> ShardedParams<S, R, V> {

@@ -614,6 +614,120 @@ impl Ivc {
             st = self.folded_cv.wait(st).unwrap();
         }
     }
+
+    /// The fast-forward proof of `epoch`: its folded proof, compressed (or
+    /// from the cache), with the server time by part.
+    async fn prove(
+        self: &Arc<Self>,
+        epoch: u64,
+    ) -> Result<(AegonFastForwardProof, Vec<(String, u64)>)> {
+        // Wait (off the async runtime) for the epoch's fold.
+        let t = std::time::Instant::now();
+        let waiter = Arc::clone(self);
+        let folded = tokio::task::spawn_blocking(move || waiter.wait_folded(epoch))
+            .await
+            .map_err(|e| VkdError::Directory(format!("IVC wait failed: {e}")))??;
+        let wait_ns = t.elapsed().as_nanos() as u64;
+        let (params, mut parts) = {
+            let state = self.state.lock().unwrap();
+            let mut times: Vec<u64> = state.fold_ns.values().copied().collect();
+            times.sort_unstable();
+            let parts = vec![
+                ("wait_fold_ns".to_string(), wait_ns),
+                (
+                    "fold_ns".into(),
+                    state.fold_ns.get(&epoch).copied().unwrap_or(0),
+                ),
+                ("fold_backlog".into(), state.queued - state.folded_to),
+                ("folds".into(), times.len() as u64),
+                (
+                    "fold_median_ns".into(),
+                    times.get(times.len() / 2).copied().unwrap_or(0),
+                ),
+                ("fold_max_ns".into(), times.last().copied().unwrap_or(0)),
+            ];
+            if let Some(p) = state.compressed.get(&epoch) {
+                let mut all = vec![("cached".to_string(), 1), ("compress_ns".into(), 0)];
+                all.extend(parts);
+                return Ok((AegonFastForwardProof(Arc::clone(p)), all));
+            }
+            (Arc::clone(&self.ivc), parts)
+        };
+        let t = std::time::Instant::now();
+        let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+            let snark = compress(&params.params, &params.pk, &folded).map_err(dir_err)?;
+            bincode::serde::encode_to_vec(&snark, bincode::config::standard())
+                .map_err(|e| VkdError::Directory(format!("encode IVC proof: {e}")))
+        })
+        .await
+        .map_err(|e| VkdError::Directory(format!("IVC compression failed: {e}")))??;
+        let mut all = vec![
+            ("cached".to_string(), 0),
+            ("compress_ns".into(), t.elapsed().as_nanos() as u64),
+        ];
+        all.append(&mut parts);
+        let bytes = Arc::new(bytes);
+        let mut state = self.state.lock().unwrap();
+        state.compressed.insert(epoch, Arc::clone(&bytes));
+        keep_last(&mut state.compressed, IVC_RETAIN);
+        Ok((AegonFastForwardProof(bytes), all))
+    }
+}
+
+/// A dictionary's IVC run apart from the dictionary, e.g. on a server of
+/// its own: fed the dictionary's commitments in publish order, it folds
+/// them on a worker thread and answers fast-forward requests, as
+/// [`AegonVkd::with_ivc`] does in process. It needs nothing secret: an
+/// epoch's fold reads only its public commitment (the commitments and the
+/// value chain's blinding proof), so anyone holding the published
+/// commitments can run it. The dictionary must start at the canonical
+/// genesis ([`canonical_genesis`]).
+pub struct FastForwardProver(Arc<Ivc>);
+
+impl FastForwardProver {
+    /// Starts at the genesis epoch, with IVC parameters `ivc`
+    /// ([`AegonIvc::setup`] for the dictionary's context).
+    pub fn new(ivc: Arc<AegonIvc>) -> Result<Self> {
+        let prover =
+            IvcAuditProver::new(Arc::clone(&ivc.params), &canonical_genesis()).map_err(dir_err)?;
+        Ok(Self(Ivc::start(ivc, prover, 0)))
+    }
+
+    /// Checks that `genesis` is the canonical genesis commitment (the
+    /// dictionary's epoch 0, which this prover assumes).
+    pub fn check_genesis(genesis: &AegonCommitment) -> Result<()> {
+        if genesis.epoch != 0 || epoch_commitments(genesis) != canonical_genesis() {
+            return Err(VkdError::Invalid(
+                "the dictionary's genesis commitment is not canonical".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Queues the dictionary's next epoch, `c` (epoch [`Self::queued`] + 1),
+    /// for folding.
+    pub fn push(&self, c: &AegonCommitment) -> Result<()> {
+        let next = self.queued() + 1;
+        if c.epoch != next {
+            return Err(VkdError::Invalid(format!(
+                "IVC expects epoch {next}, got {}",
+                c.epoch
+            )));
+        }
+        self.0.enqueue(c)
+    }
+
+    /// The last epoch queued (0 before any).
+    pub fn queued(&self) -> u64 {
+        self.0.state.lock().unwrap().queued
+    }
+
+    /// The fast-forward proof of `epoch` (queued, and one of the last few
+    /// folded), with the time by part: waits for its fold, then compresses
+    /// it or returns the cached proof.
+    pub async fn prove(&self, epoch: u64) -> Result<(AegonFastForwardProof, Vec<(String, u64)>)> {
+        self.0.prove(epoch).await
+    }
 }
 
 fn keep_last<V>(m: &mut BTreeMap<u64, V>, n: usize) {
@@ -931,57 +1045,8 @@ where
             .ivc
             .clone()
             .ok_or_else(|| VkdError::Invalid("this dictionary does not run IVC".into()))?;
-        // Wait (off the async runtime) for the epoch's fold.
-        let t = std::time::Instant::now();
-        let waiter = Arc::clone(&ivc);
-        let folded = tokio::task::spawn_blocking(move || waiter.wait_folded(epoch))
-            .await
-            .map_err(|e| VkdError::Directory(format!("IVC wait failed: {e}")))??;
-        let wait_ns = t.elapsed().as_nanos() as u64;
-        let (params, mut parts) = {
-            let state = ivc.state.lock().unwrap();
-            let mut times: Vec<u64> = state.fold_ns.values().copied().collect();
-            times.sort_unstable();
-            let parts = vec![
-                ("wait_fold_ns".to_string(), wait_ns),
-                (
-                    "fold_ns".into(),
-                    state.fold_ns.get(&epoch).copied().unwrap_or(0),
-                ),
-                ("fold_backlog".into(), state.queued - state.folded_to),
-                ("folds".into(), times.len() as u64),
-                (
-                    "fold_median_ns".into(),
-                    times.get(times.len() / 2).copied().unwrap_or(0),
-                ),
-                ("fold_max_ns".into(), times.last().copied().unwrap_or(0)),
-            ];
-            if let Some(p) = state.compressed.get(&epoch) {
-                let mut all = vec![("cached".to_string(), 1), ("compress_ns".into(), 0)];
-                all.extend(parts);
-                *self.last_breakdown.lock().unwrap() = all;
-                return Ok(AegonFastForwardProof(Arc::clone(p)));
-            }
-            (Arc::clone(&ivc.ivc), parts)
-        };
-        let t = std::time::Instant::now();
-        let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-            let snark = compress(&params.params, &params.pk, &folded).map_err(dir_err)?;
-            bincode::serde::encode_to_vec(&snark, bincode::config::standard())
-                .map_err(|e| VkdError::Directory(format!("encode IVC proof: {e}")))
-        })
-        .await
-        .map_err(|e| VkdError::Directory(format!("IVC compression failed: {e}")))??;
-        let mut all = vec![
-            ("cached".to_string(), 0),
-            ("compress_ns".into(), t.elapsed().as_nanos() as u64),
-        ];
-        all.append(&mut parts);
-        *self.last_breakdown.lock().unwrap() = all;
-        let bytes = Arc::new(bytes);
-        let mut state = ivc.state.lock().unwrap();
-        state.compressed.insert(epoch, Arc::clone(&bytes));
-        keep_last(&mut state.compressed, IVC_RETAIN);
-        Ok(AegonFastForwardProof(bytes))
+        let (proof, parts) = ivc.prove(epoch).await?;
+        *self.last_breakdown.lock().unwrap() = parts;
+        Ok(proof)
     }
 }
