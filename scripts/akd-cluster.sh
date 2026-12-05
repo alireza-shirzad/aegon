@@ -64,7 +64,12 @@
 #          HISTORY=rocksdb|mysql|file|memory (the one database each shard
 #          keeps history records in; rocksdb: ~/aegon-history on the shard's
 #          disk; mysql: a MySQL on the shard, as AKD's; file: ~/aegon-history)
-#          HISTORY_CHANGES=1
+#          HISTORY_CHANGES=5 (changes each shard keeps per label: the
+#          deepest Aegon history query)
+#   History workload (all three): HISTORY_UPDATES=9 value changes per sampled
+#   label (10 changes with registration); HISTORY_WINDOW=1 (the main history
+#   query); HISTORY_DEPTHS: depths swept per level, default 1..HISTORY_CHANGES
+#   for Aegon, 1..10 for AKD (it keeps every version); IronDict skips it.
 #
 # Aegon shards are hiding. With MASKING=local each shard draws masking
 # packages from a masking server on its own VM (MASKING_PRODUCERS threads);
@@ -91,7 +96,14 @@ KZH_K="${KZH_K:-}"
 MASKING="${MASKING:-local}"
 MASKING_PRODUCERS="${MASKING_PRODUCERS:-4}"
 HISTORY="${HISTORY:-rocksdb}"
-HISTORY_CHANGES="${HISTORY_CHANGES:-1}"
+HISTORY_CHANGES="${HISTORY_CHANGES:-5}"
+HISTORY_UPDATES="${HISTORY_UPDATES:-9}"
+HISTORY_WINDOW="${HISTORY_WINDOW:-1}"
+case "$DICT" in
+  aegon) default_depths=$(seq -s, 1 "$HISTORY_CHANGES") ;;
+  *) default_depths=$(seq -s, 1 10) ;;
+esac
+HISTORY_DEPTHS="${HISTORY_DEPTHS:-$default_depths}"
 # Aegon keeps every label's history record on the shard's disk: measured
 # 117 GB of records at 90% of 2^23 slots (about 15.5 KB per label, 21 KB near
 # full), 4x that at 2^25. On disk a record takes about 1.0x its size in a
@@ -420,7 +432,8 @@ cmd_run() {
     ulimit -n \$(ulimit -Hn)
     setsid nohup ./kd_bench --mode sharded --client-threads 1 --dict $DICT --iron-seed $IRON_SEED \
       --shard-log-capacity $SHARD_LOG_CAPACITY --coordinator $coord --n-shards $N_SHARDS $extra \
-      --history-window $HISTORY_CHANGES \
+      --history-window $HISTORY_WINDOW --history-updates $HISTORY_UPDATES \
+      --history-depths $HISTORY_DEPTHS \
       --output $RUN/result.json $args \
       > $RUN/bench.log 2>&1 < /dev/null &
     echo started"
@@ -504,5 +517,5 @@ case "${1:-}" in
   collect) cmd_collect ;;
   status) cmd_status ;;
   down) cmd_down ;;
-  *) sed -n '2,73p' "$0"; exit 1 ;;
+  *) sed -n '2,78p' "$0"; exit 1 ;;
 esac
