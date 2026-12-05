@@ -58,7 +58,9 @@ The JSON schema of `bench-results/akd-mysql/*.json` (nothing removed), plus:
 | Field | Meaning |
 | :--- | :--- |
 | `verify_lookup_{value,history}_ns` | client verification only |
-| `client_e2e_lookup_{value,history}_ns` | server call + client verification |
+| `client_e2e_lookup_{value,history}_ns` | total time the client waits: from building the request to a verified proof; equals `rtt_*` + `client_processing_*` |
+| `rtt_lookup_{value,history}_ns` | round trip: from sending the request to having the reply (network, gRPC framing, and the coordinator's time); the network's share is `rtt` − `coordinator` |
+| `client_processing_lookup_{value,history}_ns` | the client's own work: encoding the request, decoding the proof and verifying it |
 | `audit_verify_ns` | auditor verification of one epoch, on one thread (AKD's verifier would otherwise use every core) |
 | `shard_server_{value,history}_ns` | sharded: the shard's own proving time |
 | `shard_overhead_bytes`, `akd_*_proof_bytes` | sharded: bytes added by sharding, and the directory's own proofs (named for AKD; IronDict's for IronDict) |
@@ -86,6 +88,7 @@ statistics once per level after every timed phase.
 
 `history_depths.samples[]` has one query per sampled label per depth in
 `--history-depths` (default `1`): `entries`, `complete`,
+`total_ns` (= `rtt_ns` + `client_processing_ns`, as for lookups),
 `coordinator_ns`, `shard_server_ns`, `verify_ns`, `bytes`, and the
 breakdown below. `history_depths.summary` gives per depth the number
 verified and the medians. AKD's `full` is `HistoryParams::Complete`, and
@@ -151,7 +154,12 @@ coordinator-shard round trip), and `shard_server_*_ns` is the shard's
 proving alone. Each comes back with its own reply, so the split is exact
 under concurrency. `audit_invariance_ns` is the slowest shard's proving
 time (shards prove in parallel); `server_fetch_ns` adds collecting the
-proofs over the network. The memory entries per phase are `shards`,
+proofs over the network. Audit and fast-forward samples also carry
+`rtt_ns`, `client_processing_ns` (decoding and verification) and
+`client_e2e_ns`; for audits these leave out building the auditor from the
+board between the two. Throughput latencies are round trips plus decoding,
+with no verification (the client machine would bound them otherwise).
+The memory entries per phase are `shards`,
 `coordinator` and `client`.
 `*_lookup_*_bytes` are what the client receives (sharded: including the
 sharding overhead and framing); `akd_*_proof_bytes` are the bare AKD proofs

@@ -370,6 +370,11 @@ fn ns(t: Instant) -> u64 {
     t.elapsed().as_nanos() as u64
 }
 
+/// Median of a lookup field, in ms.
+fn med_ms(v: &[LookupSample], f: impl Fn(&LookupSample) -> u64) -> f64 {
+    pct(v.iter().map(|s| f(s) as f64 / 1e6).collect(), 50.0)
+}
+
 fn bincode_len<T: serde::Serialize>(t: &T) -> u64 {
     bincode::serialize(t).map(|v| v.len() as u64).unwrap_or(0)
 }
@@ -461,12 +466,19 @@ type Auditor<S> = ShardedAuditor<S, EcVrfRouter, MerkleVc>;
 struct Measured {
     value_ns: u64,
     value_verify_ns: u64,
+    /// Round trip, client processing (codec and verification), total.
+    value_rtt_ns: u64,
+    value_processing_ns: u64,
+    value_total_ns: u64,
     value_bytes: u64,
     inner_value_bytes: u64,
     data_bytes: u64,
     ok_v: bool,
     hist_ns: u64,
     hist_verify_ns: u64,
+    hist_rtt_ns: u64,
+    hist_processing_ns: u64,
+    hist_total_ns: u64,
     hist_bytes: u64,
     inner_hist_bytes: u64,
     entries: u64,
@@ -610,9 +622,9 @@ impl<S: BenchScheme> ShardedTarget<S> {
         let (dir, params) = (&self.dir, &self.params);
         let mut m = Measured::default();
         let top = dir.top().await.expect("top");
-        let t = Instant::now();
+        let start = Instant::now();
         let served = dir.lookup(label).await.expect("lookup");
-        m.value_ns = ns(t);
+        m.value_ns = ns(start);
         let p = served.proof;
         s.shard_idx = p.shard;
         s.shard_server_value_ns = served.shard_server_ns;
@@ -621,6 +633,9 @@ impl<S: BenchScheme> ShardedTarget<S> {
         let t = Instant::now();
         m.ok_v = params.verify_lookup(&top, label, &p).is_ok();
         m.value_verify_ns = ns(t);
+        m.value_total_ns = ns(start);
+        m.value_rtt_ns = served.rtt_ns;
+        m.value_processing_ns = served.codec_ns + m.value_verify_ns;
         if m.ok_v {
             let client =
                 S::lookup_client_breakdown(&params.inner, &p.at.commitment, label, &p.inner);
@@ -634,9 +649,9 @@ impl<S: BenchScheme> ShardedTarget<S> {
         s.shard_overhead_bytes = p.overhead_bytes() as u64;
 
         let q = Self::history_query(dir, &self.epochs, label).await;
-        let t = Instant::now();
+        let start = Instant::now();
         let served = dir.history(label, &q).await.expect("history");
-        m.hist_ns = ns(t);
+        m.hist_ns = ns(start);
         let h = served.proof;
         s.shard_server_history_ns = served.shard_server_ns;
         s.coordinator_history_ns = served.coordinator_ns;
@@ -645,6 +660,9 @@ impl<S: BenchScheme> ShardedTarget<S> {
         let t = Instant::now();
         m.ok_h = params.verify_history(&top, board, label, &q, &h).is_ok();
         m.hist_verify_ns = ns(t);
+        m.hist_total_ns = ns(start);
+        m.hist_rtt_ns = served.rtt_ns;
+        m.hist_processing_ns = served.codec_ns + m.hist_verify_ns;
         if m.ok_h {
             let cs: Vec<_> = h.at.iter().map(|o| o.commitment.clone()).collect();
             let client = S::history_client_breakdown(&params.inner, &cs, label, &h.inner);
@@ -664,9 +682,11 @@ impl<S: BenchScheme> ShardedTarget<S> {
         if g == 0 {
             return false;
         }
-        let t = Instant::now();
+        let start = Instant::now();
         let a = dir.audit(g - 1).await.expect("audit");
-        s.server_fetch_ns = ns(t);
+        s.server_fetch_ns = ns(start);
+        s.rtt_ns = a.rtt_ns;
+        let codec_ns = a.codec_ns;
         // Shards prove in parallel; generation time is the slowest one.
         s.audit_invariance_ns = a.shard_server_ns.iter().copied().max().unwrap_or(0);
         let p = a.proof;
@@ -684,6 +704,10 @@ impl<S: BenchScheme> ShardedTarget<S> {
         let next = self.board[g as usize];
         (s.audit_verify_ok, s.audit_verify_ns) =
             on_one_thread(async move { auditor.verify_next(&next, &p).await.is_ok() }).await;
+        // Not timed as one span: the auditor's set-up (from the board and
+        // past commitments) between fetch and verification is not counted.
+        s.client_processing_ns = codec_ns + s.audit_verify_ns;
+        s.client_e2e_ns = s.rtt_ns + s.client_processing_ns;
         (s.prev_epoch, s.next_epoch) = (g - 1, g);
         true
     }
@@ -702,7 +726,7 @@ impl<S: BenchScheme> ShardedTarget<S> {
         })
         .expect("this directory answers history depths");
         let top = dir.top().await.expect("top");
-        let t = Instant::now();
+        let start = Instant::now();
         let served = match dir.history(&label, &n).await {
             Ok(h) => h,
             Err(e) => {
@@ -710,14 +734,16 @@ impl<S: BenchScheme> ShardedTarget<S> {
                                "error": e.to_string() })
             }
         };
-        let client_ns = ns(t);
+        let client_ns = ns(start);
         let (coordinator_ns, shard_server_ns) = (served.coordinator_ns, served.shard_server_ns);
+        let (rtt_ns, codec_ns) = (served.rtt_ns, served.codec_ns);
         let server_parts = served.breakdown;
         let h = served.proof;
         let board = |e: u64| self.board.get(e as usize).cloned();
         let t = Instant::now();
         let ok = params.verify_history(&top, board, &label, &n, &h).is_ok();
         let verify_ns = ns(t);
+        let total_ns = ns(start);
         let breakdown_map = if ok {
             let cs: Vec<_> = h.at.iter().map(|o| o.commitment.clone()).collect();
             breakdown(
@@ -734,6 +760,9 @@ impl<S: BenchScheme> ShardedTarget<S> {
             "entries": S::history_entries(&h.inner),
             "complete": S::history_complete(&h.inner),
             "client_ns": client_ns,
+            "rtt_ns": rtt_ns,
+            "client_processing_ns": codec_ns + verify_ns,
+            "total_ns": total_ns,
             "coordinator_ns": coordinator_ns,
             "shard_server_ns": shard_server_ns,
             "verify_ns": verify_ns,
@@ -762,6 +791,9 @@ fn history_depth_summary(depths: &[String], samples: &[serde_json::Value]) -> se
                 "verified": ok.len(),
                 "median_shard_server_ms": med("shard_server_ns") / 1e6,
                 "median_verify_ms": med("verify_ns") / 1e6,
+                "median_rtt_ms": med("rtt_ns") / 1e6,
+                "median_client_processing_ms": med("client_processing_ns") / 1e6,
+                "median_total_ms": med("total_ns") / 1e6,
                 "median_bytes": med("bytes"),
                 "median_entries": med("entries"),
             })
@@ -778,6 +810,7 @@ impl<S: BenchScheme + FastForwardScheme> ShardedTarget<S> {
         let t = Instant::now();
         let served = dir.fast_forward_prove(label).await.expect("fast-forward");
         let fetch_ns = ns(t);
+        let (rtt_ns, codec_ns) = (served.rtt_ns, served.codec_ns);
         let p = served.proof;
         let mut s = FastForwardSample {
             sample_idx,
@@ -785,6 +818,7 @@ impl<S: BenchScheme + FastForwardScheme> ShardedTarget<S> {
             global_epoch: top.epoch,
             shard_epoch: S::commitment_epoch(&p.at.commitment),
             server_fetch_ns: fetch_ns,
+            rtt_ns,
             shard_server_ns: served.shard_server_ns,
             proof_bytes: p.to_wire().len() as u64,
             inner_proof_bytes: p.inner.to_wire().len() as u64,
@@ -806,6 +840,8 @@ impl<S: BenchScheme + FastForwardScheme> ShardedTarget<S> {
                 async move { params.fast_forward_verify(&top, &label, &p).await.is_ok() },
             )
             .await;
+        s.client_processing_ns = codec_ns + s.verify_ns;
+        s.client_e2e_ns = fetch_ns + s.verify_ns;
         s
     }
 }
@@ -981,6 +1017,8 @@ impl Target {
                 let t = Instant::now();
                 m.ok_v = AkdScheme::verify_lookup(pp, cur, &label, &p).is_ok();
                 m.value_verify_ns = ns(t);
+                (m.value_rtt_ns, m.value_processing_ns) = (m.value_ns, m.value_verify_ns);
+                m.value_total_ns = m.value_ns + m.value_verify_ns;
                 m.value_bytes = p.to_wire().len() as u64;
                 m.inner_value_bytes = m.value_bytes;
                 m.data_bytes = AkdScheme::value_len(&p);
@@ -1001,6 +1039,8 @@ impl Target {
                 )
                 .is_ok();
                 m.hist_verify_ns = ns(t);
+                (m.hist_rtt_ns, m.hist_processing_ns) = (m.hist_ns, m.hist_verify_ns);
+                m.hist_total_ns = m.hist_ns + m.hist_verify_ns;
                 m.inner_hist_bytes = AkdScheme::history_bytes(&h);
                 m.hist_bytes = m.inner_hist_bytes;
                 m.entries = AkdScheme::history_entries(&h);
@@ -1038,8 +1078,12 @@ impl Target {
         // Real verification.
         s.verify_lookup_value_ns = m.value_verify_ns;
         s.verify_lookup_history_ns = m.hist_verify_ns;
-        s.client_e2e_lookup_value_ns = m.value_ns + m.value_verify_ns;
-        s.client_e2e_lookup_history_ns = m.hist_ns + m.hist_verify_ns;
+        s.client_e2e_lookup_value_ns = m.value_total_ns;
+        s.client_e2e_lookup_history_ns = m.hist_total_ns;
+        s.rtt_lookup_value_ns = m.value_rtt_ns;
+        s.rtt_lookup_history_ns = m.hist_rtt_ns;
+        s.client_processing_lookup_value_ns = m.value_processing_ns;
+        s.client_processing_lookup_history_ns = m.hist_processing_ns;
         s.verify_ok = m.ok_v && m.ok_h;
         s.akd_value_proof_bytes = m.inner_value_bytes;
         s.akd_history_proof_bytes = m.inner_hist_bytes;
@@ -1379,11 +1423,16 @@ async fn main() {
         }
         let bad = lookups.iter().filter(|s| !s.verify_ok).count();
         eprintln!(
-            "  lookup: median server {:.2} ms, verify {:.2} ms, {} B; history verify {:.2} ms; {bad} failed verification",
-            pct(lookups.iter().map(|s| s.server_lookup_value_ns as f64 / 1e6).collect(), 50.0),
-            pct(lookups.iter().map(|s| s.verify_lookup_value_ns as f64 / 1e6).collect(), 50.0),
+            "  lookup: median total {:.2} ms = round trip {:.2} + client {:.2} (verify {:.2}), {} B; \
+             history total {:.2} ms = round trip {:.2} + client {:.2}; {bad} failed verification",
+            med_ms(&lookups, |s| s.client_e2e_lookup_value_ns),
+            med_ms(&lookups, |s| s.rtt_lookup_value_ns),
+            med_ms(&lookups, |s| s.client_processing_lookup_value_ns),
+            med_ms(&lookups, |s| s.verify_lookup_value_ns),
             pct(lookups.iter().map(|s| s.value_lookup_total_bytes as f64).collect(), 50.0) as u64,
-            pct(lookups.iter().map(|s| s.verify_lookup_history_ns as f64 / 1e6).collect(), 50.0),
+            med_ms(&lookups, |s| s.client_e2e_lookup_history_ns),
+            med_ms(&lookups, |s| s.rtt_lookup_history_ns),
+            med_ms(&lookups, |s| s.client_processing_lookup_history_ns),
         );
 
         // AKD and Aegon: history at several depths, on the same labels.
@@ -1402,10 +1451,13 @@ async fn main() {
                 let summary = history_depth_summary(&args.history_depths, &samples);
                 for d in summary.as_array().into_iter().flatten() {
                     eprintln!(
-                        "  history depth {}: {}/{} verified, shard {:.1} ms, verify {:.1} ms, {} B, {} entries",
+                        "  history depth {}: {}/{} verified, total {:.1} ms = round trip {:.1} + client {:.1}; shard {:.1} ms, verify {:.1} ms, {} B, {} entries",
                         d["depth"].as_str().unwrap_or("?"),
                         d["verified"],
                         d["queries"],
+                        d["median_total_ms"].as_f64().unwrap_or(0.0),
+                        d["median_rtt_ms"].as_f64().unwrap_or(0.0),
+                        d["median_client_processing_ms"].as_f64().unwrap_or(0.0),
                         d["median_shard_server_ms"].as_f64().unwrap_or(0.0),
                         d["median_verify_ms"].as_f64().unwrap_or(0.0),
                         d["median_bytes"],

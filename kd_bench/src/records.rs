@@ -68,9 +68,23 @@ pub struct LookupSample {
     /// Client verification time only (sharded: routing VRF + Merkle path + AKD verify).
     pub verify_lookup_value_ns: u64,
     pub verify_lookup_history_ns: u64,
-    /// Server call (incl. network in the sharded bench) + verification.
+    /// Total time the client waits: from building the request to having
+    /// verified the proof (the round trip and the client's processing).
     pub client_e2e_lookup_value_ns: u64,
     pub client_e2e_lookup_history_ns: u64,
+    /// Round trip: from sending the request to having the reply (network,
+    /// gRPC framing and the coordinator's time). Unsharded: the shard call,
+    /// decoding included.
+    #[serde(default)]
+    pub rtt_lookup_value_ns: u64,
+    #[serde(default)]
+    pub rtt_lookup_history_ns: u64,
+    /// The client's processing: encoding the request, decoding the proof
+    /// and verifying it (`client_e2e` minus the round trip).
+    #[serde(default)]
+    pub client_processing_lookup_value_ns: u64,
+    #[serde(default)]
+    pub client_processing_lookup_history_ns: u64,
     pub verify_ok: bool,
     // --- added: sharding ---
     pub shard_idx: u32,
@@ -110,6 +124,15 @@ pub struct AuditSample {
     /// Auditor verification time, single-threaded (sharded: all changed shards, sequentially).
     pub audit_verify_ns: u64,
     pub audit_verify_ok: bool,
+    /// Sharded: the round trip of fetching the proof (see `LookupSample`).
+    #[serde(default)]
+    pub rtt_ns: u64,
+    /// Sharded: the auditor's processing (decoding and verification).
+    #[serde(default)]
+    pub client_processing_ns: u64,
+    /// Sharded: total, from the request to the verified proof.
+    #[serde(default)]
+    pub client_e2e_ns: u64,
     /// Updates published in the audited epoch.
     pub audit_epoch_updates: u64,
     /// Shards audited (every shard, once sharded).
@@ -149,6 +172,15 @@ pub struct FastForwardSample {
     /// Client verification time, single-threaded.
     pub verify_ns: u64,
     pub verify_ok: bool,
+    /// The round trip of fetching the proof (see `LookupSample`).
+    #[serde(default)]
+    pub rtt_ns: u64,
+    /// The client's processing: encoding, decoding and verification.
+    #[serde(default)]
+    pub client_processing_ns: u64,
+    /// Total, from the request to the verified proof.
+    #[serde(default)]
+    pub client_e2e_ns: u64,
     /// Sharded proof (routing, VC opening, shard commitment, IVC proof).
     pub proof_bytes: u64,
     /// The shard's IVC proof alone.

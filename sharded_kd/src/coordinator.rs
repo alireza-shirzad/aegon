@@ -321,6 +321,11 @@ pub struct Served<T> {
     pub shard_server_ns: u64,
     /// The shard's time by part (lookup, history, fast-forward).
     pub breakdown: Vec<(String, u64)>,
+    /// Client side: the round trip, from sending the request to having
+    /// the reply (network, the coordinator's time and gRPC framing).
+    pub rtt_ns: u64,
+    /// Client side: encoding the request and decoding the proof.
+    pub codec_ns: u64,
 }
 
 /// A publish, as the coordinator reports it.
@@ -344,6 +349,10 @@ pub struct Audited<S: VkdScheme> {
     pub coordinator_ns: u64,
     /// Each shard's time proving its part.
     pub shard_server_ns: Vec<u64>,
+    /// Client side: the round trip (see [`Served::rtt_ns`]).
+    pub rtt_ns: u64,
+    /// Client side: decoding the proof.
+    pub codec_ns: u64,
 }
 
 /// Statistics of the coordinator and its shards.
@@ -381,12 +390,22 @@ fn top_of(r: pb::TopReply) -> Result<Option<TopCommitment>> {
     }))
 }
 
-fn served<T: Wire>(r: pb::ProofReply) -> Result<Served<T>> {
+fn ns_since(t: Instant) -> u64 {
+    t.elapsed().as_nanos() as u64
+}
+
+/// Decodes a proof reply; `encode_ns` is the time spent building the
+/// request, `rtt_ns` the round trip.
+fn served<T: Wire>(r: pb::ProofReply, encode_ns: u64, rtt_ns: u64) -> Result<Served<T>> {
+    let t = Instant::now();
+    let proof = T::from_wire(&r.proof)?;
     Ok(Served {
-        proof: T::from_wire(&r.proof)?,
+        proof,
         coordinator_ns: r.coordinator_ns,
         shard_server_ns: r.shard_server_ns,
         breakdown: unstats(r.breakdown),
+        rtt_ns,
+        codec_ns: encode_ns + ns_since(t),
     })
 }
 
@@ -472,18 +491,28 @@ impl<S: VkdScheme, R: ShardRouter, V: VectorCommitment> RemoteCoordinator<S, R, 
         F: FnOnce(CoordinatorClient<Channel>, Request<Req>) -> Fut,
         Fut: Future<Output = std::result::Result<Response<Resp>, Status>>,
     {
+        self.timed_call(req, rpc).await.map(|(r, _)| r)
+    }
+
+    /// [`Self::call`], with the round trip in ns: from sending the request
+    /// (once a slot is free) to having the reply.
+    async fn timed_call<Req, Resp, F, Fut>(&self, req: Req, rpc: F) -> Result<(Resp, u64)>
+    where
+        F: FnOnce(CoordinatorClient<Channel>, Request<Req>) -> Fut,
+        Fut: Future<Output = std::result::Result<Response<Resp>, Status>>,
+    {
         let _permit = self.permits.acquire().await.expect("semaphore closed");
-        rpc(self.client(), Request::new(req))
-            .await
-            .map(Response::into_inner)
-            .map_err(|s| {
-                let m = format!("coordinator {}: {}", self.addr, s.message());
-                match s.code() {
-                    tonic::Code::NotFound => VkdError::NotFound(m),
-                    tonic::Code::InvalidArgument => VkdError::Invalid(m),
-                    _ => VkdError::Directory(m),
-                }
-            })
+        let t = Instant::now();
+        let r = rpc(self.client(), Request::new(req)).await;
+        let rtt_ns = ns_since(t);
+        r.map(|r| (r.into_inner(), rtt_ns)).map_err(|s| {
+            let m = format!("coordinator {}: {}", self.addr, s.message());
+            match s.code() {
+                tonic::Code::NotFound => VkdError::NotFound(m),
+                tonic::Code::InvalidArgument => VkdError::Invalid(m),
+                _ => VkdError::Directory(m),
+            }
+        })
     }
 
     /// The latest top commitment.
@@ -560,13 +589,15 @@ impl<S: VkdScheme, R: ShardRouter, V: VectorCommitment> RemoteCoordinator<S, R, 
 
     /// Proves the current value of `label`.
     pub async fn lookup(&self, label: &[u8]) -> Result<Served<ShardedLookupProof<S, R, V>>> {
+        let t = Instant::now();
         let req = pb::LabelRequest {
             label: label.to_vec(),
         };
-        served(
-            self.call(req, |mut c, r| async move { c.lookup(r).await })
-                .await?,
-        )
+        let encode_ns = ns_since(t);
+        let (r, rtt_ns) = self
+            .timed_call(req, |mut c, r| async move { c.lookup(r).await })
+            .await?;
+        served(r, encode_ns, rtt_ns)
     }
 
     /// Answers a history query for `label`.
@@ -575,27 +606,33 @@ impl<S: VkdScheme, R: ShardRouter, V: VectorCommitment> RemoteCoordinator<S, R, 
         label: &[u8],
         params: &S::HistoryParams,
     ) -> Result<Served<ShardedHistoryProof<S, R, V>>> {
+        let t = Instant::now();
         let req = pb::HistoryRequest {
             label: label.to_vec(),
             params: params.to_wire(),
         };
-        served(
-            self.call(req, |mut c, r| async move { c.history(r).await })
-                .await?,
-        )
+        let encode_ns = ns_since(t);
+        let (r, rtt_ns) = self
+            .timed_call(req, |mut c, r| async move { c.history(r).await })
+            .await?;
+        served(r, encode_ns, rtt_ns)
     }
 
     /// Proves global epoch `prev_epoch + 1` validly follows `prev_epoch`.
     pub async fn audit(&self, prev_epoch: u64) -> Result<Audited<S>> {
-        let r = self
-            .call(pb::AuditRequest { prev_epoch }, |mut c, r| async move {
+        let (r, rtt_ns) = self
+            .timed_call(pb::AuditRequest { prev_epoch }, |mut c, r| async move {
                 c.audit(r).await
             })
             .await?;
+        let t = Instant::now();
+        let proof = ShardedAuditProof::from_wire(&r.proof)?;
         Ok(Audited {
-            proof: ShardedAuditProof::from_wire(&r.proof)?,
+            proof,
             coordinator_ns: r.coordinator_ns,
             shard_server_ns: r.shard_server_ns,
+            rtt_ns,
+            codec_ns: ns_since(t),
         })
     }
 
@@ -619,12 +656,14 @@ impl<S: FastForwardScheme, R: ShardRouter, V: VectorCommitment> RemoteCoordinato
         &self,
         label: &[u8],
     ) -> Result<Served<ShardedFastForwardProof<S, R, V>>> {
+        let t = Instant::now();
         let req = pb::LabelRequest {
             label: label.to_vec(),
         };
-        served(
-            self.call(req, |mut c, r| async move { c.fast_forward(r).await })
-                .await?,
-        )
+        let encode_ns = ns_since(t);
+        let (r, rtt_ns) = self
+            .timed_call(req, |mut c, r| async move { c.fast_forward(r).await })
+            .await?;
+        served(r, encode_ns, rtt_ns)
     }
 }
