@@ -207,7 +207,29 @@ where
     // one `publish`. `None` when no publish is in flight.
     pending: Option<PendingPublish<E, P>>,
 
+    // The last publish's time by part.
+    publish_cost: PublishCost,
+
     _phantom: PhantomData<H>,
+}
+
+/// A publish's time by part, in ns (see [`Aegon::last_publish_cost`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PublishCost {
+    /// The data commitments: walks for new labels, the `index` and
+    /// `value` deltas and their commitments.
+    pub commit_ns: u64,
+    /// The audit chains: Fiat-Shamir scalars, and `rand += r · Δ` on the
+    /// polynomials, commitments and opening states.
+    pub rand_update_ns: u64,
+    /// The audit proof: re-randomising `rand_value`'s hiding scalar and
+    /// the Schnorr proof of the residue (hiding SRS only).
+    pub audit_proof_ns: u64,
+    /// History: the plain openings of `rand_value` and `rand_index` taken
+    /// before the update, at each changed or registered slot.
+    pub history_open_ns: u64,
+    /// History: the openings after the update and writing the records.
+    pub history_record_ns: u64,
 }
 
 /// Self-contained snapshot of an [`Aegon`]'s live state — everything
@@ -483,6 +505,7 @@ where
             history: Box::new(MemoryHistoryStore::default()),
             history_retention: DEFAULT_HISTORY_RETENTION,
             pending: None,
+            publish_cost: PublishCost::default(),
             _phantom: PhantomData,
         })
     }
@@ -685,6 +708,7 @@ where
             history: Box::new(MemoryHistoryStore::default()),
             history_retention: DEFAULT_HISTORY_RETENTION,
             pending: None,
+            publish_cost: PublishCost::default(),
             _phantom: PhantomData,
         })
     }
@@ -857,7 +881,10 @@ where
     where
         P::Proof: Clone,
     {
+        let t = std::time::Instant::now();
         let (new_index_com, new_value_com) = self.commit_data(updates)?;
+        let commit_ns = t.elapsed().as_nanos() as u64;
+        let t = std::time::Instant::now();
         let new_r_index = self.audit_fs.chain_scalar(
             super::audit_fs::CHAIN_INDEX,
             self.r_index,
@@ -868,7 +895,16 @@ where
             self.r_value,
             &[new_value_com],
         );
-        self.advance_epoch(new_r_index, new_r_value)
+        let chain_ns = t.elapsed().as_nanos() as u64;
+        let c = self.advance_epoch(new_r_index, new_r_value)?;
+        self.publish_cost.commit_ns = commit_ns;
+        self.publish_cost.rand_update_ns += chain_ns;
+        Ok(c)
+    }
+
+    /// The last [`Self::publish`]'s time by part.
+    pub fn last_publish_cost(&self) -> PublishCost {
+        self.publish_cost
     }
 
     /// First half of a publish: assign slots, apply the writes to the
@@ -1258,6 +1294,7 @@ where
                 .collect::<Result<_, AegonError>>()?
         };
         let _history_before_ms = _history_t.elapsed().as_secs_f64() * 1000.0;
+        let history_open_ns = _history_t.elapsed().as_nanos() as u64;
 
         // Update rand polynomials in place: `rand_{n+1} = rand_n + r · ∆`,
         // using the explicit delta polynomials stashed by phase 1 (we
@@ -1346,6 +1383,8 @@ where
         // Done BEFORE the post-update openings below so the cached
         // non-zk openings later get re-masked against `tau_fresh`,
         // matching what's now in the hiding commitment.
+        let rand_update_ns = _rand_update_t.elapsed().as_nanos() as u64;
+        let _audit_proof_t = std::time::Instant::now();
         let audit_value_blinding_proof = if self.prover_param.is_zk() {
             let mut audit_rng = audit_path_csprng();
             let pp = self.prover_param.as_ref();
@@ -1382,6 +1421,7 @@ where
             // is needed.
             None
         };
+        let audit_proof_ns = _audit_proof_t.elapsed().as_nanos() as u64;
         #[cfg(feature = "tracing_instrument")]
         drop(_combine_rand_span);
         log_rss_ctx("phase2.post_rand_combine", &format!("epoch={}", _rss_epoch));
@@ -1425,6 +1465,13 @@ where
 
         let _history_after_t = std::time::Instant::now();
         self.record_history(writes, before)?;
+        self.publish_cost = PublishCost {
+            commit_ns: 0,
+            rand_update_ns,
+            audit_proof_ns,
+            history_open_ns,
+            history_record_ns: _history_after_t.elapsed().as_nanos() as u64,
+        };
         if super::instrument::publish_profile_enabled() {
             eprintln!(
                 "[pub-profile] phase2.history: {:.3} ms (before {:.3} ms)",

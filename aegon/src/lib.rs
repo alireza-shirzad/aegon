@@ -61,7 +61,7 @@ pub use hash::{
 pub use history::{verify_history, verify_history_label, verify_history_value};
 pub use history_store::{FileHistoryStore, HistoryStore, MemoryHistoryStore};
 pub use presets::optimal_kzh_k;
-pub use server::Aegon;
+pub use server::{Aegon, PublishCost};
 pub use sigma::BlindingEqProof;
 pub use types::{
     AegonPcs, AuditState, EpochCommitment, HistoryCost, HistoryMode, HistoryProof, Label,

@@ -280,7 +280,8 @@ impl<H: Handler> Shard for Service<H> {
             .map(|u| (u.label, u.value))
             .collect();
         let dir = self.0.dir();
-        self.reply(false, async { Ok(dir.publish(updates).await?.to_wire()) })
+        // With the directory's time by part (`last_server_breakdown`).
+        self.reply(true, async { Ok(dir.publish(updates).await?.to_wire()) })
             .await
     }
 

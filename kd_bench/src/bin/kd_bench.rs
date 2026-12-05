@@ -478,12 +478,38 @@ struct PublishTiming {
     /// (epoch and digest, 40 bytes) and every shard's commitment.
     board_top_bytes: u64,
     board_shard_commitments_bytes: u64,
+    /// The slowest shard's publish time by part, as it reports it.
+    slowest_shard_parts: BTreeMap<String, u64>,
 }
 
 impl PublishTiming {
     fn board_bytes(&self) -> u64 {
         self.board_top_bytes + self.board_shard_commitments_bytes
     }
+}
+
+/// The slowest shard's median time per part over `samples`, as
+/// "; slowest shard: commit 1.2 ms, ..." (empty if the shards report no
+/// parts).
+fn publish_parts_line(samples: &[BTreeMap<String, u64>]) -> String {
+    let mut keys: Vec<&String> = samples.iter().flat_map(|p| p.keys()).collect();
+    keys.sort();
+    keys.dedup();
+    if keys.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = keys
+        .iter()
+        .map(|k| {
+            let v = samples
+                .iter()
+                .map(|p| p.get(*k).copied().unwrap_or(0) as f64)
+                .collect();
+            let name = k.trim_start_matches("publish.").trim_end_matches("_ns");
+            format!("{name} {:.1} ms", pct(v, 50.0) / 1e6)
+        })
+        .collect();
+    format!("; slowest shard: {}", parts.join(", "))
 }
 
 /// Totals over a level's preload publishes.
@@ -493,6 +519,8 @@ struct PublishTotals {
     to_shards_bytes: u64,
     from_shards_bytes: u64,
     board_bytes: u64,
+    /// Each epoch's slowest shard's publish time by part, summed.
+    slowest_shard_parts_ns: BTreeMap<String, u64>,
 }
 
 impl PublishTotals {
@@ -501,6 +529,9 @@ impl PublishTotals {
         self.to_shards_bytes += t.to_shards_bytes;
         self.from_shards_bytes += t.from_shards_bytes;
         self.board_bytes += t.board_bytes();
+        for (k, v) in &t.slowest_shard_parts {
+            *self.slowest_shard_parts_ns.entry(k.clone()).or_default() += v;
+        }
     }
 }
 
@@ -636,7 +667,18 @@ impl<S: BenchScheme> ShardedTarget<S> {
         self.epochs = Arc::new(commitments.iter().map(S::commitment_epoch).collect());
         self.board.push(top);
         self.follow(top).await;
-        let max_shard = r.shard_ns.iter().max().copied().unwrap_or(0);
+        let (slowest, max_shard) = r
+            .shard_ns
+            .iter()
+            .copied()
+            .enumerate()
+            .max_by_key(|&(_, ns)| ns)
+            .unwrap_or((0, 0));
+        let slowest_shard_parts = r
+            .shard_breakdown
+            .get(slowest)
+            .map(|v| v.iter().cloned().collect())
+            .unwrap_or_default();
         PublishTiming {
             total_ms: r.total_ns as f64 / 1e6,
             route_ms: r.route_ns as f64 / 1e6,
@@ -645,6 +687,7 @@ impl<S: BenchScheme> ShardedTarget<S> {
             from_shards_bytes: p.from_shards_bytes,
             board_top_bytes: 8 + top.digest.len() as u64,
             board_shard_commitments_bytes,
+            slowest_shard_parts,
         }
     }
 
@@ -1073,6 +1116,7 @@ impl Target {
                     from_shards_bytes: 0,
                     board_top_bytes: board,
                     board_shard_commitments_bytes: 0,
+                    slowest_shard_parts: BTreeMap::new(),
                 }
             }
             Self::ShardedAkd(t) => t.publish(batch).await,
@@ -1739,6 +1783,21 @@ async fn main() {
             );
         }
         eprintln!("  preload wall {:.1}s", t_pre.elapsed().as_secs_f64());
+        if !preload_totals.slowest_shard_parts_ns.is_empty() {
+            let parts: Vec<String> = preload_totals
+                .slowest_shard_parts_ns
+                .iter()
+                .map(|(k, v)| {
+                    let name = k.trim_start_matches("publish.").trim_end_matches("_ns");
+                    format!("{name} {:.1} s", *v as f64 / 1e9)
+                })
+                .collect();
+            eprintln!(
+                "  preload, slowest shard per epoch, summed over {} epochs: {}",
+                preload_totals.epochs,
+                parts.join(", ")
+            );
+        }
         memory.push(phase_entry(
             "preload",
             target.phase_memory(&args.mysql).await,
@@ -1901,6 +1960,7 @@ async fn main() {
         for &bs in &args.publish_batch_sizes {
             let (mut total, mut route, mut shard) = (vec![], vec![], vec![]);
             let (mut to_shards, mut from_shards, mut board) = (vec![], vec![], vec![]);
+            let mut parts = vec![];
             for _ in 0..args.publish_samples_per_batch {
                 let batch = (current..current + bs as u64)
                     .map(|i| (label_of(i), value_of(i, 0)))
@@ -1914,6 +1974,7 @@ async fn main() {
                 to_shards.push(t.to_shards_bytes);
                 from_shards.push(t.from_shards_bytes);
                 board.push((t.board_top_bytes, t.board_shard_commitments_bytes));
+                parts.push(t.slowest_shard_parts);
             }
             let mut b = PublishBatchSample::new(bs, total, board.first().map_or(0, |b| b.0 + b.1));
             b.samples_route_ms = route;
@@ -1923,12 +1984,16 @@ async fn main() {
             b.board_top_bytes = board.first().map_or(0, |b| b.0);
             b.samples_board_shard_commitments_bytes = board.iter().map(|b| b.1).collect();
             eprintln!(
-                "  publish batch={bs}: median {:.1} ms, {} B to shards, {} B from shards, {} B to the board",
+                "  publish batch={bs}: median {:.1} ms, {} B to shards, {} B from shards, {} B to the board{}",
                 b.median_ms,
                 b.samples_bytes_to_shards.first().copied().unwrap_or(0),
                 b.samples_bytes_from_shards.first().copied().unwrap_or(0),
-                b.total_commit_bytes
+                b.total_commit_bytes,
+                publish_parts_line(&parts),
             );
+            if parts.iter().any(|p| !p.is_empty()) {
+                b.samples_slowest_shard_parts = parts;
+            }
             publish_batches.push(b);
         }
 
@@ -1969,7 +2034,11 @@ async fn main() {
             }
             let m = target.phase_memory(&args.mysql).await;
             shard_stats = m["shards"].clone();
-            let phase = if history { "throughput_history" } else { "throughput" };
+            let phase = if history {
+                "throughput_history"
+            } else {
+                "throughput"
+            };
             memory.push(phase_entry(phase, m));
         }
         let masking = masking_state(&args.masking_controls).await;

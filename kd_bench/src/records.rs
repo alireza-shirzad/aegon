@@ -283,6 +283,12 @@ pub struct PublishBatchSample {
     pub board_top_bytes: u64,
     #[serde(default)]
     pub samples_board_shard_commitments_bytes: Vec<u64>,
+    /// Per sample, the slowest shard's publish time by part, as the shard
+    /// reports it (Aegon, IronDict: `publish.commit_ns`,
+    /// `publish.rand_update_ns`, `publish.audit_proof_ns`, and history
+    /// parts; AKD reports none).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub samples_slowest_shard_parts: Vec<std::collections::BTreeMap<String, u64>>,
 }
 
 impl PublishBatchSample {
@@ -308,6 +314,7 @@ impl PublishBatchSample {
             samples_bytes_from_shards: vec![],
             board_top_bytes: 0,
             samples_board_shard_commitments_bytes: vec![],
+            samples_slowest_shard_parts: vec![],
         }
     }
 }

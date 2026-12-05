@@ -76,7 +76,11 @@ message PublishReply {
   // Coordinator-shard traffic of the publish, as gRPC messages.
   uint64 to_shards_bytes = 7;
   uint64 from_shards_bytes = 8;
+  // Each shard's publish time by part, as the shard reports it.
+  repeated Stats shard_breakdown = 9;
 }
+
+message Stats { repeated Stat stats = 1; }
 
 message HistoryRequest {
   bytes label = 1;

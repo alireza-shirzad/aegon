@@ -176,6 +176,9 @@ pub struct PublishReport {
     pub route_ns: u64,
     /// Wall time of each shard's publish.
     pub shard_ns: Vec<u64>,
+    /// Each shard's publish time by part, as the shard reports it
+    /// (`VkdServer::last_server_breakdown`; empty if it does not).
+    pub shard_breakdown: Vec<Vec<(String, u64)>>,
     /// Time to recompute the vector commitment.
     pub vc_ns: u64,
     /// End-to-end time.
@@ -332,19 +335,24 @@ impl<D: VkdServer, R: ShardRouter, V: VectorCommitment> ShardedDirectory<D, R, V
             tasks.push(tokio::spawn(async move {
                 let t = Instant::now();
                 let r = shard.publish(group).await;
-                (j, r, t.elapsed().as_nanos() as u64)
+                let ns = t.elapsed().as_nanos() as u64;
+                // Read right away: publishes hold the write lock, so no
+                // other call on this shard overwrites it in between.
+                (j, r, ns, shard.last_server_breakdown())
             }));
         }
 
         let last = st.epochs.last().unwrap();
         let mut commitments = last.commitments.clone();
         let mut shard_ns = vec![0; self.shards.len()];
+        let mut shard_breakdown = vec![Vec::new(); self.shards.len()];
         let mut first_err = None;
         for t in tasks {
-            let (j, r, ns) = t
+            let (j, r, ns, parts) = t
                 .await
                 .map_err(|e| VkdError::Directory(format!("shard task failed: {e}")))?;
             shard_ns[j] = ns;
+            shard_breakdown[j] = parts;
             match r {
                 Ok(c) => {
                     let (old, new) = (
@@ -386,6 +394,7 @@ impl<D: VkdServer, R: ShardRouter, V: VectorCommitment> ShardedDirectory<D, R, V
         let report = PublishReport {
             route_ns,
             shard_ns,
+            shard_breakdown,
             vc_ns,
             total_ns: t0.elapsed().as_nanos() as u64,
         };

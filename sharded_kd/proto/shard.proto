@@ -54,7 +54,7 @@ message Reply {
   bytes payload = 1;
   // Time the server spent computing it.
   uint64 server_ns = 2;
-  // Lookup, history and fast-forward: that time by part.
+  // Lookup, history, fast-forward and publish: that time by part.
   repeated Stat breakdown = 3;
   // History with `current_epoch` set: the epochs the proof needs.
   repeated uint64 epochs = 4;

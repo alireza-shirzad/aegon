@@ -206,6 +206,11 @@ impl<H: Handler> Coordinator for Service<H> {
             total_ns: r.total_ns,
             to_shards_bytes: after.0 - before.0,
             from_shards_bytes: after.1 - before.1,
+            shard_breakdown: r
+                .shard_breakdown
+                .into_iter()
+                .map(|v| pb::Stats { stats: stats(v) })
+                .collect(),
         }))
     }
 
@@ -599,6 +604,11 @@ impl<S: VkdScheme, R: ShardRouter, V: VectorCommitment> RemoteCoordinator<S, R, 
             report: PublishReport {
                 route_ns: r.route_ns,
                 shard_ns: r.shard_ns,
+                shard_breakdown: r
+                    .shard_breakdown
+                    .into_iter()
+                    .map(|s| unstats(s.stats))
+                    .collect(),
                 vc_ns: r.vc_ns,
                 total_ns: r.total_ns,
             },

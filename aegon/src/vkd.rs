@@ -812,7 +812,7 @@ where
     async fn publish(&self, updates: Vec<(Label, Value)>) -> Result<AegonCommitment> {
         let for_table = updates.clone();
         let ivc = self.ivc.clone();
-        let c = self
+        let (c, cost) = self
             .blocking(move |a| {
                 let mut a = a.write().unwrap();
                 let c = a.publish(&updates).map_err(dir_err)?;
@@ -821,10 +821,20 @@ where
                 if let Some(ivc) = &ivc {
                     ivc.enqueue(&c)?;
                 }
-                Ok(c)
+                Ok((c, a.last_publish_cost()))
             })
             .await?;
         self.values.write().unwrap().extend(for_table);
+        *self.last_breakdown.lock().unwrap() = vec![
+            ("publish.commit_ns".to_string(), cost.commit_ns),
+            ("publish.rand_update_ns".to_string(), cost.rand_update_ns),
+            ("publish.audit_proof_ns".to_string(), cost.audit_proof_ns),
+            ("publish.history_open_ns".to_string(), cost.history_open_ns),
+            (
+                "publish.history_record_ns".to_string(),
+                cost.history_record_ns,
+            ),
+        ];
         Ok(c)
     }
 
