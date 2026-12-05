@@ -2181,6 +2181,7 @@ dependencies = [
  "mysql_async",
  "prost",
  "rand 0.9.2",
+ "rayon",
  "rocksdb",
  "serde",
  "serde_json",

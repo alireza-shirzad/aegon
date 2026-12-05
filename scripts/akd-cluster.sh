@@ -6,7 +6,7 @@
 #
 # Commands:
 #   up       VPC + Cloud NAT + firewall + N shard VMs + a coordinator VM + a
-#            client VM (+ N_CLIENTS-1 load-client VMs)
+#            client VM (+ N_LOAD load-client VMs), clients in CLIENT_ZONE
 #   deploy   Build kd_shard_server, kd_coordinator, kd_bench (and
 #            aegon_masking_server) locally, copy them (and, for AKD, install
 #            Docker)
@@ -35,20 +35,25 @@
 # stable and representative of a modest client machine. Highmem (16 GB)
 # because the benchmark derives Aegon's and IronDict's verifier keys from a
 # test SRS it generates itself, which peaks at 7.5 GB at 2^25 slots (a real
-# client would download the key). For more throughput than one
-# small client can drive, N_CLIENTS > 1 adds load-client VMs
-# (LOAD_MACHINE_TYPE, kd-load-1...; they load no parameters): the throughput sweep splits its concurrency over the
-# client and them and merges the results; each reports its CPU use, and a
-# step where a client is above 85% is flagged client-bound. Latency and
-# verification are measured on the client alone, with no other load.
+# client would download the key). It decodes and verifies on one thread
+# (kd_bench --client-threads 1). The clients run in another region
+# (CLIENT_ZONE, default us-east1-b, about 1,000 km from us-central1), so
+# client latency includes a realistic wide-area round trip.
+#
+# The throughput sweep runs on N_LOAD load-client VMs (LOAD_MACHINE_TYPE,
+# kd-load-1..., in CLIENT_ZONE; they load no parameters and do not verify):
+# it splits each level's concurrency over them and merges the results; each
+# reports its CPU use, and a level where one is above 85% is flagged
+# client-bound. With N_LOAD=0 the client runs the sweep itself.
 # Client -> coordinator -> shards is gRPC. VMs have no external IPs; SSH goes through IAP and
-# outbound traffic through Cloud NAT.
+# outbound traffic through Cloud NAT (server region only; the clients need
+# no internet access).
 #
 # Environment (defaults):
 #   PROJECT=aegon-507615  ZONE=us-central1-a  N_SHARDS=8  DICT=akd
 #   MACHINE_TYPE=n2-standard-16  SHARD_DISK_GB=500 (akd) / 100 (irondict) /
 #     Aegon: by HISTORY, see aegon_disk_gb (rocksdb: 250 up to 2^23 slots, 400 at 2^24, 750 at 2^25)
-#   CLIENT_MACHINE_TYPE=n2-highmem-2  N_CLIENTS=1
+#   CLIENT_ZONE=us-east1-b  CLIENT_MACHINE_TYPE=n2-highmem-2  N_LOAD=4
 #   LOAD_MACHINE_TYPE=n2-standard-2  COORD_DISK_GB=50
 #   CLIENT_DISK_GB=20
 #   MYSQL_BUFFER_POOL=36G (akd) / 4G (aegon)  RUN=run-<timestamp>
@@ -77,7 +82,8 @@ DICT="${DICT:-akd}"
 MACHINE_TYPE="${MACHINE_TYPE:-n2-standard-16}"
 CLIENT_MACHINE_TYPE="${CLIENT_MACHINE_TYPE:-n2-highmem-2}"
 LOAD_MACHINE_TYPE="${LOAD_MACHINE_TYPE:-n2-standard-2}"
-N_CLIENTS="${N_CLIENTS:-1}"
+CLIENT_ZONE="${CLIENT_ZONE:-us-east1-b}"
+N_LOAD="${N_LOAD:-4}"
 SHARD_LOG_CAPACITY="${SHARD_LOG_CAPACITY:-23}"
 IRON_SEED="${IRON_SEED:-1}"
 IVC="${IVC:-true}"
@@ -146,15 +152,19 @@ die() { echo "error: $*" >&2; exit 1; }
 shard_name() { echo "${SHARD_TAG}-$1"; }
 coord_name() { echo "${COORD_TAG}"; }
 client_name() { echo "${CLIENT_TAG}"; }
-load_names() { local i; for ((i = 1; i < N_CLIENTS; i++)); do echo "${LOAD_TAG}-$i"; done; }
+load_names() { local i; for ((i = 1; i <= N_LOAD; i++)); do echo "${LOAD_TAG}-$i"; done; }
+# Clients run in CLIENT_ZONE, servers in ZONE.
+vm_zone() { case "$1" in "$CLIENT_TAG"|"$LOAD_TAG"-*) echo "$CLIENT_ZONE" ;; *) echo "$ZONE" ;; esac; }
 history_store_args() {
   echo "--history-store $HISTORY --history-path \$HOME/aegon-history"
 }
 all_names() { for i in $(seq 0 $((N_SHARDS - 1))); do shard_name "$i"; done; coord_name; client_name; load_names; }
 
-remote() { local vm="$1"; shift; gc compute ssh "$vm" --zone="$ZONE" --tunnel-through-iap --quiet --command="$*"; }
-copy_to() { local vm="$1"; shift; gc compute scp --zone="$ZONE" --tunnel-through-iap --quiet "$@" "$vm:"; }
-internal_ip() { gc compute instances describe "$1" --zone="$ZONE" --format='value(networkInterfaces[0].networkIP)'; }
+remote() { local vm="$1"; shift; gc compute ssh "$vm" --zone="$(vm_zone "$vm")" --tunnel-through-iap --quiet --command="$*"; }
+copy_to() { local vm="$1"; shift; gc compute scp --zone="$(vm_zone "$vm")" --tunnel-through-iap --quiet "$@" "$vm:"; }
+# Copies remote files of VM $1 (paths $2) to $3.
+copy_from() { gc compute scp --zone="$(vm_zone "$1")" --tunnel-through-iap --quiet "$1:$2" "$3"; }
+internal_ip() { gc compute instances describe "$1" --zone="$(vm_zone "$1")" --format='value(networkInterfaces[0].networkIP)'; }
 shard_addrs() {
   local out=()
   for i in $(seq 0 $((N_SHARDS - 1))); do out+=("$(internal_ip "$(shard_name "$i")"):${SHARD_PORT}"); done
@@ -179,7 +189,7 @@ local_masking_cmd() {
 
 [[ $((N_SHARDS & (N_SHARDS - 1))) -eq 0 && $N_SHARDS -gt 0 ]] || die "N_SHARDS must be a power of two"
 [[ "$DICT" == akd || "$DICT" == irondict || "$DICT" == aegon ]] || die "DICT must be akd, irondict or aegon"
-[[ "$N_CLIENTS" =~ ^[1-9][0-9]*$ ]] || die "N_CLIENTS must be at least 1"
+[[ "$N_LOAD" =~ ^[0-9]+$ ]] || die "N_LOAD must be a number"
 
 # Waits for the given background PIDs; fails if any of them failed.
 wait_all() {
@@ -190,11 +200,12 @@ wait_all() {
 
 create_vm() {
   local name="$1" tag="$2" disk="$3" type="$4"
-  if gc compute instances describe "$name" --zone="$ZONE" >/dev/null 2>&1; then
+  local zone; zone="$(vm_zone "$name")"
+  if gc compute instances describe "$name" --zone="$zone" >/dev/null 2>&1; then
     log "$name exists"; return
   fi
-  log "creating $name ($type, ${disk}GB pd-ssd)"
-  gc compute instances create "$name" --zone="$ZONE" --machine-type="$type" \
+  log "creating $name ($type, ${disk}GB pd-ssd, $zone)"
+  gc compute instances create "$name" --zone="$zone" --machine-type="$type" \
     --network="$NETWORK" --no-address --tags="$tag" \
     --image-family="$IMAGE_FAMILY" --image-project=ubuntu-os-cloud \
     --boot-disk-size="${disk}GB" --boot-disk-type=pd-ssd >/dev/null
@@ -245,7 +256,7 @@ cmd_up() {
   for vm in $(all_names); do
     until remote "$vm" true >/dev/null 2>&1; do sleep 5; done
   done
-  log "up: $N_SHARDS shards + coordinator + $N_CLIENTS client(s) in $ZONE"
+  log "up: $N_SHARDS shards + coordinator in $ZONE, client + $N_LOAD load client(s) in $CLIENT_ZONE"
 }
 
 cmd_deploy() {
@@ -407,7 +418,7 @@ cmd_run() {
     if pgrep -x kd_bench >/dev/null; then echo 'kd_bench is already running' >&2; exit 1; fi
     mkdir -p $RUN
     ulimit -n \$(ulimit -Hn)
-    setsid nohup ./kd_bench --mode sharded --dict $DICT --iron-seed $IRON_SEED \
+    setsid nohup ./kd_bench --mode sharded --client-threads 1 --dict $DICT --iron-seed $IRON_SEED \
       --shard-log-capacity $SHARD_LOG_CAPACITY --coordinator $coord --n-shards $N_SHARDS $extra \
       --history-window $HISTORY_CHANGES \
       --output $RUN/result.json $args \
@@ -437,20 +448,20 @@ leftover_vms() { gc compute instances list --filter="name~^${PREFIX}-" --format=
 cmd_collect() {
   local dest="$REPO/bench-results/$DICT-sharded/$RUN"
   mkdir -p "$dest"
-  gc compute scp --zone="$ZONE" --tunnel-through-iap --quiet "$(client_name):$RUN/*" "$dest/"
-  gc compute scp --zone="$ZONE" --tunnel-through-iap --quiet "$(coord_name):coordinator.log" "$dest/coordinator.log" || true
+  copy_from "$(client_name)" "$RUN/*" "$dest/"
+  copy_from "$(coord_name)" coordinator.log "$dest/coordinator.log" || true
   for vm in $(load_names); do
-    gc compute scp --zone="$ZONE" --tunnel-through-iap --quiet "$vm:load.log" "$dest/$vm.log" || true
+    copy_from "$vm" load.log "$dest/$vm.log" || true
   done
   for i in $(seq 0 $((N_SHARDS - 1))); do
-    gc compute scp --zone="$ZONE" --tunnel-through-iap --quiet "$(shard_name "$i"):shard.log" "$dest/shard$i.log" || true
+    copy_from "$(shard_name "$i")" shard.log "$dest/shard$i.log" || true
     if [[ "$DICT" == akd || ( "$DICT" == aegon && "$HISTORY" == mysql ) ]]; then
       remote "$(shard_name "$i")" "sudo du -sb /var/lib/kd-mysql | cut -f1" > "$dest/shard$i.mysql_bytes" || true
     fi
   done
   if [[ "$DICT" == aegon ]]; then
     for i in $(seq 0 $((N_SHARDS - 1))); do
-      gc compute scp --zone="$ZONE" --tunnel-through-iap --quiet "$(shard_name "$i"):masking.log" "$dest/masking$i.log" || true
+      copy_from "$(shard_name "$i")" masking.log "$dest/masking$i.log" || true
     done
   fi
   log "collected into $dest"
@@ -464,9 +475,12 @@ cmd_status() {
 
 cmd_down() {
   log "deleting VMs"
-  local vms; vms="$(leftover_vms)"
-  # shellcheck disable=SC2086
-  [[ -z "$vms" ]] || gc compute instances delete $vms --zone="$ZONE" --quiet
+  local z vms
+  for z in "$ZONE" "$CLIENT_ZONE"; do
+    vms="$(gc compute instances list --filter="name~^${PREFIX}- AND zone:$z" --format="value(name)")"
+    # shellcheck disable=SC2086
+    [[ -z "$vms" ]] || gc compute instances delete $vms --zone="$z" --quiet
+  done
   for fw in "$FW_SSH" "$FW_SHARD" "$FW_CONTROL" "$FW_COORD" "$FW_LOAD"; do
     gc compute firewall-rules delete "$fw" --quiet 2>/dev/null || true
   done
@@ -490,5 +504,5 @@ case "${1:-}" in
   collect) cmd_collect ;;
   status) cmd_status ;;
   down) cmd_down ;;
-  *) sed -n '2,68p' "$0"; exit 1 ;;
+  *) sed -n '2,73p' "$0"; exit 1 ;;
 esac

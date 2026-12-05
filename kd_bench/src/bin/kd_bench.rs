@@ -331,6 +331,12 @@ struct Args {
     /// that share the throughput sweep's concurrency with this client.
     #[arg(long, value_delimiter = ',')]
     load_clients: Vec<String>,
+    /// Threads for the client's own work (decoding and verifying proofs):
+    /// the size of this process's global rayon pool, which also caps the
+    /// pools multi-scalar multiplications build. 1 measures a client on one
+    /// core. The throughput sweep is unaffected when load clients run it.
+    #[arg(long, default_value_t = 1)]
+    client_threads: usize,
     /// Load mode: the address to serve the load-control service on.
     #[arg(long, default_value = "0.0.0.0:7600")]
     load_listen: String,
@@ -1276,12 +1282,15 @@ async fn throughput_sweep(
     let warmup = Duration::from_secs(args.throughput_warmup_secs);
     let window = Duration::from_secs(args.throughput_window_secs);
     let epochs = h.epochs();
-    let k = 1 + loaders.len();
+    // With load clients, they alone generate the load: this client stays a
+    // one-thread measuring client (`--client-threads`).
+    let k = loaders.len().max(1);
+    let main_share = |c: usize| if loaders.is_empty() { c } else { 0 };
     let mut out = Vec::new();
     for &c in &args.throughput_concurrencies {
         let share = |i: usize| c / k + usize::from(i < c % k);
         let remote = loaders.iter().enumerate().map(|(i, (addr, client))| {
-            let (mut client, addr, n) = (client.clone(), addr.clone(), share(i + 1));
+            let (mut client, addr, n) = (client.clone(), addr.clone(), share(i));
             let req = kd_bench::load::RunRequest {
                 concurrency: n as u32,
                 warmup_ms: warmup.as_millis() as u64,
@@ -1304,7 +1313,15 @@ async fn throughput_sweep(
                 Some((addr, n, r))
             }
         });
-        let local = closed_loop(h.clone(), share(0), warmup, window, history, total, 0x42);
+        let local = closed_loop(
+            h.clone(),
+            main_share(c),
+            warmup,
+            window,
+            history,
+            total,
+            0x42,
+        );
         let (local, remote) = tokio::join!(local, futures_util::future::join_all(remote));
 
         let mut lat_us = Vec::new();
@@ -1323,14 +1340,16 @@ async fn throughput_sweep(
                 });
                 lat_us.extend(lat);
             };
-        add(
-            "main".into(),
-            share(0),
-            local.lat_us,
-            local.errors,
-            local.window_s,
-            local.cpu_pct,
-        );
+        if main_share(c) > 0 {
+            add(
+                "main".into(),
+                main_share(c),
+                local.lat_us,
+                local.errors,
+                local.window_s,
+                local.cpu_pct,
+            );
+        }
         for (addr, n, r) in remote.into_iter().flatten() {
             if first_error.is_none() && !r.first_error.is_empty() {
                 first_error = Some(format!("{addr}: {}", r.first_error));
@@ -1474,6 +1493,10 @@ async fn main() {
     if let Mode::Load = args.mode {
         return serve_load(&args).await;
     }
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(args.client_threads.max(1))
+        .build_global()
+        .expect("the global rayon pool is configured once, at start-up");
     assert!(
         args.history_window > 0,
         "--history-window must be at least 1"
@@ -1916,6 +1939,8 @@ fn write_output(
             "mode": mode,
             "harness": "kd_bench (aegon/kd_bench, real verification timings)",
             "n_shards": n_shards,
+            "client_threads": args.client_threads,
+            "load_clients": args.load_clients.len(),
             "log_n_shards": log_n,
             // Log2 of each shard's slots (IronDict, Aegon: the polynomial's
             // size).

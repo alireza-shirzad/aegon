@@ -35,18 +35,23 @@ client is an `n2-highmem-2` (`CLIENT_MACHINE_TYPE`): a small machine with
 verification times it records are stable and representative of a modest
 client. It has 16 GB because the benchmark derives Aegon's and IronDict's
 verifier keys from a test SRS it generates itself (7.5 GB peak at 2^25
-slots; a real client would download the key). With 8 shards that is 8 x 16 + 16 + 2 = 146 N2 vCPUs.
+slots; a real client would download the key). With 8 shards and 4 load clients that is 8 x 16 + 16 = 144 N2 vCPUs in
+us-central1 and 2 + 4 x 2 = 10 in us-east1.
 
-For more throughput than one small client can drive, `N_CLIENTS=4` (say)
-adds load-client VMs `kd-load-1..3`, `n2-standard-2`s (`LOAD_MACHINE_TYPE`,
-2 vCPUs each; they load no parameters).
-`run` starts `kd_bench --mode load` on each; the throughput sweep then
-splits every concurrency level evenly over the client and the load clients
-and merges their requests. Each client reports its CPU use over the window,
-and a level where any client is above 85% is marked `client_bound` (and
-printed as CLIENT-BOUND): add load clients and rerun the sweep. Latency and
-verification are still measured on the client alone, with no other load.
-`down` fails loudly if any VM is left.
+The clients run in another region: `CLIENT_ZONE` (default `us-east1-b`,
+South Carolina, about 1,000 km from the servers in `us-central1-a`, Iowa),
+so the latency the client records includes a wide-area round trip, as a
+messaging user's would. The client decodes and verifies on one thread
+(`kd_bench --client-threads 1`).
+
+The throughput sweep runs on `N_LOAD` (default 4) load-client VMs
+`kd-load-1..N`, `n2-standard-2`s (`LOAD_MACHINE_TYPE`) in `CLIENT_ZONE`;
+they load no parameters and do not verify. `run` starts `kd_bench --mode
+load` on each, and the sweep splits every concurrency level over them and
+merges their requests. Each reports its CPU use over the window, and a
+level where any is above 85% is marked `client_bound` (printed as
+CLIENT-BOUND): add load clients. With `N_LOAD=0` the client runs the sweep
+itself.
 
 ## Aegon specifics
 
