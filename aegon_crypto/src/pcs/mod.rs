@@ -217,6 +217,36 @@ pub trait PolynomialCommitmentScheme<E: Pairing> {
         _transcript: &mut Self::Transcript,
     ) -> Result<bool, PCSError>;
 
+    /// Verifies several independent openings, each with its own
+    /// commitment, point, claimed value, proof and transcript. True iff
+    /// every opening verifies. The default verifies them one at a time;
+    /// a scheme may instead check them together (KZH-k does: one
+    /// randomized multi-pairing for all of them).
+    fn verify_many<'a>(
+        verifier_param: &Self::VerifierParam,
+        items: Vec<(
+            &'a Self::Commitment,
+            &'a Self::Point,
+            &'a E::ScalarField,
+            &'a Self::Proof,
+            Self::Transcript,
+        )>,
+    ) -> Result<bool, PCSError> {
+        for (commitment, point, value, proof, mut transcript) in items {
+            if !Self::verify(
+                verifier_param,
+                commitment,
+                point,
+                value,
+                proof,
+                &mut transcript,
+            )? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn batch_verify(
         _verifier_param: &Self::VerifierParam,
         _commitments: &[Self::Commitment],

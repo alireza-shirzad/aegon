@@ -102,6 +102,13 @@ pub struct KZHK<E: Pairing, T = DefaultTranscript<<E as Pairing>::ScalarField>> 
     k: usize,
 }
 
+/// Randomness for hiding terms (commitment blinding `tau`, masking
+/// polynomials `r`). Never `test_rng`: its seed is fixed, so every hiding
+/// term would be the same, known value.
+fn fresh_rng() -> rand::rngs::ThreadRng {
+    rand::thread_rng()
+}
+
 impl<E, T> PolynomialCommitmentScheme<E> for KZHK<E, T>
 where
     E: Pairing,
@@ -358,6 +365,21 @@ where
         result
     }
 
+    /// Verifies independent openings together. See
+    /// [`Self::verify_many_inner`].
+    fn verify_many<'a>(
+        verifier_param: &Self::VerifierParam,
+        items: Vec<(
+            &'a Self::Commitment,
+            &'a Self::Point,
+            &'a E::ScalarField,
+            &'a Self::Proof,
+            T,
+        )>,
+    ) -> Result<bool, PCSError> {
+        Self::verify_many_inner(verifier_param, items)
+    }
+
     /// Verifies a batch opening proof against a set of commitments and
     /// claimed evaluations at a shared point.
     fn batch_verify(
@@ -483,7 +505,11 @@ where
             pp.is_zk(),
             "generate_masking_package: prover param must be hiding (zk SRS)"
         );
-        let r_poly = rand_sparse_mle(num_vars, pp.get_hiding_sparsity().unwrap(), &mut test_rng());
+        let r_poly = rand_sparse_mle(
+            num_vars,
+            pp.get_hiding_sparsity().unwrap(),
+            &mut fresh_rng(),
+        );
         let r_poly_wrapped = DenseOrSparseMLE::Sparse(r_poly.clone());
         let (r_hide, mut r_state) = Self::commit(pp, &r_poly_wrapped)?;
         let rho = *r_state.get_tau();
@@ -570,7 +596,7 @@ impl<E: Pairing, T: FsTranscript<E::ScalarField>> KZHK<E, T> {
         poly: &DenseOrSparseMLE<E::ScalarField>,
     ) -> Result<(KZHKCommitment<E>, KZHKState<E>), PCSError> {
         let pp: &KZHKProverParam<E> = prover_param.borrow();
-        let tau = E::ScalarField::rand(&mut test_rng());
+        let tau = E::ScalarField::rand(&mut fresh_rng());
         let blinding = Some((tau, pp.get_h()));
         let com = match poly {
             DenseOrSparseMLE::Dense(poly) => Self::commit_dense_inner(pp, poly, blinding)?,
@@ -672,7 +698,7 @@ impl<E: Pairing, T: FsTranscript<E::ScalarField>> KZHK<E, T> {
         let r_poly: SparseMultilinearExtension<E::ScalarField> = rand_sparse_mle(
             polynomial.num_vars(),
             prover_param.get_hiding_sparsity().unwrap(),
-            &mut test_rng(),
+            &mut fresh_rng(),
         );
         let r_poly_wrapped = DenseOrSparseMLE::Sparse(r_poly.clone());
         let (r_hide, mut r_state) = Self::commit(prover_param, &r_poly_wrapped)?;
@@ -859,10 +885,12 @@ impl<E: Pairing, T: FsTranscript<E::ScalarField>> KZHK<E, T> {
         let pairing_loop_span = tracing::debug_span!("KZH::Verify::PairingLoop");
         let pairing_loop_guard = pairing_loop_span.enter();
 
-        // TODO: See if it's worth it to randomely combine all multi-pairings
+        // Prepared once: every level pairs against the same `-V`.
+        // (`verify_many` combines the levels of many openings into one
+        // multi-pairing.)
+        let minus_v_prepared = <E as Pairing>::G2Prepared::from(verifier_param.get_minus_v());
         for (j, point_part) in decomposed_point.iter().take(k - 1).enumerate() {
             let cj_prepared = <E as Pairing>::G1Prepared::from(cj);
-            let minus_v_prepared = <E as Pairing>::G2Prepared::from(verifier_param.get_minus_v());
 
             let mut g1_terms = Vec::with_capacity(1 + proof.get_d()[j].len());
             let mut g2_terms = Vec::with_capacity(1 + verifier_param.get_v_mat()[j].len());
@@ -936,6 +964,191 @@ impl<E: Pairing, T: FsTranscript<E::ScalarField>> KZHK<E, T> {
         };
         drop(eval_check_guard);
         Ok(eval_ok)
+    }
+
+    /// Checks independent openings with one randomized test instead of
+    /// one [`Self::verify`] each.
+    ///
+    /// Opening `i` passes [`Self::verify_non_zk`] (on its linearized
+    /// instance, for a hiding proof) iff, for every level `j < k-1`,
+    /// `e(C_ij, -V) * prod_l e(D_ij[l], V_j[l]) = 1`, where `C_i0` is the
+    /// (linearized) commitment and `C_i(j+1)` the fold of row `D_ij` at
+    /// the point's block `j`; and `C_i(k-1) = <f_i, H_k>`; and `f_i`
+    /// evaluates to the (linearized) value. The folds and evaluations do
+    /// not depend on the pairings, so they are computed first. Then, with
+    /// fresh random 128-bit `r_ij` and `s_i` picked by the verifier after
+    /// the proofs are fixed:
+    ///
+    /// - all level checks become one multi-pairing,
+    ///   `e(sum_ij r_ij C_ij, -V) * prod_jl e(sum_i r_ij D_ij[l], V_j[l]) = 1`.
+    ///   The `V_j[l]` are shared by all openings, so this costs
+    ///   `1 + sum_j 2^{d_j}` pairs and one final exponentiation in total,
+    ///   instead of that many per opening per level;
+    /// - all last-level checks become one, `sum_i s_i C_i(k-1) =
+    ///   <sum_i s_i f_i, H_k>`.
+    ///
+    /// If any opening fails its own checks, the combined ones pass with
+    /// probability at most about `2^-128`.
+    fn verify_many_inner(
+        verifier_param: &KZHKVerifierParam<E>,
+        items: Vec<(
+            &KZHKCommitment<E>,
+            &Vec<E::ScalarField>,
+            &E::ScalarField,
+            &KZHKOpeningProof<E>,
+            T,
+        )>,
+    ) -> Result<bool, PCSError> {
+        let dims = verifier_param.get_dimensions();
+        let k = dims.len();
+        if items.len() < 2 || k < 2 {
+            for (commitment, point, value, proof, mut transcript) in items {
+                if !Self::verify(
+                    verifier_param,
+                    commitment,
+                    point,
+                    value,
+                    proof,
+                    &mut transcript,
+                )? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        let v_mat = verifier_param.get_v_mat();
+        let h_tensor = verifier_param
+            .get_h_tensor()
+            .as_slice_memory_order()
+            .unwrap();
+        let mut rng = fresh_rng();
+        let n = items.len();
+        // r[j][i]: opening i's coefficient for its level-j check.
+        let r: Vec<Vec<u128>> = (0..k - 1)
+            .map(|_| (0..n).map(|_| rng.gen::<u128>()).collect())
+            .collect();
+        let s: Vec<E::ScalarField> = (0..n)
+            .map(|_| E::ScalarField::from(rng.gen::<u128>()))
+            .collect();
+
+        // Left side of the combined pairing: sum_ij r_ij C_ij.
+        let mut left_bases: Vec<E::G1Affine> = Vec::with_capacity(n * (k + 2));
+        let mut left_scalars: Vec<E::ScalarField> = Vec::with_capacity(n * (k + 2));
+        // rows[j][i] = D_ij.
+        let mut rows: Vec<Vec<&[E::G1Affine]>> = vec![Vec::with_capacity(n); k - 1];
+        // Last-level check: sum_i s_i C_i(k-1) and sum_i s_i f_i.
+        let mut last_bases: Vec<E::G1Affine> = Vec::with_capacity(n);
+        let mut f_sum = vec![E::ScalarField::zero(); h_tensor.len()];
+
+        for (i, (commitment, point, value, proof, mut transcript)) in items.into_iter().enumerate()
+        {
+            let d = proof.get_d();
+            if d.len() < k - 1 || (0..k - 1).any(|j| d[j].len() != v_mat[j].len()) {
+                return Ok(false);
+            }
+            // C_i0 enters only scaled by r_i0, so a hiding proof's
+            // linearized commitment alpha*C + R_hide - rho'*h is added as
+            // its three terms instead of being computed.
+            let r0 = E::ScalarField::from(r[0][i]);
+            let value = match (proof.get_r_hide(), proof.get_y_r(), proof.get_rho_prime()) {
+                (Some(r_hide), Some(y_r), Some(rho_prime)) => {
+                    let alpha =
+                        Self::derive_alpha(&mut transcript, commitment, point, value, r_hide)?;
+                    left_bases.extend([
+                        commitment.get_commitment(),
+                        r_hide.get_commitment(),
+                        verifier_param.get_h(),
+                    ]);
+                    left_scalars.extend([r0 * alpha, r0, -(r0 * rho_prime)]);
+                    *value * alpha + y_r
+                }
+                _ => {
+                    left_bases.push(commitment.get_commitment());
+                    left_scalars.push(r0);
+                    *value
+                }
+            };
+            let decomposed_point = KZHK::<E>::decompose_point(dims, point);
+            for (j, point_part) in decomposed_point.iter().take(k - 1).enumerate() {
+                let next = if point_part.iter().all(|x| x.is_zero() || x.is_one()) {
+                    match d[j].get(bits_le_to_usize(point_part)) {
+                        Some(entry) => *entry,
+                        None => return Ok(false),
+                    }
+                } else {
+                    let eq_poly = build_eq_x_r(point_part).unwrap();
+                    msm::<E::G1>(&d[j], &eq_poly.evaluations).into_affine()
+                };
+                if j + 1 < k - 1 {
+                    left_bases.push(next);
+                    left_scalars.push(E::ScalarField::from(r[j + 1][i]));
+                } else {
+                    last_bases.push(next);
+                }
+                rows[j].push(&d[j]);
+            }
+            let f = proof.get_f();
+            let evals = f.to_evaluations();
+            if evals.len() != f_sum.len() {
+                return Ok(false);
+            }
+            for (acc, e) in f_sum.iter_mut().zip(&evals) {
+                *acc += s[i] * e;
+            }
+            let eval_ok = match f {
+                DenseOrSparseMLE::Dense(f) => {
+                    fix_last_variables(f, &decomposed_point[k - 1])[0] == value
+                }
+                DenseOrSparseMLE::Sparse(f) => {
+                    fix_last_variables_sparse(f, &decomposed_point[k - 1])[0] == value
+                }
+            };
+            if !eval_ok {
+                return Ok(false);
+            }
+        }
+
+        // sum_i s_i C_i(k-1) == <sum_i s_i f_i, H_k>
+        let last = E::G1::msm(&last_bases, &s).unwrap();
+        if last != E::G1::msm(h_tensor, &f_sum).unwrap() {
+            return Ok(false);
+        }
+
+        // sum_i r_ij D_ij[l] for each (j, l), with each 128-bit r_ij split
+        // into 64-bit halves: arkworks' MSM takes a short-scalar path only
+        // up to 64 bits.
+        let halves = |c: &[u128]| -> (Vec<u64>, Vec<u64>) {
+            c.iter().map(|x| (*x as u64, (*x >> 64) as u64)).unzip()
+        };
+        let mut g1_terms: Vec<E::G1Prepared> = Vec::new();
+        let mut g2_terms: Vec<E::G2Prepared> = Vec::new();
+        g1_terms.push(
+            E::G1::msm(&left_bases, &left_scalars)
+                .unwrap()
+                .into_affine()
+                .into(),
+        );
+        g2_terms.push(E::G2Prepared::from(verifier_param.get_minus_v()));
+        for j in 0..k - 1 {
+            let (lo, hi) = halves(&r[j]);
+            let sums: Vec<E::G1> = cfg_into_iter!(0..v_mat[j].len())
+                .map(|l| {
+                    let bases: Vec<E::G1Affine> = rows[j].iter().map(|row| row[l]).collect();
+                    let mut high = E::G1::msm_u64(&bases, &hi);
+                    for _ in 0..64 {
+                        ark_ff::AdditiveGroup::double_in_place(&mut high);
+                    }
+                    high + E::G1::msm_u64(&bases, &lo)
+                })
+                .collect();
+            g1_terms.extend(
+                E::G1::normalize_batch(&sums)
+                    .into_iter()
+                    .map(E::G1Prepared::from),
+            );
+            g2_terms.extend(v_mat[j].iter().cloned());
+        }
+        Ok(E::multi_pairing(g1_terms, g2_terms).is_zero())
     }
 
     /// Batch verifier: sums commitments and values and delegates to

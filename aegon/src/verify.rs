@@ -27,6 +27,51 @@ use super::error::AegonError;
 use super::hash::{bool_index_to_point, HashSuite};
 use super::types::{AegonPcs, EpochCommitment, Label, LookupProof, Value};
 
+/// PCS openings collected while checking a proof, verified together at
+/// the end with one [`aegon_crypto::PolynomialCommitmentScheme::verify_many`]
+/// call (for KZH-k, one randomized multi-pairing instead of one per
+/// opening). Each opening keeps its own Fiat-Shamir transcript label.
+pub(crate) struct Openings<'a, E: Pairing, P: AegonPcs<E>> {
+    items: Vec<(
+        &'a P::Commitment,
+        Vec<E::ScalarField>,
+        E::ScalarField,
+        &'a P::Proof,
+        &'static [u8],
+    )>,
+}
+
+impl<'a, E: Pairing, P: AegonPcs<E>> Openings<'a, E, P> {
+    pub(crate) fn new() -> Self {
+        Self { items: Vec::new() }
+    }
+
+    /// Adds the claim that `proof` opens `commitment` to `value` at
+    /// `point`, under transcript label `transcript`.
+    pub(crate) fn push(
+        &mut self,
+        commitment: &'a P::Commitment,
+        point: Vec<E::ScalarField>,
+        value: E::ScalarField,
+        proof: &'a P::Proof,
+        transcript: &'static [u8],
+    ) {
+        self.items
+            .push((commitment, point, value, proof, transcript));
+    }
+
+    /// True iff every collected opening verifies.
+    pub(crate) fn verify(self, ctx: &VerifierContext<E, P>) -> Result<bool, AegonError> {
+        Ok(P::verify_many(
+            &ctx.verifier_param,
+            self.items
+                .iter()
+                .map(|(c, x, v, p, t)| (*c, x, v, *p, P::Transcript::new(t)))
+                .collect(),
+        )?)
+    }
+}
+
 /// Verify a lookup proof. Returns `Ok(true)` iff every probe opening
 /// verifies and the open-addressing constraints hold.
 ///
@@ -35,6 +80,8 @@ use super::types::{AegonPcs, EpochCommitment, Label, LookupProof, Value};
 /// the open-addressing check (the probed evaluations won't agree with
 /// `H_F(label)`) but is treated here as a hard error rather than a silent
 /// rejection.
+///
+/// All openings (label and value parts) are verified together.
 pub fn verify_lookup<E, P, H>(
     ctx: &VerifierContext<E, P>,
     commitment: &EpochCommitment<E, P>,
@@ -47,16 +94,16 @@ where
     P: AegonPcs<E>,
     H: HashSuite<E::ScalarField>,
 {
-    let Some(probe_bits) = verify_lookup_label::<E, P, H>(ctx, commitment, label, proof)? else {
-        return Ok(false);
-    };
-    verify_lookup_value::<E, P, H>(
-        ctx,
+    let mut openings = Openings::new();
+    let probe_bits = lookup_label_checks::<E, P, H>(ctx, commitment, label, proof, &mut openings)?;
+    lookup_value_checks::<E, P, H>(
         commitment,
         &probe_bits[proof.ctr0 as usize],
         value,
         proof,
-    )
+        &mut openings,
+    )?;
+    openings.verify(ctx)
 }
 
 /// The label part of [`verify_lookup`]: recovers the probe positions from
@@ -69,6 +116,25 @@ pub fn verify_lookup_label<E, P, H>(
     label: &Label,
     proof: &LookupProof<E, P>,
 ) -> Result<Option<Vec<Vec<bool>>>, AegonError>
+where
+    E: Pairing,
+    P: AegonPcs<E>,
+    H: HashSuite<E::ScalarField>,
+{
+    let mut openings = Openings::new();
+    let probe_bits = lookup_label_checks::<E, P, H>(ctx, commitment, label, proof, &mut openings)?;
+    Ok(openings.verify(ctx)?.then_some(probe_bits))
+}
+
+/// The checks of [`verify_lookup_label`] other than the openings, which
+/// are added to `openings`. Returns the probe positions.
+pub(crate) fn lookup_label_checks<'a, E, P, H>(
+    ctx: &VerifierContext<E, P>,
+    commitment: &'a EpochCommitment<E, P>,
+    label: &Label,
+    proof: &'a LookupProof<E, P>,
+    openings: &mut Openings<'a, E, P>,
+) -> Result<Vec<Vec<bool>>, AegonError>
 where
     E: Pairing,
     P: AegonPcs<E>,
@@ -87,19 +153,13 @@ where
 
     for (ctr, (evaluation, opening)) in proof.probes.iter().enumerate() {
         let probe_point = bool_index_to_point::<E::ScalarField>(&probe_bits[ctr]);
-
-        let mut tr = P::Transcript::new(b"aegon.index.open");
-        let ok = P::verify(
-            &ctx.verifier_param,
+        openings.push(
             &commitment.index_commitment,
-            &probe_point,
-            evaluation,
+            probe_point,
+            *evaluation,
             opening,
-            &mut tr,
-        )?;
-        if !ok {
-            return Ok(None);
-        }
+            b"aegon.index.open",
+        );
 
         if (ctr as u64) < proof.ctr0 {
             if evaluation.is_zero() {
@@ -118,7 +178,7 @@ where
             ));
         }
     }
-    Ok(Some(probe_bits))
+    Ok(probe_bits)
 }
 
 /// The value part of [`verify_lookup`]: the `value` opening at `slot` (the
@@ -136,29 +196,38 @@ where
     P: AegonPcs<E>,
     H: HashSuite<E::ScalarField>,
 {
-    let value_point = bool_index_to_point::<E::ScalarField>(slot);
+    let mut openings = Openings::new();
+    lookup_value_checks::<E, P, H>(commitment, slot, value, proof, &mut openings)?;
+    openings.verify(ctx)
+}
 
-    let mut tr = P::Transcript::new(b"aegon.value.open");
-    let ok = P::verify(
-        &ctx.verifier_param,
-        &commitment.value_commitment,
-        &value_point,
-        &proof.value_evaluation,
-        &proof.value_proof,
-        &mut tr,
-    )?;
-    if !ok {
-        return Ok(false);
-    }
-
-    let expected_value = H::h_f(value);
-    if proof.value_evaluation != expected_value {
+/// The checks of [`verify_lookup_value`] other than the opening, which is
+/// added to `openings`.
+pub(crate) fn lookup_value_checks<'a, E, P, H>(
+    commitment: &'a EpochCommitment<E, P>,
+    slot: &[bool],
+    value: &Value,
+    proof: &'a LookupProof<E, P>,
+    openings: &mut Openings<'a, E, P>,
+) -> Result<(), AegonError>
+where
+    E: Pairing,
+    P: AegonPcs<E>,
+    H: HashSuite<E::ScalarField>,
+{
+    if proof.value_evaluation != H::h_f(value) {
         return Err(AegonError::Verification(
             "value opening does not match H_F(value)",
         ));
     }
-
-    Ok(true)
+    openings.push(
+        &commitment.value_commitment,
+        bool_index_to_point::<E::ScalarField>(slot),
+        proof.value_evaluation,
+        &proof.value_proof,
+        b"aegon.value.open",
+    );
+    Ok(())
 }
 
 /// The probe positions `H_bits(ctr, label)` for `ctr = 0, 1, ...`, each

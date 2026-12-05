@@ -720,3 +720,91 @@ fn masking_package_remask_non_zk_proof() -> Result<(), PCSError> {
     )?);
     Ok(())
 }
+
+/// `verify_many` accepts a batch of honest openings (each at its own
+/// point, against its own commitment) and rejects the batch when any one
+/// opening is wrong: a wrong value, another opening's proof, the wrong
+/// commitment, or a tampered row.
+fn verify_many_helper(nv: usize, zk: bool, is_sparse: bool, is_boolean: bool, k: usize) {
+    let mut rng = test_rng();
+    let params = KZHK::<E>::gen_srs_for_testing(KZHKConfig::new(k, zk), &mut rng, nv).unwrap();
+    let (ck, vk) = KZHK::<E>::trim(params, None, Some(nv)).unwrap();
+    let n = 4;
+    let mut items = Vec::new();
+    for _ in 0..n {
+        let poly = if is_sparse {
+            DenseOrSparseMLE::Sparse(SparseMultilinearExtension::<Fr>::rand(nv, &mut rng))
+        } else {
+            DenseOrSparseMLE::Dense(DenseMultilinearExtension::<Fr>::rand(nv, &mut rng))
+        };
+        let point: Vec<Fr> = if is_boolean {
+            (0..nv)
+                .map(|_| Fr::from((usize::rand(&mut rng) % 2) as i64))
+                .collect()
+        } else {
+            (0..nv).map(|_| Fr::rand(&mut rng)).collect()
+        };
+        let (com, mut state) = KZHK::<E>::commit(&ck, &poly).unwrap();
+        KZHK::<E>::update_state(&ck, &poly, &com, &mut state).unwrap();
+        let (proof, value) = KZHK::<E>::open(
+            &ck,
+            &com,
+            poly.as_ref(),
+            &point,
+            &state,
+            &mut IOPTranscript::new(b"test_kzhk"),
+        )
+        .unwrap();
+        items.push((com, point, value, proof));
+    }
+    let check = |items: &[(KZHKCommitment<E>, Vec<Fr>, Fr, KZHKOpeningProof<E>)]| {
+        KZHK::<E>::verify_many(
+            &vk,
+            items
+                .iter()
+                .map(|(c, x, v, p)| (c, x, v, p, IOPTranscript::new(b"test_kzhk")))
+                .collect(),
+        )
+        .unwrap()
+    };
+    assert!(check(&items), "honest batch (nv={nv} zk={zk} k={k})");
+
+    let mut bad = items.clone();
+    bad[2].2 += Fr::one();
+    assert!(!check(&bad), "wrong value");
+
+    let mut bad = items.clone();
+    bad[1].3 = items[0].3.clone();
+    assert!(!check(&bad), "another opening's proof");
+
+    let mut bad = items.clone();
+    bad[3].0 = items[0].0;
+    assert!(!check(&bad), "wrong commitment");
+
+    let mut bad = items.clone();
+    let p = &items[1].3;
+    let mut d = p.get_d().clone();
+    let last = d.len() - 1;
+    d[last][1] = (d[last][1] + vk.get_h()).into_affine();
+    bad[1].3 = KZHKOpeningProof::new(
+        d,
+        p.get_f().clone(),
+        p.get_r_hide().clone(),
+        *p.get_y_r(),
+        *p.get_rho_prime(),
+    );
+    assert!(!check(&bad), "tampered row");
+}
+
+#[test]
+fn test_verify_many() {
+    for k in [2, 3, 4] {
+        for zk in [false, true] {
+            for is_sparse in [false, true] {
+                for is_boolean in [false, true] {
+                    verify_many_helper(9, zk, is_sparse, is_boolean, k);
+                }
+            }
+        }
+    }
+}

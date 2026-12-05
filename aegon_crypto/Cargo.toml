@@ -61,13 +61,14 @@ curve25519-dalek = "4"
 ed25519-dalek = { version = "2", features = ["digest", "legacy_compatibility"] }
 zeroize = "1"
 serde = { version = "1", features = ["derive"], optional = true }
+# OS-seeded randomness for hiding terms and batch-verification coefficients.
+rand = "0.8"
 
 [dev-dependencies]
 bincode = "1"
 hex = "0.4"
 proptest = "1"
 proptest-derive = "0.6"
-rand = "0.8"
 serde = { version = "1", features = ["derive"] }
 # Turn on the serde derives for this crate's own tests, so the ECVRF
 # prove/verify property test (gated on `serde_serialization`) runs.

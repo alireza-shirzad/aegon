@@ -28,7 +28,6 @@
 //! passed an audit: the audit is what ties each `rand` polynomial to the
 //! data polynomials.
 
-use aegon_crypto::transcript::FsTranscript;
 use ark_ec::pairing::Pairing;
 use ark_ff::Zero;
 
@@ -36,7 +35,7 @@ use super::config::VerifierContext;
 use super::error::AegonError;
 use super::hash::{bool_index_to_point, HashSuite};
 use super::types::{AegonPcs, EpochCommitment, HistoryMode, HistoryProof, Label, Opening, Value};
-use super::verify::{verify_lookup_label, verify_lookup_value};
+use super::verify::{lookup_label_checks, lookup_value_checks, Openings};
 
 const INDEX: &[u8] = b"aegon.rand_index.open";
 const RAND_VALUE: &[u8] = b"aegon.rand_value.open";
@@ -59,9 +58,10 @@ fn fail<T>(why: &'static str) -> Result<T, AegonError> {
 /// in unchanged mode fewer may come back (a weaker answer, never a false
 /// one).
 ///
-/// The work splits into the embedded lookup ([`verify_lookup_label`],
-/// [`verify_lookup_value`]), the label history ([`verify_history_label`])
-/// and the value history ([`verify_history_value`]).
+/// The work splits into the embedded lookup ([`verify_lookup_label`](crate::verify_lookup_label),
+/// [`verify_lookup_value`](crate::verify_lookup_value)), the label history ([`verify_history_label`])
+/// and the value history ([`verify_history_value`]). All their openings
+/// are verified together at the end.
 pub fn verify_history<E, P, H>(
     ctx: &VerifierContext<E, P>,
     commitments: &[EpochCommitment<E, P>],
@@ -113,19 +113,19 @@ where
     }
 
     // The label's slot now, and the last listed value as its current value.
-    let Some(probes) = verify_lookup_label::<E, P, H>(ctx, now, label, &proof.lookup)? else {
-        return fail("current lookup");
-    };
+    let mut openings = Openings::new();
+    let probes = lookup_label_checks::<E, P, H>(ctx, now, label, &proof.lookup, &mut openings)?;
     let slot = &probes[proof.lookup.ctr0 as usize];
     let Some(value) = &last.value else {
         return fail("current value missing");
     };
-    if !verify_lookup_value::<E, P, H>(ctx, now, slot, value, &proof.lookup)? {
-        return fail("current lookup");
-    }
+    lookup_value_checks::<E, P, H>(now, slot, value, &proof.lookup, &mut openings)?;
 
-    verify_history_label(ctx, commitments, &probes, proof)?;
-    verify_history_value::<E, P, H>(ctx, commitments, slot, proof)?;
+    history_label_checks(commitments, &probes, proof, &mut openings)?;
+    history_value_checks::<E, P, H>(commitments, slot, proof, &mut openings)?;
+    if !openings.verify(ctx)? {
+        return fail("opening does not verify");
+    }
     Ok(changes.iter().map(|c| (c.epoch, c.value.clone())).collect())
 }
 
@@ -155,12 +155,29 @@ fn check_shape<E: Pairing, P: AegonPcs<E>>(
 /// `proof.registered`, and nothing on its probe walk changed since; in
 /// full mode also that the slot was empty just before (so `registered` is
 /// the registration). `probes` are the walk's positions, from
-/// [`verify_lookup_label`] on the embedded lookup.
+/// [`verify_lookup_label`](crate::verify_lookup_label) on the embedded lookup.
 pub fn verify_history_label<E, P>(
     ctx: &VerifierContext<E, P>,
     commitments: &[EpochCommitment<E, P>],
     probes: &[Vec<bool>],
     proof: &HistoryProof<E, P>,
+) -> Result<(), AegonError>
+where
+    E: Pairing,
+    P: AegonPcs<E>,
+{
+    let mut openings = Openings::new();
+    history_label_checks(commitments, probes, proof, &mut openings)?;
+    verified(ctx, openings)
+}
+
+/// The checks of [`verify_history_label`] other than the openings, which
+/// are added to `openings`.
+fn history_label_checks<'a, E, P>(
+    commitments: &'a [EpochCommitment<E, P>],
+    probes: &[Vec<bool>],
+    proof: &'a HistoryProof<E, P>,
+    openings: &mut Openings<'a, E, P>,
 ) -> Result<(), AegonError>
 where
     E: Pairing,
@@ -174,19 +191,19 @@ where
     let x = &points[proof.lookup.ctr0 as usize];
     if let Some(empty) = &proof.index_before_registration {
         check(
-            ctx,
+            openings,
             &at(commitments, proof.registered - 1)?.rand_index_commitment,
             x,
             empty,
             INDEX,
-        )?;
+        );
         if !empty.0.is_zero() {
             return fail("the label's slot was not empty before registration");
         }
     }
     let reg = at(commitments, proof.registered)?;
     for (o, x) in proof.index_at_registration.iter().zip(&points) {
-        check(ctx, &reg.rand_index_commitment, x, o, INDEX)?;
+        check(openings, &reg.rand_index_commitment, x, o, INDEX);
     }
     if proof.index_at_registration[proof.lookup.ctr0 as usize]
         .0
@@ -204,7 +221,7 @@ where
             .zip(&proof.index_now)
             .zip(&points)
         {
-            check(ctx, &now.rand_index_commitment, x, o, INDEX)?;
+            check(openings, &now.rand_index_commitment, x, o, INDEX);
             if then.0 != o.0 {
                 return fail("the label's slot changed since registration");
             }
@@ -218,12 +235,30 @@ where
 /// The value history: nothing changed between the listed changes or since
 /// the last; where shown (full mode), each change happened at its epoch
 /// (`before != after`) and set its value. `slot` is the label's slot, from
-/// [`verify_lookup_label`] on the embedded lookup.
+/// [`verify_lookup_label`](crate::verify_lookup_label) on the embedded lookup.
 pub fn verify_history_value<E, P, H>(
     ctx: &VerifierContext<E, P>,
     commitments: &[EpochCommitment<E, P>],
     slot: &[bool],
     proof: &HistoryProof<E, P>,
+) -> Result<(), AegonError>
+where
+    E: Pairing,
+    P: AegonPcs<E>,
+    H: HashSuite<E::ScalarField>,
+{
+    let mut openings = Openings::new();
+    history_value_checks::<E, P, H>(commitments, slot, proof, &mut openings)?;
+    verified(ctx, openings)
+}
+
+/// The checks of [`verify_history_value`] other than the openings, which
+/// are added to `openings`.
+fn history_value_checks<'a, E, P, H>(
+    commitments: &'a [EpochCommitment<E, P>],
+    slot: &[bool],
+    proof: &'a HistoryProof<E, P>,
+    openings: &mut Openings<'a, E, P>,
 ) -> Result<(), AegonError>
 where
     E: Pairing,
@@ -245,13 +280,18 @@ where
             let Some(value) = &c.value else {
                 return fail("value opening without its value");
             };
-            let v = (H::h_f(value), p.clone());
-            check(ctx, &after.value_commitment, &x, &v, VALUE)?;
+            openings.push(&after.value_commitment, x.clone(), H::h_f(value), p, VALUE);
         }
-        check(ctx, &after.rand_value_commitment, &x, &c.after, RAND_VALUE)?;
+        check(
+            openings,
+            &after.rand_value_commitment,
+            &x,
+            &c.after,
+            RAND_VALUE,
+        );
         if let Some(b) = &c.before {
             let before = at(commitments, c.epoch - 1)?;
-            check(ctx, &before.rand_value_commitment, &x, b, RAND_VALUE)?;
+            check(openings, &before.rand_value_commitment, &x, b, RAND_VALUE);
             if b.0 == c.after.0 {
                 return fail("a listed change did not change the value");
             }
@@ -265,7 +305,7 @@ where
     }
     match (&proof.value_now, last.epoch < now.epoch) {
         (Some(o), true) => {
-            check(ctx, &now.rand_value_commitment, &x, o, RAND_VALUE)?;
+            check(openings, &now.rand_value_commitment, &x, o, RAND_VALUE);
             if o.0 != last.after.0 {
                 return fail("the value changed after the last listed change");
             }
@@ -294,27 +334,32 @@ fn at<E: Pairing, P: AegonPcs<E>>(
         .ok_or(AegonError::Verification("missing commitment for an epoch"))
 }
 
-/// Verifies one opening.
-fn check<E, P>(
-    ctx: &VerifierContext<E, P>,
-    commitment: &P::Commitment,
-    point: &Vec<E::ScalarField>,
-    opening: &Opening<E, P>,
+/// Adds one opening to `openings`.
+fn check<'a, E, P>(
+    openings: &mut Openings<'a, E, P>,
+    commitment: &'a P::Commitment,
+    point: &[E::ScalarField],
+    opening: &'a Opening<E, P>,
     transcript: &'static [u8],
-) -> Result<(), AegonError>
-where
+) where
     E: Pairing,
     P: AegonPcs<E>,
 {
-    let mut tr = P::Transcript::new(transcript);
-    if P::verify(
-        &ctx.verifier_param,
+    openings.push(
         commitment,
-        point,
-        &opening.0,
+        point.to_vec(),
+        opening.0,
         &opening.1,
-        &mut tr,
-    )? {
+        transcript,
+    );
+}
+
+/// `Ok` iff every opening in `openings` verifies.
+fn verified<E: Pairing, P: AegonPcs<E>>(
+    ctx: &VerifierContext<E, P>,
+    openings: Openings<'_, E, P>,
+) -> Result<(), AegonError> {
+    if openings.verify(ctx)? {
         Ok(())
     } else {
         fail("opening does not verify")
