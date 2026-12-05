@@ -12,8 +12,9 @@ MySQL storage as in WhatsApp's deployment, and IronDict sharded the same way.
   `mysql`, `file` or `memory` otherwise; see `docs/deployment.md`).
 - `kd_bench`: the workload of the original `akd_compat_bench`. Per fill
   level: preload, 100 lookup + key-history samples, 100 audit samples of the
-  last epoch, publish latency at several batch sizes, and a lookup throughput
-  sweep over concurrency.
+  last epoch, publish latency at several batch sizes, and throughput sweeps
+  over concurrency: lookups, then history queries (`--throughput-kinds`,
+  default `value,history`).
   - `--mode unsharded`: one AKD in this process over MySQL (the original baseline).
   - `--mode sharded --dict akd|irondict|aegon --coordinator host:port
     --n-shards N`: the client. It drives a `kd_coordinator` over gRPC and
@@ -74,6 +75,8 @@ The JSON schema of `bench-results/akd-mysql/*.json` (nothing removed), plus:
 | `shard_overhead_bytes`, `akd_*_proof_bytes` | sharded: bytes added by sharding, and the directory's own proofs (named for AKD; IronDict's for IronDict) |
 | `audit_epoch_updates`, `audit_shards` | size of the audited epoch |
 | `verify_ok`, `audit_verify_ok` | every proof is checked |
+| `lookup.summary` | the level's sampled lookups (`value`) and history queries (`history`): p50, p90, p99 and max, in ms, of `total_ms`, `rtt_ms`, `client_processing_ms`, `verify_ms`, `coordinator_ms`, `shard_server_ms`. With the default 100 samples per level, p99 is the second-largest sample |
+| `concurrency_sweep`, `history_concurrency_sweep` | throughput over concurrency for lookups and for history queries (`--history-window` most recent changes): per concurrency `qps`, `latency_ms_p50`/`p90`/`p99`, `errors`, and each client's share. Server throughput: the load clients decode replies but do not verify them |
 
 ### Network, bulletin board and resources
 
@@ -86,11 +89,12 @@ statistics once per level after every timed phase.
 | `publish_bench.batches[].samples_bytes_to_shards`, `samples_bytes_from_shards` | coordinator-shard traffic of each sample publish (frames included) |
 | `publish_bench.batches[].board_top_bytes`, `samples_board_shard_commitments_bytes` | what the epoch posts to the bulletin board: the top commitment (epoch and digest, 40 B) and every shard's commitment; `total_commit_bytes` is their sum (unsharded: AKD's root commitment) |
 | `preload_traffic`, `history_updates_traffic` | the same totals over a level's preload publishes and history-update publishes: `epochs`, `to_shards_bytes`, `from_shards_bytes`, `board_bytes` |
-| `memory[]`, `setup_memory` | memory per phase of the level (`preload`, `lookup`, `audit`, `fast_forward`, `publish_bench`, `throughput`), read between phases; `setup_memory` covers start-up to the first level. Each has `shards[]` (every shard's statistics, as `shard_stats`) and `coordinator` (this process). The memory fields cover the window since the previous reading: `window_peak_rss_kb` (the process's exact peak, from the kernel's counter, reset each reading), `window_peak_machine_used_kb` and `window_min_machine_available_kb` (the machine as a whole, MySQL and masking servers included, sampled once a second); plus `rss_kb`, `peak_rss_kb` (over the run), `machine_total_kb`, `machine_used_kb`, `peak_machine_used_kb`, `min_machine_available_kb`. Unsharded, the directory's memory is the coordinator's. The sampler reads one small file a second (about 7 µs) and a reading costs microseconds, between timed phases |
-| `shard_stats[]` | per shard, at the end of the level (the `throughput` reading): the memory fields above; AKD: `mysql_bytes` (data and indexes, from `information_schema`, which InnoDB refreshes periodically); Aegon: `history_bytes` (the history database's size: RocksDB's directory, MySQL's table after `ANALYZE TABLE`, or the file), `labels`, `epoch`, and `masking.*` |
+| `memory[]`, `setup_memory` | memory per phase of the level (`preload`, `lookup`, `audit`, `fast_forward`, `publish_bench`, `throughput`, `throughput_history`; each throughput sweep is its own phase, so per-shard counters such as `masking.servers_packages_waited` can be told apart by kind), read between phases; `setup_memory` covers start-up to the first level. Each has `shards[]` (every shard's statistics, as `shard_stats`) and `coordinator` (this process). The memory fields cover the window since the previous reading: `window_peak_rss_kb` (the process's exact peak, from the kernel's counter, reset each reading), `window_peak_machine_used_kb` and `window_min_machine_available_kb` (the machine as a whole, MySQL and masking servers included, sampled once a second); plus `rss_kb`, `peak_rss_kb` (over the run), `machine_total_kb`, `machine_used_kb`, `peak_machine_used_kb`, `min_machine_available_kb`. Unsharded, the directory's memory is the coordinator's. The sampler reads one small file a second (about 7 µs) and a reading costs microseconds, between timed phases |
+| `shard_stats[]` | per shard, at the end of the level (the last throughput reading): the memory fields above; AKD: `mysql_bytes` (data and indexes, from `information_schema`, which InnoDB refreshes periodically); Aegon: `history_bytes` (the history database's size: RocksDB's directory, MySQL's table after `ANALYZE TABLE`, or the file), `labels`, `epoch`, and `masking.*` |
 | `masking.remote_packages`, `remote_fetch_ns`, `remote_bytes` | packages from masking servers: count, total wait, total size |
 | `masking.inline_packages`, `inline_ns` | packages the shard built itself: count, total build time |
 | `masking.servers_packages_built`, `servers_build_ns` | what the attached masking servers built in total (a server shared by several shards is reported by each) |
+| `masking.servers_packages_served`, `servers_packages_waited`, `servers_wait_ns` | packages the attached masking servers handed out, how many of those requests found the queue empty, and the total time they waited for one to be built (cumulative; difference consecutive phases for one phase) |
 
 ### History depths (AKD and Aegon, sharded)
 
@@ -99,7 +103,9 @@ statistics once per level after every timed phase.
 `total_ns` (= `rtt_ns` + `client_processing_ns`, as for lookups),
 `coordinator_ns`, `shard_server_ns`, `verify_ns`, `bytes`, and the
 breakdown below. `history_depths.summary` gives per depth the number
-verified and the medians. AKD's `full` is `HistoryParams::Complete`, and
+verified, the medians, and p50/p90/p99/max (ms) of `total_ms`, `rtt_ms`,
+`client_processing_ms`, `verify_ms`, `coordinator_ms` and
+`shard_server_ms`. AKD's `full` is `HistoryParams::Complete`, and
 its `complete` is null. For Aegon, a depth beyond what the shards keep fails
 with "not retained" unless the label's history is shorter; to measure, e.g.,
 depth 10, start the shards with `--history-changes 10` and run with

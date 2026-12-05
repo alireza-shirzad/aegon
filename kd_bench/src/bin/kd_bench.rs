@@ -286,9 +286,12 @@ struct Args {
     throughput_window_secs: u64,
     #[arg(long, default_value_t = 3)]
     throughput_warmup_secs: u64,
-    /// "value" or "history".
-    #[arg(long, default_value = "value")]
-    throughput_lookup_kind: String,
+    /// The throughput sweeps to run, in order, each over every
+    /// concurrency: `value` (lookups) and `history` (history queries,
+    /// `--history-window` most recent changes). Server throughput: the
+    /// replies are not verified.
+    #[arg(long, value_delimiter = ',', default_value = "value,history")]
+    throughput_kinds: Vec<String>,
     #[arg(long, default_value_t = 1)]
     prefill_seed: u64,
     /// Value updates given to each sampled label before its level's last
@@ -396,6 +399,42 @@ fn ns(t: Instant) -> u64 {
 /// Median of a lookup field, in ms.
 fn med_ms(v: &[LookupSample], f: impl Fn(&LookupSample) -> u64) -> f64 {
     pct(v.iter().map(|s| f(s) as f64 / 1e6).collect(), 50.0)
+}
+
+/// p50, p90, p99 and max of `ns` values, in ms.
+fn tails_ms(ns: Vec<f64>) -> serde_json::Value {
+    let ms: Vec<f64> = ns.into_iter().map(|x| x / 1e6).collect();
+    json!({
+        "p50": pct(ms.clone(), 50.0),
+        "p90": pct(ms.clone(), 90.0),
+        "p99": pct(ms.clone(), 99.0),
+        "max": ms.iter().copied().fold(0.0, f64::max),
+    })
+}
+
+/// Latency distribution of the level's sampled lookups and history
+/// queries (`--history-window`), by part.
+fn lookup_tails(v: &[LookupSample]) -> serde_json::Value {
+    let t = |f: fn(&LookupSample) -> u64| tails_ms(v.iter().map(|s| f(s) as f64).collect());
+    json!({
+        "samples": v.len(),
+        "value": {
+            "total_ms": t(|s| s.client_e2e_lookup_value_ns),
+            "rtt_ms": t(|s| s.rtt_lookup_value_ns),
+            "client_processing_ms": t(|s| s.client_processing_lookup_value_ns),
+            "verify_ms": t(|s| s.verify_lookup_value_ns),
+            "coordinator_ms": t(|s| s.coordinator_value_ns),
+            "shard_server_ms": t(|s| s.shard_server_value_ns),
+        },
+        "history": {
+            "total_ms": t(|s| s.client_e2e_lookup_history_ns),
+            "rtt_ms": t(|s| s.rtt_lookup_history_ns),
+            "client_processing_ms": t(|s| s.client_processing_lookup_history_ns),
+            "verify_ms": t(|s| s.verify_lookup_history_ns),
+            "coordinator_ms": t(|s| s.coordinator_history_ns),
+            "shard_server_ms": t(|s| s.shard_server_history_ns),
+        },
+    })
 }
 
 fn bincode_len<T: serde::Serialize>(t: &T) -> u64 {
@@ -796,8 +835,9 @@ impl<S: BenchScheme> ShardedTarget<S> {
     }
 }
 
-/// Per depth: how many queries were answered and verified, and their
-/// median shard time, verify time, bytes and entries.
+/// Per depth: how many queries were answered and verified, their median
+/// shard time, verify time, bytes and entries, and the latency
+/// distribution (p50/p90/p99/max) of each part.
 fn history_depth_summary(depths: &[String], samples: &[serde_json::Value]) -> serde_json::Value {
     let per_depth: Vec<serde_json::Value> = depths
         .iter()
@@ -808,7 +848,14 @@ fn history_depth_summary(depths: &[String], samples: &[serde_json::Value]) -> se
                 .collect();
             let ok: Vec<&&serde_json::Value> = of.iter().filter(|s| s["ok"] == true).collect();
             let med = |k: &str| pct(ok.iter().filter_map(|s| s[k].as_f64()).collect(), 50.0);
+            let tails = |k: &str| tails_ms(ok.iter().filter_map(|s| s[k].as_f64()).collect());
             json!({
+                "total_ms": tails("total_ns"),
+                "rtt_ms": tails("rtt_ns"),
+                "client_processing_ms": tails("client_processing_ns"),
+                "verify_ms": tails("verify_ns"),
+                "coordinator_ms": tails("coordinator_ns"),
+                "shard_server_ms": tails("shard_server_ns"),
                 "depth": d,
                 "queries": of.len(),
                 "verified": ok.len(),
@@ -1279,8 +1326,9 @@ async fn throughput_sweep(
     total: u64,
     args: &Args,
     loaders: &[(String, LoadClient)],
+    history: bool,
 ) -> Vec<ConcSample> {
-    let history = args.throughput_lookup_kind == "history";
+    let kind = if history { "history" } else { "lookup" };
     let warmup = Duration::from_secs(args.throughput_warmup_secs);
     let window = Duration::from_secs(args.throughput_window_secs);
     let epochs = h.epochs();
@@ -1359,7 +1407,7 @@ async fn throughput_sweep(
             add(addr, n, r.latencies_us, r.errors, r.window_s, r.cpu_pct);
         }
         if let Some(e) = first_error {
-            eprintln!("  throughput c={c}: first error: {e}");
+            eprintln!("  {kind} throughput c={c}: first error: {e}");
         }
         let ms: Vec<f64> = lat_us.into_iter().map(|u| u as f64 / 1e3).collect();
         let max_cpu = clients.iter().map(|s| s.cpu_pct).fold(0.0, f64::max);
@@ -1376,9 +1424,10 @@ async fn throughput_sweep(
             clients,
         };
         eprintln!(
-            "  throughput c={c}: {:.0} qps p50={:.1}ms p99={:.1}ms errors={} ({k} clients, busiest CPU {max_cpu:.0}%){}",
+            "  {kind} throughput c={c}: {:.0} qps p50={:.1}ms p90={:.1}ms p99={:.1}ms errors={} ({k} clients, busiest CPU {max_cpu:.0}%){}",
             sample.qps,
             sample.latency_ms_p50,
+            sample.latency_ms_p90,
             sample.latency_ms_p99,
             sample.errors,
             if sample.client_bound { " CLIENT-BOUND: add load clients" } else { "" }
@@ -1724,6 +1773,24 @@ async fn main() {
             med_ms(&lookups, |s| s.rtt_lookup_history_ns),
             med_ms(&lookups, |s| s.client_processing_lookup_history_ns),
         );
+        let lookup_summary = lookup_tails(&lookups);
+        eprintln!(
+            "  lookup tails (p90/p99 of {}): total {:.2}/{:.2} ms, shard {:.2}/{:.2} ms, verify {:.2}/{:.2} ms; \
+             history total {:.2}/{:.2} ms, shard {:.2}/{:.2} ms, verify {:.2}/{:.2} ms",
+            lookups.len(),
+            lookup_summary["value"]["total_ms"]["p90"].as_f64().unwrap_or(0.0),
+            lookup_summary["value"]["total_ms"]["p99"].as_f64().unwrap_or(0.0),
+            lookup_summary["value"]["shard_server_ms"]["p90"].as_f64().unwrap_or(0.0),
+            lookup_summary["value"]["shard_server_ms"]["p99"].as_f64().unwrap_or(0.0),
+            lookup_summary["value"]["verify_ms"]["p90"].as_f64().unwrap_or(0.0),
+            lookup_summary["value"]["verify_ms"]["p99"].as_f64().unwrap_or(0.0),
+            lookup_summary["history"]["total_ms"]["p90"].as_f64().unwrap_or(0.0),
+            lookup_summary["history"]["total_ms"]["p99"].as_f64().unwrap_or(0.0),
+            lookup_summary["history"]["shard_server_ms"]["p90"].as_f64().unwrap_or(0.0),
+            lookup_summary["history"]["shard_server_ms"]["p99"].as_f64().unwrap_or(0.0),
+            lookup_summary["history"]["verify_ms"]["p90"].as_f64().unwrap_or(0.0),
+            lookup_summary["history"]["verify_ms"]["p99"].as_f64().unwrap_or(0.0),
+        );
 
         // AKD and Aegon: history at several depths, on the same labels.
         let mut samples = Vec::new();
@@ -1752,6 +1819,15 @@ async fn main() {
                         d["median_verify_ms"].as_f64().unwrap_or(0.0),
                         d["median_bytes"],
                         d["median_entries"],
+                    );
+                    eprintln!(
+                        "    p90/p99: total {:.1}/{:.1} ms, shard {:.1}/{:.1} ms, verify {:.1}/{:.1} ms",
+                        d["total_ms"]["p90"].as_f64().unwrap_or(0.0),
+                        d["total_ms"]["p99"].as_f64().unwrap_or(0.0),
+                        d["shard_server_ms"]["p90"].as_f64().unwrap_or(0.0),
+                        d["shard_server_ms"]["p99"].as_f64().unwrap_or(0.0),
+                        d["verify_ms"]["p90"].as_f64().unwrap_or(0.0),
+                        d["verify_ms"]["p99"].as_f64().unwrap_or(0.0),
                     );
                 }
                 json!({ "summary": summary, "samples": samples })
@@ -1864,18 +1940,39 @@ async fn main() {
         // Labels registered before the last publish: IronDict's history
         // query ("unchanged since the previous epoch") fails for a label
         // registered in the last epoch.
-        let conc = throughput_sweep(
-            target.handle(),
-            (current - last_batch).max(1),
-            &args,
-            &loaders,
-        )
-        .await;
+        // Each sweep is its own memory phase, so the shards' counters
+        // (masking packages served and waited for, among others) can be
+        // told apart per kind. Read between sweeps, so they cost them
+        // nothing.
+        let mut conc = serde_json::Value::Null;
+        let mut history_conc = serde_json::Value::Null;
+        let mut shard_stats = serde_json::Value::Null;
+        for kind in &args.throughput_kinds {
+            let history = match kind.as_str() {
+                "value" => false,
+                "history" => true,
+                k => panic!("--throughput-kinds: `value` or `history`, not `{k}`"),
+            };
+            let samples = throughput_sweep(
+                target.handle(),
+                (current - last_batch).max(1),
+                &args,
+                &loaders,
+                history,
+            )
+            .await;
+            let sweep = json!({ "lookup_kind": kind, "samples": samples });
+            if history {
+                history_conc = sweep;
+            } else {
+                conc = sweep;
+            }
+            let m = target.phase_memory(&args.mysql).await;
+            shard_stats = m["shards"].clone();
+            let phase = if history { "throughput_history" } else { "throughput" };
+            memory.push(phase_entry(phase, m));
+        }
         let masking = masking_state(&args.masking_controls).await;
-        // Read after every timed phase of the level, so it costs them nothing.
-        let throughput_memory = target.phase_memory(&args.mysql).await;
-        let shard_stats = throughput_memory["shards"].clone();
-        memory.push(phase_entry("throughput", throughput_memory));
         print_memory(&memory);
 
         levels.push(json!({
@@ -1889,7 +1986,7 @@ async fn main() {
             "rss_kb": rss_kb(),
             "shard_stats": shard_stats,
             "memory": memory,
-            "lookup": { "sample_count": lookups.len(), "samples": lookups },
+            "lookup": { "sample_count": lookups.len(), "summary": lookup_summary, "samples": lookups },
             "publish_bench": { "batches": publish_batches },
             "audit": { "samples": audits },
             "fast_forward": {
@@ -1899,7 +1996,9 @@ async fn main() {
                 "cached": ff_summary(&fast_forwards, true),
                 "samples": fast_forwards,
             },
-            "concurrency_sweep": { "lookup_kind": args.throughput_lookup_kind, "samples": conc },
+            // Lookups (`value`) and history queries (`history`).
+            "concurrency_sweep": conc,
+            "history_concurrency_sweep": history_conc,
             "masking": masking,
         }));
         // Write after every level so a long run that dies keeps what it has.
