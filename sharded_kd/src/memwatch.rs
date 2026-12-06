@@ -104,6 +104,48 @@ pub fn take() -> Vec<(String, u64)> {
     ]
 }
 
+/// Cumulative CPU counters, for CPU use over an interval (two readings);
+/// reading them resets nothing (unlike [`take`]). In clock ticks, over all
+/// cores:
+///
+/// * `machine_cpu_busy_ticks`, `machine_cpu_total_ticks`: the machine
+///   (`/proc/stat`; busy excludes idle and iowait), every process on it
+///   included (e.g. MySQL or a masking server);
+/// * `process_cpu_ticks`: this process (user plus system);
+/// * `cpus`: the machine's cores.
+///
+/// Busy percent of the machine over an interval is the busy delta over
+/// the total delta; this process's is its delta over the total delta.
+pub fn cpu_counters() -> Vec<(String, u64)> {
+    let stat = std::fs::read_to_string("/proc/stat").unwrap_or_default();
+    let v: Vec<u64> = stat
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|x| x.parse().ok())
+        .collect();
+    let total: u64 = v.iter().take(8).sum();
+    let idle = v.get(3).copied().unwrap_or(0) + v.get(4).copied().unwrap_or(0);
+    // /proc/self/stat: fields after the command name's closing parenthesis
+    // start at field 3; utime and stime are fields 14 and 15.
+    let own = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    let after = own.rsplit_once(')').map(|(_, r)| r).unwrap_or("");
+    let f: Vec<u64> = after
+        .split_whitespace()
+        .map(|x| x.parse().unwrap_or(0))
+        .collect();
+    let process = f.get(11).copied().unwrap_or(0) + f.get(12).copied().unwrap_or(0);
+    let cpus = std::thread::available_parallelism().map_or(0, |n| n.get() as u64);
+    vec![
+        ("machine_cpu_busy_ticks".into(), total.saturating_sub(idle)),
+        ("machine_cpu_total_ticks".into(), total),
+        ("process_cpu_ticks".into(), process),
+        ("cpus".into(), cpus),
+    ]
+}
+
 /// This process's resident set and its peak (`VmHWM`), in KiB.
 fn process_kb() -> (u64, u64) {
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();

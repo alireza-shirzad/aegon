@@ -1068,6 +1068,17 @@ impl LookupHandle {
         }
     }
 
+    /// Cumulative CPU counters of the coordinator and every shard machine
+    /// (sharded; `None` unsharded or if they cannot be read).
+    async fn cpu(&self) -> Option<sharded_kd::coordinator::Stats> {
+        match self {
+            Self::Unsharded(_) => None,
+            Self::ShardedAkd(d, _) => d.cpu().await.ok(),
+            Self::ShardedIron(d, _) => d.cpu().await.ok(),
+            Self::ShardedAegon(d, _) => d.cpu().await.ok(),
+        }
+    }
+
     async fn run(&self, label: &[u8], history: bool) -> sharded_kd::Result<()> {
         match (self, history) {
             (Self::Unsharded(s), false) => s.lookup(label).await.map(drop),
@@ -1459,7 +1470,21 @@ async fn throughput_sweep(
             total,
             0x42,
         );
-        let (local, remote) = tokio::join!(local, futures_util::future::join_all(remote));
+        // Server CPU over the measurement window: counters read when it
+        // opens and when it closes (the clients start together).
+        let probe = {
+            let h = h.clone();
+            async move {
+                tokio::time::sleep(warmup).await;
+                let a = h.cpu().await;
+                tokio::time::sleep(window).await;
+                let b = h.cpu().await;
+                a.zip(b)
+            }
+        };
+        let (local, remote, cpu) =
+            tokio::join!(local, futures_util::future::join_all(remote), probe);
+        let server_cpu = cpu.map(|(a, b)| server_cpu(&a, &b));
 
         let mut lat_us = Vec::new();
         let mut finishes = Vec::new();
@@ -1519,9 +1544,20 @@ async fn throughput_sweep(
             qps_per_second,
             client_bound: max_cpu > CLIENT_BOUND_PCT,
             clients,
+            server_cpu,
+        };
+        let servers = match &sample.server_cpu {
+            Some(s) => format!(
+                ", shard machines CPU mean {:.0}% max {:.0}% (process mean {:.0}%), coordinator {:.0}%",
+                s.shard_machine_pct_mean,
+                s.shard_machine_pct_max,
+                s.shard_process_pct_mean,
+                s.coordinator_machine_pct
+            ),
+            None => String::new(),
         };
         eprintln!(
-            "  {kind} throughput c={c}: {:.0} qps p50={:.1}ms p90={:.1}ms p99={:.1}ms errors={} ({k} clients, busiest CPU {max_cpu:.0}%){}",
+            "  {kind} throughput c={c}: {:.0} qps p50={:.1}ms p90={:.1}ms p99={:.1}ms errors={} ({k} clients, busiest CPU {max_cpu:.0}%{servers}){}",
             sample.qps,
             sample.latency_ms_p50,
             sample.latency_ms_p90,
@@ -1532,6 +1568,46 @@ async fn throughput_sweep(
         out.push(sample);
     }
     out
+}
+
+/// Server CPU use between two readings of the cumulative counters.
+fn server_cpu(
+    a: &sharded_kd::coordinator::Stats,
+    b: &sharded_kd::coordinator::Stats,
+) -> kd_bench::records::ServerCpu {
+    let get = |s: &[(String, u64)], k: &str| s.iter().find(|(n, _)| n == k).map_or(0, |(_, v)| *v);
+    // (machine busy %, process %) between the readings.
+    let pcts = |x: &[(String, u64)], y: &[(String, u64)]| {
+        let total =
+            get(y, "machine_cpu_total_ticks").saturating_sub(get(x, "machine_cpu_total_ticks"));
+        if total == 0 {
+            return (0.0, 0.0);
+        }
+        let d = |k| get(y, k).saturating_sub(get(x, k)) as f64 * 100.0 / total as f64;
+        (d("machine_cpu_busy_ticks"), d("process_cpu_ticks"))
+    };
+    let shards: Vec<kd_bench::records::ShardCpu> = a
+        .shards
+        .iter()
+        .zip(&b.shards)
+        .map(|(x, y)| {
+            let (machine_pct, process_pct) = pcts(x, y);
+            kd_bench::records::ShardCpu {
+                machine_pct,
+                process_pct,
+            }
+        })
+        .collect();
+    let n = shards.len().max(1) as f64;
+    let (coordinator_machine_pct, coordinator_process_pct) = pcts(&a.coordinator, &b.coordinator);
+    kd_bench::records::ServerCpu {
+        shard_machine_pct_mean: shards.iter().map(|s| s.machine_pct).sum::<f64>() / n,
+        shard_machine_pct_max: shards.iter().map(|s| s.machine_pct).fold(0.0, f64::max),
+        shard_process_pct_mean: shards.iter().map(|s| s.process_pct).sum::<f64>() / n,
+        coordinator_machine_pct,
+        coordinator_process_pct,
+        shards,
+    }
 }
 
 /// A load client's connection to the coordinator, by directory.

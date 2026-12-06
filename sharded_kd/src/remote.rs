@@ -325,6 +325,12 @@ impl<H: Handler> Shard for Service<H> {
         self.reply(true, self.0.fast_forward(epoch)).await
     }
 
+    async fn cpu(&self, _: Request<pb::Empty>) -> Rpc<pb::StatsReply> {
+        Ok(Response::new(pb::StatsReply {
+            stats: stats(crate::memwatch::cpu_counters()),
+        }))
+    }
+
     async fn stats(&self, _: Request<pb::Empty>) -> Rpc<pb::StatsReply> {
         // The server's memory since the previous stats request (see
         // `memwatch`), then the directory's own stats.
@@ -638,6 +644,28 @@ impl<S: VkdScheme> VkdServer for RemoteShard<S> {
     /// The remote server's statistics (process memory and the directory's
     /// own); empty if the shard cannot be reached.
     async fn server_stats(&self) -> Vec<(String, u64)> {
+        self.server_stats_inner().await
+    }
+}
+
+impl<S: VkdScheme> RemoteShard<S> {
+    /// The shard machine's cumulative CPU counters (see
+    /// [`crate::memwatch::cpu_counters`]). Bypasses the request limit, so
+    /// it is answered promptly under load.
+    pub async fn cpu_counters(&self) -> Result<Vec<(String, u64)>> {
+        let r = self
+            .client()
+            .cpu(pb::Empty {})
+            .await
+            .map_err(|s| self.status(s))?;
+        Ok(r.into_inner()
+            .stats
+            .into_iter()
+            .map(|s| (s.name, s.value))
+            .collect())
+    }
+
+    async fn server_stats_inner(&self) -> Vec<(String, u64)> {
         let _permit = self.permits.acquire().await.expect("semaphore closed");
         match self.client().stats(pb::Empty {}).await {
             Ok(r) => r

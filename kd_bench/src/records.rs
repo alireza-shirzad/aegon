@@ -254,6 +254,30 @@ pub struct ConcSample {
     /// sweep may then measure the clients rather than the servers.
     #[serde(default)]
     pub client_bound: bool,
+    /// Server CPU over the measurement window (sharded runs).
+    #[serde(default)]
+    pub server_cpu: Option<ServerCpu>,
+}
+
+/// Server machines' CPU use over a throughput window, percent of all
+/// their cores. A machine's figure counts every process on it (MySQL, a
+/// masking server); `process` is the shard or coordinator server alone.
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct ServerCpu {
+    pub shard_machine_pct_mean: f64,
+    pub shard_machine_pct_max: f64,
+    pub shard_process_pct_mean: f64,
+    pub coordinator_machine_pct: f64,
+    pub coordinator_process_pct: f64,
+    /// By shard.
+    pub shards: Vec<ShardCpu>,
+}
+
+/// One shard machine's CPU use over a throughput window.
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct ShardCpu {
+    pub machine_pct: f64,
+    pub process_pct: f64,
 }
 
 /// A client's CPU use (percent of all its cores) above which a throughput

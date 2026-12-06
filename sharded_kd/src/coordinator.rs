@@ -284,6 +284,22 @@ impl<H: Handler> Coordinator for Service<H> {
         }))
     }
 
+    async fn cpu(&self, _: Request<pb::Empty>) -> Rpc<pb::StatsReply> {
+        let dir = self.0.dir();
+        let coordinator = stats(crate::memwatch::cpu_counters());
+        let reads = (0..dir.n_shards()).map(|j| dir.shard(j).cpu_counters());
+        let mut shards = Vec::with_capacity(dir.n_shards());
+        for r in futures::future::join_all(reads).await {
+            shards.push(pb::ShardStats {
+                stats: stats(r.map_err(status)?),
+            });
+        }
+        Ok(Response::new(pb::StatsReply {
+            coordinator,
+            shards,
+        }))
+    }
+
     async fn stats(&self, _: Request<pb::Empty>) -> Rpc<pb::StatsReply> {
         // This process's memory since the previous stats request (see
         // `memwatch`), then every shard's statistics.
@@ -701,6 +717,24 @@ impl<S: VkdScheme, R: ShardRouter, V: VectorCommitment> RemoteCoordinator<S, R, 
             shard_server_ns: r.shard_server_ns,
             rtt_ns,
             codec_ns: ns_since(t),
+        })
+    }
+
+    /// Cumulative CPU counters of the coordinator and every shard machine
+    /// (see [`crate::memwatch::cpu_counters`]); resets nothing. Bypasses
+    /// the request limit, so it is answered promptly under load.
+    pub async fn cpu(&self) -> Result<Stats> {
+        let r = self
+            .client()
+            .cpu(pb::Empty {})
+            .await
+            .map_err(|s| {
+                VkdError::Directory(format!("coordinator {}: {}", self.addr, s.message()))
+            })?
+            .into_inner();
+        Ok(Stats {
+            coordinator: unstats(r.coordinator),
+            shards: r.shards.into_iter().map(|s| unstats(s.stats)).collect(),
         })
     }
 

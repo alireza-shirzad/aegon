@@ -21,6 +21,9 @@ service Shard {
   rpc FastForward(FastForwardRequest) returns (Reply);
   // Server statistics (memory, directory-specific counters).
   rpc Stats(Empty) returns (StatsReply);
+  // The machine's and this process's cumulative CPU counters
+  // (`memwatch::cpu_counters`); resets nothing.
+  rpc Cpu(Empty) returns (StatsReply);
 }
 
 message Empty {}

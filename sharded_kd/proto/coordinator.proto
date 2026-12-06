@@ -30,6 +30,9 @@ service Coordinator {
   rpc Audit(AuditRequest) returns (AuditReply);
   // The coordinator's statistics, then every shard's.
   rpc Stats(Empty) returns (StatsReply);
+  // Cumulative CPU counters of the coordinator, then of every shard
+  // (`memwatch::cpu_counters`); resets nothing.
+  rpc Cpu(Empty) returns (StatsReply);
 }
 
 message Empty {}
