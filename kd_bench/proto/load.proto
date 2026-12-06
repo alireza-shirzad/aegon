@@ -37,4 +37,7 @@ message RunReply {
   double window_s = 4;
   // The machine's CPU use over the window, percent of all cores.
   double cpu_pct = 5;
+  // When each counted request finished, in ms since the window opened
+  // (parallel to `latencies_us`): for qps per second of the window.
+  repeated uint32 finish_ms = 6;
 }

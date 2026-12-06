@@ -196,7 +196,8 @@ fn ff_summary(samples: &[FastForwardSample], cached: bool) -> serde_json::Value 
         .filter(|f| f.cached == cached)
         .map(|f| f.server_fetch_ns as f64 / 1e6)
         .collect();
-    serde_json::json!({ "count": ms.len(), "median_ms": pct(ms, 50.0) })
+    let spread = kd_bench::records::spread(&ms);
+    serde_json::json!({ "count": ms.len(), "median_ms": pct(ms, 50.0), "ms": spread })
 }
 
 /// Merges a shard's server-time parts (`label.open_ns` becomes
@@ -274,7 +275,7 @@ struct Args {
     publish_batch_size: usize,
     #[arg(long, value_delimiter = ',', default_value = "2,4,8,16,32,64")]
     publish_batch_sizes: Vec<usize>,
-    #[arg(long, default_value_t = 3)]
+    #[arg(long, default_value_t = 10)]
     publish_samples_per_batch: usize,
     #[arg(long, default_value_t = 100)]
     samples_per_level: usize,
@@ -412,15 +413,38 @@ fn med_ms(v: &[LookupSample], f: impl Fn(&LookupSample) -> u64) -> f64 {
     pct(v.iter().map(|s| f(s) as f64 / 1e6).collect(), 50.0)
 }
 
-/// p50, p90, p99 and max of `ns` values, in ms.
+/// Spread of `ns` values, in ms (see [`kd_bench::records::spread`]).
 fn tails_ms(ns: Vec<f64>) -> serde_json::Value {
     let ms: Vec<f64> = ns.into_iter().map(|x| x / 1e6).collect();
+    kd_bench::records::spread(&ms)
+}
+
+/// Spread of the audit samples' times (ms) and proof sizes.
+fn audit_summary(v: &[AuditSample]) -> serde_json::Value {
+    let t = |f: fn(&AuditSample) -> u64| tails_ms(v.iter().map(|a| f(a) as f64).collect());
     json!({
-        "p50": pct(ms.clone(), 50.0),
-        "p90": pct(ms.clone(), 90.0),
-        "p99": pct(ms.clone(), 99.0),
-        "max": ms.iter().copied().fold(0.0, f64::max),
+        "server_fetch_ms": t(|a| a.server_fetch_ns),
+        "invariance_ms": t(|a| a.audit_invariance_ns),
+        "rtt_ms": t(|a| a.rtt_ns),
+        "verify_ms": t(|a| a.audit_verify_ns),
+        "client_processing_ms": t(|a| a.client_processing_ns),
+        "proof_bytes": kd_bench::records::spread(
+            &v.iter().map(|a| a.audit_proof_bytes as f64).collect::<Vec<_>>()
+        ),
     })
+}
+
+/// Spread of each publish batch size's samples (ms), by batch size.
+fn publish_summary(v: &[PublishBatchSample]) -> serde_json::Value {
+    v.iter()
+        .map(|b| {
+            json!({
+                "batch_size": b.batch_size,
+                "ms": kd_bench::records::spread(&b.samples_ms),
+                "max_shard_ms": kd_bench::records::spread(&b.samples_max_shard_ms),
+            })
+        })
+        .collect()
 }
 
 /// Latency distribution of the level's sampled lookups and history
@@ -1268,6 +1292,8 @@ impl Target {
 struct LoopResult {
     /// Latency of each counted request, in microseconds.
     lat_us: Vec<u64>,
+    /// When each counted request finished, ms since the window opened.
+    finish_ms: Vec<u32>,
     errors: u64,
     first_error: Option<String>,
     window_s: f64,
@@ -1296,7 +1322,7 @@ async fn closed_loop(
     let stop = Arc::new(AtomicBool::new(false));
     let errors = Arc::new(AtomicU64::new(0));
     let first_error = Arc::new(Mutex::new(None::<String>));
-    let lat = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let lat = Arc::new(Mutex::new(Vec::<(u64, Instant)>::new()));
     let tasks: Vec<_> = (0..c)
         .map(|tid| {
             let (h, measuring, stop, errors, first_error, lat) = (
@@ -1324,7 +1350,7 @@ async fn closed_loop(
                             *first_error.lock().unwrap() = Some(e.to_string());
                         }
                     } else {
-                        local.push(us);
+                        local.push((us, Instant::now()));
                     }
                 }
                 lat.lock().unwrap().extend(local);
@@ -1342,10 +1368,16 @@ async fn closed_loop(
     for t in tasks {
         let _ = t.await;
     }
-    let lat_us = std::mem::take(&mut *lat.lock().unwrap());
+    let done = std::mem::take(&mut *lat.lock().unwrap());
+    let finish_ms = done
+        .iter()
+        .map(|(_, at)| at.saturating_duration_since(t0).as_millis() as u32)
+        .collect();
+    let lat_us = done.into_iter().map(|(us, _)| us).collect();
     let first_error = first_error.lock().unwrap().take();
     LoopResult {
         lat_us,
+        finish_ms,
         errors: errors.load(Ordering::Relaxed),
         first_error,
         window_s,
@@ -1430,6 +1462,7 @@ async fn throughput_sweep(
         let (local, remote) = tokio::join!(local, futures_util::future::join_all(remote));
 
         let mut lat_us = Vec::new();
+        let mut finishes = Vec::new();
         let mut clients = Vec::new();
         let mut first_error = local.first_error.clone();
         let mut add =
@@ -1454,17 +1487,24 @@ async fn throughput_sweep(
                 local.window_s,
                 local.cpu_pct,
             );
+            finishes.push(local.finish_ms);
         }
         for (addr, n, r) in remote.into_iter().flatten() {
             if first_error.is_none() && !r.first_error.is_empty() {
                 first_error = Some(format!("{addr}: {}", r.first_error));
             }
             add(addr, n, r.latencies_us, r.errors, r.window_s, r.cpu_pct);
+            finishes.push(r.finish_ms);
         }
         if let Some(e) = first_error {
             eprintln!("  {kind} throughput c={c}: first error: {e}");
         }
         let ms: Vec<f64> = lat_us.into_iter().map(|u| u as f64 / 1e3).collect();
+        let latency_ms = kd_bench::records::spread(&ms);
+        let qps_per_second = kd_bench::records::spread(&kd_bench::records::per_second_counts(
+            &finishes,
+            local.window_s,
+        ));
         let max_cpu = clients.iter().map(|s| s.cpu_pct).fold(0.0, f64::max);
         let sample = ConcSample {
             concurrency: c,
@@ -1475,6 +1515,8 @@ async fn throughput_sweep(
             latency_ms_p50: pct(ms.clone(), 50.0),
             latency_ms_p90: pct(ms.clone(), 90.0),
             latency_ms_p99: pct(ms, 99.0),
+            latency_ms,
+            qps_per_second,
             client_bound: max_cpu > CLIENT_BOUND_PCT,
             clients,
         };
@@ -1540,6 +1582,7 @@ impl kd_bench::load::load_server::Load for LoadService {
         .await;
         Ok(tonic::Response::new(kd_bench::load::RunReply {
             latencies_us: out.lat_us,
+            finish_ms: out.finish_ms,
             errors: out.errors,
             first_error: out.first_error.unwrap_or_default(),
             window_s: out.window_s,
@@ -2092,6 +2135,7 @@ async fn main() {
                 "updates": n,
                 "publish_ms": t.total_ms,
                 "publish_slowest_shard_parts": t.slowest_shard_parts,
+                "summary": audit_summary(&samples),
                 "samples": samples,
             }));
         }
@@ -2115,13 +2159,18 @@ async fn main() {
             "shard_stats": shard_stats,
             "memory": memory,
             "lookup": { "sample_count": lookups.len(), "summary": lookup_summary, "samples": lookups },
-            "publish_bench": { "batches": publish_batches },
-            "audit": { "samples": audits },
+            "publish_bench": {
+                "batches": publish_batches,
+                "summary": publish_summary(&publish_batches),
+            },
+            "audit": { "summary": audit_summary(&audits), "samples": audits },
             "fast_forward": {
                 // Each shard compresses once per epoch, on its first request;
                 // later requests at that epoch are cache fetches.
                 "compress": ff_summary(&fast_forwards, false),
                 "cached": ff_summary(&fast_forwards, true),
+                "verify_ms": tails_ms(fast_forwards.iter().map(|f| f.verify_ns as f64).collect()),
+                "client_e2e_ms": tails_ms(fast_forwards.iter().map(|f| f.client_e2e_ns as f64).collect()),
                 "samples": fast_forwards,
             },
             // Lookups (`value`) and history queries (`history`).

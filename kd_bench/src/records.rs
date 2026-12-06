@@ -23,6 +23,46 @@ pub fn pct(mut v: Vec<f64>, p: f64) -> f64 {
     v[i.min(v.len() - 1)]
 }
 
+/// Spread of `v`: count, min, p25, p50, p75, p90, p99, max, mean and
+/// (population) standard deviation, for error bars from one run.
+pub fn spread(v: &[f64]) -> serde_json::Value {
+    let n = v.len();
+    if n == 0 {
+        return serde_json::json!({ "n": 0 });
+    }
+    let mean = v.iter().sum::<f64>() / n as f64;
+    let var = v.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / n as f64;
+    let p = |q: f64| pct(v.to_vec(), q);
+    serde_json::json!({
+        "n": n,
+        "min": v.iter().copied().fold(f64::INFINITY, f64::min),
+        "p25": p(25.0),
+        "p50": p(50.0),
+        "p75": p(75.0),
+        "p90": p(90.0),
+        "p99": p(99.0),
+        "max": v.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+        "mean": mean,
+        "stdev": var.sqrt(),
+    })
+}
+
+/// Requests finished in each whole second of a window of `window_s`
+/// seconds, summed over clients (`finish_ms` per client, ms since its
+/// window opened). The last, partial second is dropped.
+pub fn per_second_counts(clients: &[Vec<u32>], window_s: f64) -> Vec<f64> {
+    let secs = window_s.floor() as usize;
+    let mut counts = vec![0.0; secs];
+    for c in clients {
+        for &ms in c {
+            if let Some(x) = counts.get_mut(ms as usize / 1000) {
+                *x += 1.0;
+            }
+        }
+    }
+    counts
+}
+
 pub fn rss_kb() -> u64 {
     let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     s.lines()
@@ -200,6 +240,13 @@ pub struct ConcSample {
     pub latency_ms_p50: f64,
     pub latency_ms_p90: f64,
     pub latency_ms_p99: f64,
+    /// Spread of the latencies (ms): see [`spread`].
+    #[serde(default)]
+    pub latency_ms: serde_json::Value,
+    /// Spread of the qps over each whole second of the window (all clients
+    /// together): see [`spread`].
+    #[serde(default)]
+    pub qps_per_second: serde_json::Value,
     /// Each client's share: the main client first, then the load clients.
     #[serde(default)]
     pub clients: Vec<ClientShare>,
