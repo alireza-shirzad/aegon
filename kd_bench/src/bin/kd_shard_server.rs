@@ -230,7 +230,17 @@ async fn main() -> std::io::Result<()> {
                 args.masking_servers,
                 args.listen
             );
-            sharded_kd::remote::serve_fast_forward(Arc::new(shard), listener, tls).await
+            if matches!(args.history_store, HistoryStoreKind::Mysql) {
+                // Also report the history database's size and MySQL's
+                // buffer-pool counters (read between phases).
+                let shard = kd_bench::WithMySqlStats {
+                    inner: shard,
+                    mysql: args.mysql.clone(),
+                };
+                sharded_kd::remote::serve_fast_forward(Arc::new(shard), listener, tls).await
+            } else {
+                sharded_kd::remote::serve_fast_forward(Arc::new(shard), listener, tls).await
+            }
         }
     }
 }

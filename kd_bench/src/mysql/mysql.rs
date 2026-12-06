@@ -118,8 +118,8 @@ impl<'a> AsyncMySqlDatabase {
         pool_max: usize,
     ) -> core::result::Result<Self, StorageError> {
         let dport = port.unwrap_or(3306u16);
-        let constraints = PoolConstraints::new(pool_max.clamp(1, 10), pool_max.max(1))
-            .expect("pool constraints");
+        let constraints =
+            PoolConstraints::new(pool_max.clamp(1, 10), pool_max.max(1)).expect("pool constraints");
         let mut builder = OptsBuilder::default()
             .ip_or_hostname(endpoint)
             .db_name(Option::from(database))

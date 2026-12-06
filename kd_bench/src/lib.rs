@@ -158,8 +158,46 @@ pub async fn mysql_db_bytes(m: &MySqlArgs) -> Option<u64> {
     bytes
 }
 
-/// A directory served with an extra statistic: the size of its MySQL
-/// database (AKD shards). Everything else is the inner directory's.
+/// The MySQL server's cumulative InnoDB buffer-pool counters: page reads
+/// asked for (`mysql.bp_read_requests`), those that went to disk
+/// (`mysql.bp_disk_reads`), and bytes read from disk
+/// (`mysql.data_read_bytes`). Server-wide (one MySQL per shard machine).
+/// One `SHOW GLOBAL STATUS`; call between measured phases only.
+pub async fn mysql_innodb_counters(m: &MySqlArgs) -> Option<Vec<(String, u64)>> {
+    use mysql_async::prelude::Queryable;
+    let opts = mysql_async::OptsBuilder::default()
+        .ip_or_hostname(m.mysql_host.clone())
+        .tcp_port(m.mysql_port)
+        .user(Some(m.mysql_user.clone()))
+        .pass(Some(m.mysql_password.clone()));
+    let mut conn = mysql_async::Conn::new(opts).await.ok()?;
+    let rows: Vec<(String, String)> = conn
+        .query(
+            "SHOW GLOBAL STATUS WHERE Variable_name IN \
+             ('Innodb_buffer_pool_read_requests', 'Innodb_buffer_pool_reads', 'Innodb_data_read')",
+        )
+        .await
+        .ok()?;
+    conn.disconnect().await.ok();
+    Some(
+        rows.into_iter()
+            .filter_map(|(name, v)| {
+                let key = match name.as_str() {
+                    "Innodb_buffer_pool_read_requests" => "mysql.bp_read_requests",
+                    "Innodb_buffer_pool_reads" => "mysql.bp_disk_reads",
+                    "Innodb_data_read" => "mysql.data_read_bytes",
+                    _ => return None,
+                };
+                Some((key.to_string(), v.parse().ok()?))
+            })
+            .collect(),
+    )
+}
+
+/// A directory served with extra statistics: the size of its MySQL
+/// database and the MySQL server's buffer-pool counters (AKD shards, and
+/// Aegon shards keeping history in MySQL). Everything else is the inner
+/// directory's.
 pub struct WithMySqlStats<D> {
     pub inner: D,
     pub mysql: MySqlArgs,
@@ -211,6 +249,19 @@ impl<D: vkd::VkdServer> vkd::VkdServer for WithMySqlStats<D> {
         if let Some(b) = mysql_db_bytes(&self.mysql).await {
             out.push(("mysql_bytes".into(), b));
         }
+        if let Some(c) = mysql_innodb_counters(&self.mysql).await {
+            out.extend(c);
+        }
         out
+    }
+}
+
+#[async_trait::async_trait]
+impl<D: vkd::FastForwardServer> vkd::FastForwardServer for WithMySqlStats<D> {
+    async fn fast_forward_prove(
+        &self,
+        epoch: u64,
+    ) -> vkd::Result<<D::Scheme as vkd::FastForwardScheme>::FastForwardProof> {
+        self.inner.fast_forward_prove(epoch).await
     }
 }

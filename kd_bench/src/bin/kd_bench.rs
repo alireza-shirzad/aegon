@@ -997,7 +997,40 @@ impl<S: BenchScheme + FastForwardScheme> ShardedTarget<S> {
 /// `phase_memory`'s reading, named for its phase.
 fn phase_entry(phase: &str, mut reading: serde_json::Value) -> serde_json::Value {
     reading["phase"] = json!(phase);
+    mysql_window(&mut reading);
     reading
+}
+
+/// Adds each shard's MySQL buffer-pool activity since the previous reading
+/// (`mysql.window_*`, from the cumulative `mysql.*` counters): page reads
+/// asked for, those from disk, and the share served from memory.
+fn mysql_window(reading: &mut serde_json::Value) {
+    static PREV: Mutex<Vec<(u64, u64, u64)>> = Mutex::new(Vec::new());
+    let Some(shards) = reading["shards"].as_array_mut() else {
+        return;
+    };
+    let mut prev = PREV.lock().unwrap();
+    prev.resize(shards.len(), (0, 0, 0));
+    for (s, p) in shards.iter_mut().zip(prev.iter_mut()) {
+        let get = |k: &str| s[k].as_u64();
+        let (Some(req), Some(disk), Some(bytes)) = (
+            get("mysql.bp_read_requests"),
+            get("mysql.bp_disk_reads"),
+            get("mysql.data_read_bytes"),
+        ) else {
+            continue;
+        };
+        // A restarted MySQL starts its counters over.
+        let since = if req >= p.0 { *p } else { (0, 0, 0) };
+        let (dreq, ddisk) = (req - since.0, disk.saturating_sub(since.1));
+        s["mysql.window_bp_read_requests"] = json!(dreq);
+        s["mysql.window_bp_disk_reads"] = json!(ddisk);
+        s["mysql.window_data_read_bytes"] = json!(bytes.saturating_sub(since.2));
+        if dreq > 0 {
+            s["mysql.window_hit_pct"] = json!(100.0 * (1.0 - ddisk as f64 / dreq as f64));
+        }
+        *p = (req, disk, bytes);
+    }
 }
 
 /// One line per level: per phase, the largest shard-server peak and the
@@ -1019,8 +1052,19 @@ fn print_memory(memory: &[serde_json::Value]) {
                 .filter_map(|s| s["window_min_machine_available_kb"].as_u64())
                 .min()
                 .unwrap_or_else(|| coord("window_min_machine_available_kb"));
+            let hits: Vec<f64> = shards()
+                .filter_map(|s| s["mysql.window_hit_pct"].as_f64())
+                .collect();
+            let hit = if hits.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " (MySQL buffer-pool hits min {:.1}%)",
+                    hits.iter().copied().fold(f64::INFINITY, f64::min)
+                )
+            };
             format!(
-                "{} {:.0}/{:.0} MiB {:.1} GiB",
+                "{} {:.0}/{:.0} MiB {:.1} GiB{hit}",
                 p["phase"].as_str().unwrap_or("?"),
                 mib(shard_peak),
                 mib(coord("window_peak_rss_kb")),
