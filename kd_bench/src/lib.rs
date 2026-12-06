@@ -51,6 +51,15 @@ pub struct MySqlArgs {
     /// Drop the AKD tables before starting.
     #[arg(long)]
     pub reset: bool,
+    /// Most MySQL connections an AKD shard opens (mysql_async's default).
+    #[arg(long, default_value_t = 100)]
+    pub mysql_pool_max: usize,
+    /// How long AKD's in-process cache keeps an item, in seconds.
+    #[arg(long, default_value_t = 600)]
+    pub akd_cache_lifetime_secs: u64,
+    /// AKD's in-process cache size limit, in MiB (default: none).
+    #[arg(long)]
+    pub akd_cache_limit_mib: Option<usize>,
 }
 
 /// Opens an AKD shard over MySQL with the original benchmark's cache settings.
@@ -78,6 +87,7 @@ pub async fn open_mysql_shard(m: &MySqlArgs) -> MySqlAkdShard {
         Some(m.mysql_password.clone()),
         Some(m.mysql_port),
         m.mysql_insert_depth,
+        m.mysql_pool_max,
     )
     .await
     .expect("AsyncMySqlDatabase::new");
@@ -87,8 +97,8 @@ pub async fn open_mysql_shard(m: &MySqlArgs) -> MySqlAkdShard {
     }
     let storage = StorageManager::new(
         db,
-        Some(Duration::from_secs(10 * 60)),
-        None,
+        Some(Duration::from_secs(m.akd_cache_lifetime_secs)),
+        m.akd_cache_limit_mib.map(|mib| mib << 20),
         Some(Duration::from_secs(15)),
     );
     AkdVkd::new(storage, HardCodedAkdVRF {})

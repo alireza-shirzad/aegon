@@ -115,14 +115,18 @@ impl<'a> AsyncMySqlDatabase {
         password: Option<T>,
         port: Option<u16>,
         depth: usize,
+        pool_max: usize,
     ) -> core::result::Result<Self, StorageError> {
         let dport = port.unwrap_or(3306u16);
+        let constraints = PoolConstraints::new(pool_max.clamp(1, 10), pool_max.max(1))
+            .expect("pool constraints");
         let mut builder = OptsBuilder::default()
             .ip_or_hostname(endpoint)
             .db_name(Option::from(database))
             .user(user)
             .pass(password)
-            .tcp_port(dport);
+            .tcp_port(dport)
+            .pool_opts(PoolOpts::default().with_constraints(constraints));
         let opts: Opts = builder.into();
 
         #[allow(clippy::mutex_atomic)]
