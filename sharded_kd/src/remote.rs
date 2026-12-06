@@ -724,6 +724,12 @@ impl<S: FastForwardScheme, B: FastForwardBackend<S>> FastForwardProver for Prove
             epochs: Vec::new(),
         }))
     }
+
+    async fn stats(&self, _: Request<pb::Empty>) -> Rpc<pb::StatsReply> {
+        Ok(Response::new(pb::StatsReply {
+            stats: stats(crate::memwatch::take()),
+        }))
+    }
 }
 
 /// Serves `backend` as the `FastForwardProver` gRPC service on `listener`
@@ -756,6 +762,21 @@ pub struct RemoteFastForward<S: FastForwardScheme> {
 }
 
 impl<S: FastForwardScheme> RemoteFastForward<S> {
+    /// The prover process's memory since the previous call (see
+    /// [`crate::memwatch::take`]); empty if it cannot be reached. Read
+    /// between measurements.
+    pub async fn server_stats(&self) -> Vec<(String, u64)> {
+        match self.client.clone().stats(pb::Empty {}).await {
+            Ok(r) => r
+                .into_inner()
+                .stats
+                .into_iter()
+                .map(|s| (s.name, s.value))
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
     /// A client for the prover at `addr` (`host:port`, or a URL), over TLS
     /// if `tls` is given.
     pub fn connect_lazy(addr: impl ToString, tls: Option<ClientTlsConfig>) -> Result<Self> {

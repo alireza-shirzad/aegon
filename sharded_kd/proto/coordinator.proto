@@ -123,4 +123,7 @@ message StatsReply {
   // The coordinator process's memory since the previous stats request.
   repeated Stat coordinator = 1;
   repeated ShardStats shards = 2;
+  // A fast-forward server apart from the shards, if any: its memory since
+  // the previous stats request.
+  repeated Stat fast_forward_server = 3;
 }

@@ -75,6 +75,11 @@ trait Handler: Send + Sync + 'static {
     fn dir(&self) -> &Coord<Self::S, Self::R, Self::V>;
     /// `label`'s fast-forward proof, encoded, and its shard.
     async fn fast_forward(&self, label: &[u8]) -> Result<(Vec<u8>, u32)>;
+    /// A fast-forward server's statistics, if there is one apart from the
+    /// shards.
+    async fn fast_forward_server_stats(&self) -> Vec<(String, u64)> {
+        Vec::new()
+    }
 }
 
 struct Plain<S: VkdScheme, R: ShardRouter, V: VectorCommitment>(Arc<Coord<S, R, V>>);
@@ -130,6 +135,9 @@ impl<S: FastForwardScheme, R: ShardRouter, V: VectorCommitment> Handler
     async fn fast_forward(&self, label: &[u8]) -> Result<(Vec<u8>, u32)> {
         let p = self.0.fast_forward_prove_via(label, &self.1).await?;
         Ok((p.to_wire(), p.shard))
+    }
+    async fn fast_forward_server_stats(&self) -> Vec<(String, u64)> {
+        self.1.server_stats().await
     }
 }
 
@@ -297,6 +305,7 @@ impl<H: Handler> Coordinator for Service<H> {
         Ok(Response::new(pb::StatsReply {
             coordinator,
             shards,
+            fast_forward_server: Vec::new(),
         }))
     }
 
@@ -311,9 +320,11 @@ impl<H: Handler> Coordinator for Service<H> {
                 stats: stats(dir.shard(j).server_stats().await),
             });
         }
+        let fast_forward_server = stats(self.0.fast_forward_server_stats().await);
         Ok(Response::new(pb::StatsReply {
             coordinator,
             shards,
+            fast_forward_server,
         }))
     }
 }
@@ -423,6 +434,9 @@ pub struct Stats {
     pub coordinator: Vec<(String, u64)>,
     /// Each shard's statistics, by shard.
     pub shards: Vec<Vec<(String, u64)>>,
+    /// A fast-forward server apart from the shards, if any (memory since
+    /// the previous request); empty otherwise.
+    pub fast_forward_server: Vec<(String, u64)>,
 }
 
 /// A coordinator on another machine: what clients and auditors use.
@@ -735,6 +749,7 @@ impl<S: VkdScheme, R: ShardRouter, V: VectorCommitment> RemoteCoordinator<S, R, 
         Ok(Stats {
             coordinator: unstats(r.coordinator),
             shards: r.shards.into_iter().map(|s| unstats(s.stats)).collect(),
+            fast_forward_server: unstats(r.fast_forward_server),
         })
     }
 
@@ -747,6 +762,7 @@ impl<S: VkdScheme, R: ShardRouter, V: VectorCommitment> RemoteCoordinator<S, R, 
         Ok(Stats {
             coordinator: unstats(r.coordinator),
             shards: r.shards.into_iter().map(|s| unstats(s.stats)).collect(),
+            fast_forward_server: unstats(r.fast_forward_server),
         })
     }
 }

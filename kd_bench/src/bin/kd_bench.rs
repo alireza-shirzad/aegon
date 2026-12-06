@@ -1063,8 +1063,12 @@ fn print_memory(memory: &[serde_json::Value]) {
                     hits.iter().copied().fold(f64::INFINITY, f64::min)
                 )
             };
+            let ff = match p["fast_forward_server"]["window_peak_rss_kb"].as_u64() {
+                Some(kb) => format!(" (fast-forward server {:.0} MiB)", mib(kb)),
+                None => String::new(),
+            };
             format!(
-                "{} {:.0}/{:.0} MiB {:.1} GiB{hit}",
+                "{} {:.0}/{:.0} MiB {:.1} GiB{hit}{ff}",
                 p["phase"].as_str().unwrap_or("?"),
                 mib(shard_peak),
                 mib(coord("window_peak_rss_kb")),
@@ -1155,11 +1159,18 @@ impl Target {
         };
         let local = map(sharded_kd::memwatch::take());
         match remote {
-            Some(r) => json!({
-                "shards": r.shards.into_iter().map(map).collect::<Vec<_>>(),
-                "coordinator": map(r.coordinator),
-                "client": local,
-            }),
+            Some(r) => {
+                let mut v = json!({
+                    "shards": r.shards.into_iter().map(map).collect::<Vec<_>>(),
+                    "coordinator": map(r.coordinator),
+                    "client": local,
+                });
+                // Aegon with fast-forward on its own server (kd_ff_server).
+                if !r.fast_forward_server.is_empty() {
+                    v["fast_forward_server"] = json!(map(r.fast_forward_server));
+                }
+                v
+            }
             None => {
                 let mut m = BTreeMap::new();
                 if let Some(b) = kd_bench::mysql_db_bytes(mysql).await {
