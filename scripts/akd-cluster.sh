@@ -374,6 +374,7 @@ cmd_start() {
         remote "$vm" "
           set -e
           pkill -x kd_shard_server || true
+          while pgrep -x kd_shard_server >/dev/null; do sleep 1; done
           $(start_mysql_cmd)
           $(start_server_cmd --dict akd --mysql-db akd --reset)"
         log "$vm: MySQL + kd_shard_server (AKD) up"
@@ -382,6 +383,7 @@ cmd_start() {
         remote "$vm" "
           set -e
           pkill -x kd_shard_server || true
+          while pgrep -x kd_shard_server >/dev/null; do sleep 1; done
           sleep 1
           export AEGON_SRS_CACHE=\$HOME/srs RUST_MIN_STACK=67108864 AEGON_VRF_SEED=$slot_vrf_seed
           pkill -x aegon_masking_s || true
@@ -397,6 +399,7 @@ cmd_start() {
         remote "$vm" "
           set -e
           pkill -x kd_shard_server || true
+          while pgrep -x kd_shard_server >/dev/null; do sleep 1; done
           sleep 1
           $(start_server_cmd --dict irondict --log-capacity "$SHARD_LOG_CAPACITY" --seed "$IRON_SEED")"
         log "$vm: kd_shard_server (IronDict 2^$SHARD_LOG_CAPACITY) up"
