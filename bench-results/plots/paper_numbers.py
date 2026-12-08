@@ -408,7 +408,7 @@ def medium():
         month = 30 * 86_400 / 30          # 30 s epochs
         return (f"{per:.2f} ms per shard per epoch; fast-forward verification = {verify / per:,.0f} epochs; "
                 f"a month of epochs {month * per / 6e4:.1f} min ({month * per / verify:,.0f}x the fast-forward)")
-    show("Audit of one shard's epoch (1.3 ms; 290 epochs; 1.9 min, 300x)", native_audit)
+    show("Audit of one shard's epoch (1.0 ms; 370 epochs; 1.5 min, 240x)", native_audit)
 
     def iron_epoch():
         # IronDict keeping every epoch (the storage run): what one more

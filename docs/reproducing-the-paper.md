@@ -135,7 +135,7 @@ GCE's on-demand price of the 147 instances and their disks, not a measurement.
 | Memory at 90%: Aegon 10.6 GB, AKD 1.8x, IronDict 1.6x (peak 26 GB) | part 1, shard memory readings | Shard memory |
 | Aegon's database at 90% of 2^26: 126 GB per shard, about 17 KB per label | part 1, MySQL size per shard | Aegon database |
 | Fast-forwarding: fold 0.32 s on the fast-forward server with the 8 shards folding at once, compress 2.4 s, 10.8 KB, client verification 0.37 s | part 1, 90% (`fast_forward`) | Fast-forward on eight shards |
-| The audit of one shard's epoch, about 1.3 ms (so a fast-forward verification costs about 290 of them; a month of 30 s epochs, about 1.9 min, 300x) | part 1, 90%: the client's audit of all eight shards' epochs on one thread (`audit` samples), per shard | Audit of one shard's epoch |
+| The audit of one shard's epoch, about 1.0 ms (so a fast-forward verification costs about 370 of them; a month of 30 s epochs, about 1.5 min, 240x) | part 1, 90%: the client's audit of all eight shards' epochs on one thread (`audit` samples), per shard | Audit of one shard's epoch |
 | IronDict's kept epoch: 40 B per label, 170 GB per epoch at 2^32 labels | part 3: the database's growth per epoch over the storage-growth phase, per label on the shard | IronDict's kept epoch |
 
 ### WhatsApp's workload (public data)
