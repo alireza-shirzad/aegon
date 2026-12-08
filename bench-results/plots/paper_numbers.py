@@ -204,7 +204,7 @@ def planetary():
         if not ms:
             raise Missing("no fold lines in ff.log")
         return f"median {med(ms) / 1e3:.1f} s per epoch over {len(ms)} epochs"
-    show("Fast-forward server, every shard's fold per epoch (6 s)", fold)
+    show("Fast-forward server, every shard's fold per epoch (5 s)", fold)
 
 
 # --- 6.3 Comparison on eight shards -----------------------------------------
@@ -323,7 +323,7 @@ def comparison():
         peak = max(mem_shards(level(size_run("irondict", L), 90), "peak_rss_kb")) / 1e6
         return (f"Aegon {rss['aegon']:.1f} GB, AKD {rss['akd'] / rss['aegon']:.1f}x, "
                 f"IronDict {rss['irondict'] / rss['aegon']:.1f}x (peak {peak:.0f} GB)")
-    show("Shard memory at 90% (10.6 GB, 1.8x, 1.5x, 25 GB)", memory)
+    show("Shard memory at 90% (10.6 GB, 1.8x, 1.6x, 26 GB)", memory)
 
     def storage():
         r = size_run("aegon", L); lv = level(r, 90)
@@ -357,7 +357,7 @@ def comparison():
         fold = med([x["fold_median_ns"] for x in ff["samples"]]) / 1e9
         return (f"fold {fold:.2f} s, compress {ff['compress']['median_ms'] / 1e3:.1f} s, "
                 f"proof {med([x['proof_bytes'] for x in ff['samples']]) / 1e3:.1f} KB, verify {ff['verify_ms']['p50'] / 1e3:.2f} s")
-    show("Fast-forward on eight shards (0.38 s, 3.5 s, 10.5 KB, 0.53 s)", ff8)
+    show("Fast-forward on eight shards (0.32 s, 2.4 s, 10.8 KB, 0.37 s)", ff8)
 
 
 # --- Local measurements ------------------------------------------------------
@@ -387,7 +387,7 @@ def local():
         return (f"fold {float(g('fold')) / 1e3:.2f} s, compress {float(g('compress')) / 1e3:.1f} s, "
                 f"proof {int(re.search(r'proof: (\d+) B', t)[1]) / 1e3:.1f} KB, verify {float(g('verify')) / 1e3:.2f} s, "
                 f"audit {float(g('native audit per epoch')):.1f} ms/epoch")
-    show("Fast-forward costs (0.38 s, 3.5 s, 10.5 KB, 0.53 s, 1.3 ms)", ff)
+    show("Fast-forward, single machine (native audit 1.3 ms/epoch)", ff)
 
     def iron():
         t = text("iron-retain-mysql.txt")

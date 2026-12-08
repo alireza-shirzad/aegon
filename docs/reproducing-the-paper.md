@@ -77,7 +77,7 @@ each, reading every shard's memory and database after each epoch.
 | Migration at 18k labels/s over 2^20 labels; about 66 h for 2^32 at that rate | the first preload batch, 2^20 labels into the empty dictionary (`preload_batches`) | Migration |
 | Table 2: server processing, client processing, client-facing delay (p50, p99) and proof size of a lookup, monitoring (history window 1), audit and fast-forward, at 1% and 10% | `kd_bench` lookup, history, audit and fast-forward samples | Table 2 at 1%, at 10% |
 | 2,200 contact lookups/s with 17 masking servers, at every occupancy | `kd_bench` throughput sweep of value lookups from the load clients | Contact lookups/s |
-| The fast-forward server folds every shard's epoch in about 6 s | `kd_ff_server` logs `global epoch ... folded on all N shards in ... ms` | Fast-forward server |
+| The fast-forward server folds every shard's epoch in about 5 s | `kd_ff_server` logs `global epoch ... folded on all N shards in ... ms` | Fast-forward server |
 
 The deployment's price ($129/h, about $22 per million users per month) is
 GCE's on-demand price of the 147 instances and their disks, not a measurement.
@@ -99,9 +99,10 @@ GCE's on-demand price of the 147 instances and their disks, not a measurement.
 | An epoch of 100 key changes: 70 ms (Aegon), 111 ms (AKD), 1.8 s (IronDict) | run 1: 100 sampled labels change value in each of 9 epochs before the last preload batch (`history_updates_publish_ms_total`) | Epoch of 100 key changes |
 | Monitoring: AKD 40x and IronDict 1.5x Aegon's throughput; a monitor costs about 3x a lookup | run 1, `history_concurrency_sweep` | Peak throughput |
 | Audit: 8.7 ms and 2.1 KB; 9–11x faster than IronDict with a 25–27x smaller download; 340–1,100x faster than AKD with a 25,000–69,000x smaller download | run 1 | Audit ratios |
-| Memory at 90%: Aegon 10.6 GB, AKD 1.8x, IronDict 1.5x (peak 25 GB) | run 1, shard memory readings | Shard memory |
+| Memory at 90%: Aegon 10.6 GB, AKD 1.8x, IronDict 1.6x (peak 26 GB) | run 1, shard memory readings | Shard memory |
 | Aegon's database at 90% of 2^26: 126 GB per shard, about 17 KB per label | run 1, MySQL size per shard | Aegon database |
-| Fast-forwarding: fold 0.38 s with 8 chains at once, compress 3.5 s, 10.5 KB, verify 0.53 s, native audit 1.3 ms per epoch | `local-benchmarks.sh ff` (`ff_cost`) | `local`: Fast-forward costs |
+| Fast-forwarding: fold 0.32 s on the fast-forward server with the 8 shards folding at once, compress 2.4 s, 10.8 KB, client verification 0.37 s | run 1, 2^26, 90% (`fast_forward`) | Fast-forward on eight shards |
+| A native audit of one shard's epoch: 1.3 ms (so a fast-forward verification costs about 290 of them; a month of 30 s epochs, about 1.9 min) | `local-benchmarks.sh ff` (`ff_cost`) | `local`: Fast-forward, single machine |
 | Setup: 2.3 GB prover key and 1.2 MB verifier key at 2^25 slots; Aegon 2.5x faster than IronDict; 1.7 s for fast-forwarding | `local-benchmarks.sh setup` (`setup_compare`) | `local`: Setup |
 | IronDict's epoch: 40 B per label | `local-benchmarks.sh iron` (`iron_retain`) | `local`: IronDict epoch |
 
