@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The paper's planetary-scale run (Section 6.2, Table 2): Aegon with a true
+# The large run (Section 6.2, Table 2): Aegon at planetary scale, with a true
 # capacity of 2^32 labels on 128 shards of 2^27 slots (alpha = 4), one
 # coordinator, one fast-forward server and a pool of 17 masking servers that
 # every shard draws from: 147 n2-standard-16 instances in ZONE, plus a
@@ -18,10 +18,10 @@
 #   - throughput: contact lookups and history queries from the load clients
 #   - fast-forward: the server's fold of every shard per epoch (ff.log)
 # Results land in bench-results/aegon-sharded/$RUN/;
-# bench-results/plots/paper_numbers.py planetary prints the paper's numbers.
+# bench-results/plots/paper_numbers.py large prints the paper's numbers.
 #
-# Usage: CONFIRM=yes scripts/planetary-run.sh
-#        DRY_RUN=1 scripts/planetary-run.sh   (prints the steps, creates nothing)
+# Usage: CONFIRM=yes scripts/large-run.sh
+#        DRY_RUN=1 scripts/large-run.sh   (prints the steps, creates nothing)
 # Env: PROJECT (default: gcloud's)  FILLS=1,2,...,10  STAMP=<now>
 #      KEEP=1 (leave the cluster up at the end or on failure)  plus anything
 #      scripts/akd-cluster.sh reads. `up` checks the project's quota first
@@ -85,4 +85,4 @@ done
 finish
 dest="bench-results/aegon-sharded/$RUN"
 [[ -s "$dest/result.json" ]] || { log "no result.json (see $dest/bench.log)"; exit 1; }
-python3 bench-results/plots/paper_numbers.py planetary
+python3 bench-results/plots/paper_numbers.py large

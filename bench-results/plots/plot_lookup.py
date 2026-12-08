@@ -66,9 +66,9 @@ PROOF_FIELDS = {
 }
 
 REGIME_STYLES = {
-    "small": {"color": "#1f77b4", "marker": "o", "label": "aegon small"},
-    "medium": {"color": "#d62728", "marker": "o", "label": "aegon medium"},
-    "large": {"color": "#2ca02c", "marker": "^", "label": "aegon large"},
+    "small": {"color": "#1f77b4", "marker": "o", "label": "skt small"},
+    "medium": {"color": "#d62728", "marker": "o", "label": "skt medium"},
+    "large": {"color": "#2ca02c", "marker": "^", "label": "skt large"},
 }
 
 # AKD overlay styles. Color matches the corresponding aegon regime so
@@ -134,7 +134,7 @@ ALL_REGIMES: tuple[str, ...] = ("small", "medium", "large")
 
 
 def _short_label(full_label: str, subset: tuple[str, ...]) -> str:
-    """When the plot renders a single regime, the "aegon small" /
+    """When the plot renders a single regime, the "skt small" /
     "AKD medium" / "irondict large" style labels carry redundant
     regime words — every line in the figure shares the same regime,
     named in the filename and (typically) the caption. Strip the
@@ -965,7 +965,7 @@ def _plot_server_lookup_panels(
                 linewidth=1.4,
                 markersize=6,
                 alpha=0.85,
-                label="aegon large",
+                label="skt large",
             )
 
         ax.set_xlabel("preload fill (% of true capacity)")
@@ -1125,7 +1125,7 @@ def plot_audit_vs_fill(
                 linestyle="-" if is_clean_kind else "--",
                 linewidth=1.2 if is_clean_kind else 1.4,
                 markersize=3.5, alpha=1.0 if is_clean_kind else 0.85,
-                label="_nolegend_" if is_clean_kind else "aegon large",
+                label="_nolegend_" if is_clean_kind else "skt large",
             )
 
     ax_time.set_xlabel("fill (%)", fontsize=7, labelpad=2)
@@ -1181,7 +1181,7 @@ def plot_audit_vs_fill(
             linestyle="-" if is_clean_kind else "--",
             linewidth=1.2 if is_clean_kind else 1.4,
             markersize=3.5, alpha=1.0 if is_clean_kind else 0.85,
-            label="_nolegend_" if is_clean_kind else "aegon large",
+            label="_nolegend_" if is_clean_kind else "skt large",
         )
 
     ax_size.set_xlabel("fill (%)", fontsize=7, labelpad=2)
@@ -1474,7 +1474,7 @@ def plot_publish_vs_batch(
                 marker=_marker_for_fill(lvl.fill_percent, default="o"),
                 linewidth=1.8,
                 markersize=5,
-                label=f"aegon {lvl.fill_percent:g}%",
+                label=f"skt {lvl.fill_percent:g}%",
             )
 
         # Theoretical open-addressing extrapolation for large.
@@ -1538,7 +1538,7 @@ def plot_publish_vs_batch(
                         markersize=5,
                         linestyle="--",
                         alpha=0.9,
-                        label=f"aegon {f:g}%",
+                        label=f"skt {f:g}%",
                     )
 
         # irondict overlay for this panel's regime. irondict has no
@@ -1641,7 +1641,7 @@ def plot_publish_vs_batch(
     def _parse_label(lbl: str) -> tuple[int, float, int]:
         """(system_rank, fill_percent, extrap_tiebreak). Rows are
         keyed by system_rank (aegon=0, AKD=1, irondict=2)."""
-        if lbl.startswith("aegon"):
+        if lbl.startswith("skt"):
             sys_rank = 0
         elif lbl.startswith("AKD"):
             sys_rank = 1
@@ -1771,7 +1771,7 @@ def _plot_client_lookup_panels(
                 linewidth=1.4,
                 markersize=6,
                 alpha=0.85,
-                label="aegon large",
+                label="skt large",
             )
 
         ax.set_xlabel("preload fill (% of true capacity)")
@@ -2056,7 +2056,7 @@ def _plot_proof_size_panels(
                 linewidth=1.4,
                 markersize=6,
                 alpha=0.85,
-                label="aegon large",
+                label="skt large",
             )
 
         ax.set_xlabel("preload fill (% of true capacity)")
@@ -3076,11 +3076,11 @@ def plot_bench_summary(
     if aegon_1 is not None:
         ax_pub.plot(*aegon_1, color="#1f77b4", marker="o", linestyle="--",
                     markerfacecolor="#1f77b4",
-                    linewidth=0.9, markersize=2.5, label="aegon 1%")
+                    linewidth=0.9, markersize=2.5, label="skt 1%")
     if aegon_90 is not None:
         ax_pub.plot(*aegon_90, color="#1f77b4", marker="^", linestyle="--",
                     markerfacecolor="#1f77b4",
-                    linewidth=0.9, markersize=2.5, label="aegon 90%")
+                    linewidth=0.9, markersize=2.5, label="skt 90%")
 
     # ---- AKD: same 1%/90% envelope treatment ----
     if akd_levels:
@@ -3148,7 +3148,7 @@ def plot_bench_summary(
         # panels of the summary figure.
         ax_mig.plot(xs_mig, ys_mig, color="#1f77b4",
                     marker="o", linewidth=0.9, markersize=2.5,
-                    label="aegon")
+                    label="skt")
 
         # Backward extrapolation (large regime only): fit latency-
         # per-batch as an affine function of K and extend down to the

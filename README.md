@@ -114,8 +114,9 @@ audits and a fast-forward (IVC) proof.
 - [`docs/development.md`](docs/development.md): building, testing, and known
   test limitations.
 - [`docs/reproducing-the-paper.md`](docs/reproducing-the-paper.md): the
-  scripts that run every benchmark in the paper, and where each of its
-  numbers comes from.
+  paper's four runs (Aegon large; Aegon, AKD and IronDict medium), and
+  where each of its numbers comes from. `./reproduce.sh` runs them all and
+  prints the paper's numbers.
 - [`SECURITY.md`](SECURITY.md): what this software does not protect against.
   Read it before deploying anything.
 

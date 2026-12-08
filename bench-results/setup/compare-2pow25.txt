@@ -1,3 +1,0 @@
-# kd_bench/examples/setup_compare.rs and aegon_setup_bench on n2-standard-16 (dev VM), 2^25 slots per shard, zk.
-aegon 2^25 k=8: setup 37.2 s, 31.7 s; prover key 2302079209 B; verifier key 1203861 B (compressed); fast-forward setup 1.7 s
-irondict 2^25: setup 90.7 s, 88.1 s; prover key 2302079209 B (uncompressed); verifier key 1203869 B (compressed)

@@ -49,3 +49,5 @@ bench-results/run-*.out
 # macOS / iCloud Drive conflict copies ("lib 2.rs", "Cargo 2.toml"), which
 # appear when a synced folder is rewritten mid-sync.
 * 2.*
+bench-results/local-check/
+bench-results/figures/

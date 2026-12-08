@@ -49,9 +49,9 @@ OUT_DIR.mkdir(parents=True, exist_ok=True)
 # measured separately on the cluster. We label it as such.
 REGIME_ORDER = ["small", "medium", "large-per-shard"]
 REGIME_LABEL = {
-    "small":           "aegon small",
-    "medium":          "aegon medium",
-    "large-per-shard": "aegon large",
+    "small":           "skt small",
+    "medium":          "skt medium",
+    "large-per-shard": "skt large",
 }
 # Colour-blind friendly palette. Same triple used by every regime-
 # stratified plot — keeps the paper's figures internally consistent.
@@ -362,17 +362,17 @@ def fmt_time(t: float) -> str:
 # Order within the group determines left-to-right bar order.
 SUBSETS = {
     "small": [
-        ("aegon",    ["small"]),
+        ("skt",    ["small"]),
         ("AKD",      ["akd-small"]),
         ("IronDict", ["irondict-small"]),
     ],
     "medium": [
-        ("aegon",    ["medium"]),
+        ("skt",    ["medium"]),
         ("AKD",      ["akd-medium"]),
         ("IronDict", ["irondict-medium"]),
     ],
     "large": [
-        ("aegon",    ["large-per-shard"]),
+        ("skt",    ["large-per-shard"]),
         ("AKD",      ["akd-large"]),
         ("IronDict", ["irondict-large"]),
     ],

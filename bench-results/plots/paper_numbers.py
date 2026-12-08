@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
 """Every number the OSDI paper reports, recomputed from the benchmark results.
 
-    python3 bench-results/plots/paper_numbers.py            # all sections
-    python3 bench-results/plots/paper_numbers.py planetary  # one section
+    python3 bench-results/plots/paper_numbers.py          # all sections
+    python3 bench-results/plots/paper_numbers.py large    # one section
 
-Sections and the runs they read (the latest stamp of each; see
-docs/reproducing-the-paper.md for the commands that produce them):
+Every measured number comes from one of four runs (the latest stamp of
+each; docs/reproducing-the-paper.md has the commands):
 
-  planetary   bench-results/aegon-sharded/planetary-*/      scripts/planetary-run.sh
-  comparison  bench-results/<dict>-sharded/size-*, scaleout-*, storage-*
-                                                            scripts/scaling-runs.sh
-  local       bench-results/local/*.txt                     scripts/local-benchmarks.sh
-  whatsapp    bench-results/whatsapp/audit-log.json         scripts/whatsapp-audit-log.py
+  large     Aegon large (Section 6.2)    bench-results/aegon-sharded/planetary-*/
+                                         scripts/large-run.sh
+  medium    Aegon, AKD and IronDict medium (Section 6.3)
+                                         bench-results/<dict>-sharded/size-*, scaleout-*, storage-*
+                                         scripts/medium-run.sh <dict>
+
+plus WhatsApp's workload, which the paper takes from WhatsApp's public
+audit log rather than from a run of ours:
+
+  whatsapp                               bench-results/whatsapp/audit-log.json
+                                         scripts/whatsapp-audit-log.py
 
 Each line names the paper's quantity and prints the measured value; a
 quantity whose run is missing prints `missing` and the script that makes it.
@@ -38,6 +44,31 @@ def latest_dir(sub, pattern):
     if not runs:
         raise Missing(f"no bench-results/{sub}/{pattern}")
     return runs[-1]
+
+
+def run_logs(sub, pattern, glob):
+    """The log files `glob` of the latest run `pattern`."""
+    return sorted(latest_dir(sub, pattern).glob(glob))
+
+
+def setup_lines(sub, pattern):
+    """(seconds, prover key B, verifier key B) of every shard's setup line
+    in the latest run `pattern`, from shards that computed their SRS (a
+    shard that loaded a cached one did not set up from scratch)."""
+    out, cached = [], 0
+    for f in run_logs(sub, pattern, "shard*.log"):
+        t = f.read_text()
+        m = re.search(r"setup ([\d.]+) s, prover key (\d+) B, verifier key (\d+) B", t)
+        if not m:
+            continue
+        if "Computing SRS" not in t[:m.start()]:
+            cached += 1
+            continue
+        out.append((float(m[1]), int(m[2]), int(m[3])))
+    if not out:
+        raise Missing("no setup line from a shard that computed its SRS"
+                      + (f" ({cached} loaded a cached SRS)" if cached else ""))
+    return out
 
 
 def result(sub, pattern):
@@ -120,10 +151,10 @@ def show(name, f):
         LINES.append(f"  {name:<58} missing ({type(e).__name__}: {e})")
 
 
-# --- 6.2 Planetary scale -----------------------------------------------------
+# --- Aegon large: 6.2 Planetary scale ----------------------------------------
 
-def planetary():
-    print("6.2 Planetary scale (scripts/planetary-run.sh)")
+def large():
+    print("Aegon large run: 6.2 Planetary scale (scripts/large-run.sh)")
     sub, pat = "aegon-sharded", "planetary-*"
 
     def run():
@@ -142,15 +173,10 @@ def planetary():
     show("Deployment", deployment)
 
     def setup():
-        secs, pk, vk = [], set(), set()
-        for f in logs("shard*.log"):
-            m = re.search(r"setup ([\d.]+) s, prover key (\d+) B, verifier key (\d+) B", f.read_text())
-            if m:
-                secs.append(float(m[1])); pk.add(int(m[2])); vk.add(int(m[3]))
-        if not secs:
-            raise Missing("no setup line in the shard logs")
+        v = setup_lines(sub, pat)
+        secs = [x[0] for x in v]
         return (f"median {med(secs) / 60:.1f} min, max {max(secs) / 60:.1f} min over {len(secs)} shards; "
-                f"prover key {max(pk) / 1e9:.1f} GB, verifier key {max(vk) / 1e6:.2f} MB")
+                f"prover key {max(x[1] for x in v) / 1e9:.1f} GB, verifier key {max(x[2] for x in v) / 1e6:.2f} MB")
     show("Setup (3.3 min median, 3.6 max; 9.8 GB; 1.2 MB)", setup)
 
     def publish():
@@ -207,11 +233,25 @@ def planetary():
     show("Fast-forward server, every shard's fold per epoch (5 s)", fold)
 
 
-# --- 6.3 Comparison on eight shards -----------------------------------------
+# --- Aegon, AKD and IronDict medium: 6.3 Comparison on eight shards ---------
 
-def comparison():
-    print("6.3 Comparison on eight shards (scripts/scaling-runs.sh; figures: eval_data.py)")
+def medium():
+    print("Aegon, AKD and IronDict medium runs: 6.3 Comparison on eight shards "
+          "(scripts/medium-run.sh; figures: eval_data.py)")
     L = 26
+
+    def setup():
+        # 2^26 labels on 8 shards: 2^25 slots per shard, the paper's size.
+        a = setup_lines("aegon-sharded", f"size-aegon-8shard-L{L}-*")
+        i = setup_lines("irondict-sharded", f"size-irondict-8shard-L{L}-*")
+        sa, si = med([x[0] for x in a]), med([x[0] for x in i])
+        ff = (latest_dir("aegon-sharded", f"size-aegon-8shard-L{L}-*") / "ff.log")
+        m = ff.exists() and re.search(r"fast-forward \(IVC\) ([\d.]+) s", ff.read_text())
+        ivc = f"{float(m[1]):.1f} s" if m else "missing (no setup line in ff.log)"
+        return (f"Aegon {sa:.0f} s, IronDict {si:.0f} s ({si / sa:.1f}x; medians over {len(a)} and {len(i)} shards); "
+                f"fast-forward setup {ivc}; prover key Aegon {max(x[1] for x in a) / 1e9:.1f} GB / IronDict "
+                f"{max(x[1] for x in i) / 1e9:.1f} GB, verifier key {max(x[2] for x in a) / 1e6:.1f} / {max(x[2] for x in i) / 1e6:.1f} MB")
+    show("Setup at 2^25 slots per shard (2.5x faster, +1.7 s, 2.3 GB, 1.2 MB)", setup)
 
     def sizes_publish():
         out = []
@@ -359,47 +399,36 @@ def comparison():
                 f"proof {med([x['proof_bytes'] for x in ff['samples']]) / 1e3:.1f} KB, verify {ff['verify_ms']['p50'] / 1e3:.2f} s")
     show("Fast-forward on eight shards (0.32 s, 2.4 s, 10.8 KB, 0.37 s)", ff8)
 
+    def native_audit():
+        # The client audits every shard's epoch on one thread; one shard's
+        # share is the auditing a fast-forward proof replaces.
+        lv = level(size_run("aegon", L), 90)
+        per = med([x["audit_verify_ns"] / x["audit_shards"] for x in lv["audit"]["samples"]]) / 1e6
+        verify = lv["fast_forward"]["verify_ms"]["p50"]
+        month = 30 * 86_400 / 30          # 30 s epochs
+        return (f"{per:.2f} ms per shard per epoch; fast-forward verification = {verify / per:,.0f} epochs; "
+                f"a month of epochs {month * per / 6e4:.1f} min ({month * per / verify:,.0f}x the fast-forward)")
+    show("Audit of one shard's epoch (1.3 ms; 290 epochs; 1.9 min, 300x)", native_audit)
 
-# --- Local measurements ------------------------------------------------------
-
-def local():
-    print("Local measurements (scripts/local-benchmarks.sh)")
-    d = RESULTS / "local"
-
-    def text(name):
-        f = d / name
-        if not f.exists():
-            raise Missing(f"no bench-results/local/{name}")
-        return f.read_text()
-
-    def setup():
-        a, i = text("setup-aegon.txt"), text("setup-irondict.txt")
-        sa = statistics.mean(float(x) for x in re.findall(r": setup ([\d.]+) s", a))
-        si = statistics.mean(float(x) for x in re.findall(r": setup ([\d.]+) s", i))
-        ivc = float(re.search(r"fast-forward setup ([\d.]+) s", a)[1])
-        pk = int(re.search(r"prover key (\d+) B", i)[1]); vk = int(re.search(r"verifier key (\d+) B", a)[1])
-        return f"Aegon {sa:.0f} s, IronDict {si:.0f} s ({si / sa:.1f}x); fast-forward setup {ivc:.1f} s; prover key {pk / 1e9:.1f} GB, verifier key {vk / 1e6:.1f} MB"
-    show("Setup at 2^25 slots (2.5x faster, +1.7 s, 2.3 GB, 1.2 MB)", setup)
-
-    def ff():
-        t = text("ff-cost.txt")
-        g = lambda k: re.search(r"^" + k + r"[^:]*\(median[^:]*: ([\d.]+)", t, re.M)[1]
-        return (f"fold {float(g('fold')) / 1e3:.2f} s, compress {float(g('compress')) / 1e3:.1f} s, "
-                f"proof {int(re.search(r'proof: (\d+) B', t)[1]) / 1e3:.1f} KB, verify {float(g('verify')) / 1e3:.2f} s, "
-                f"audit {float(g('native audit per epoch')):.1f} ms/epoch")
-    show("Fast-forward, single machine (native audit 1.3 ms/epoch)", ff)
-
-    def iron():
-        t = text("iron-retain-mysql.txt")
-        m = re.search(r"= ([\d.]+) B per label", t)
-        return f"{float(m[1]):.0f} B per label per kept epoch"
-    show("IronDict epoch in MySQL (40 B per label)", iron)
+    def iron_epoch():
+        # IronDict keeping every epoch (the storage run): what one more
+        # epoch adds to a shard's database, per label on the shard.
+        r = result("irondict-sharded", f"storage-irondict-8shard-L{L}-*")
+        lv = next((l for l in reversed(r["levels"]) if l.get("storage_growth")), None)
+        if lv is None:
+            raise Missing("no storage-growth phase in the storage run")
+        g = lv["storage_growth"]
+        disk = [med([s["mysql_bytes"] for s in x["memory"]["shards"] if s.get("mysql_bytes") is not None]) for x in g]
+        per_epoch = (disk[-1] - disk[0]) / (len(g) - 1)
+        b = per_epoch / (lv["current_count_after_topup"] / r["params"]["n_shards"])
+        return f"{b:.0f} B per label per epoch; at 2^32 labels {b * 2**32 / 1e9:.0f} GB per epoch"
+    show("IronDict's kept epoch (40 B per label; 170 GB at 2^32)", iron_epoch)
 
 
 # --- WhatsApp's public audit log ---------------------------------------------
 
 def whatsapp():
-    print("WhatsApp's public audit log (scripts/whatsapp-audit-log.py)")
+    print("WhatsApp's workload, from its public audit log (scripts/whatsapp-audit-log.py)")
     f = RESULTS / "whatsapp" / "audit-log.json"
 
     def load():
@@ -412,7 +441,7 @@ def whatsapp():
          lambda: f"mean {load()['updates_per_s']['mean']:.0f}, busiest hour {load()['updates_per_s']['max']:.0f}")
 
 
-SECTIONS = {"planetary": planetary, "comparison": comparison, "local": local, "whatsapp": whatsapp}
+SECTIONS = {"large": large, "medium": medium, "whatsapp": whatsapp}
 
 if __name__ == "__main__":
     for name in sys.argv[1:] or SECTIONS:

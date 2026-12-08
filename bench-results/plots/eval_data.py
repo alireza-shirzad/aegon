@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Data for the OSDI evaluation's comparison figure and tables.
 
-Reads the sharded runs (scripts/scaling-runs.sh) under
+Reads the medium runs (scripts/medium-run.sh) under
 bench-results/<dict>-sharded/ and writes, for each system that has
 results, whitespace-separated tables that the paper's pgfplots figure
 reads (figures/eval/data/<dict>-*.dat), plus the size-trend table
@@ -149,10 +149,6 @@ def sizes_data(out, d):
 CHANGES_PER_MIN = 42_000
 EPOCH_S = 30
 DAYS = [0, 1, 2, 3, 5, 7, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 300, 365]
-# Bytes per label of one epoch's randomized polynomial on disk, measured by
-# kd_bench/examples/iron_retain (8 B slot + 32 B value per occupied slot);
-# used when the IronDict run did not write every epoch (IRON_STORE_ALL).
-IRON_EPOCH_BYTES_PER_LABEL = 40
 
 
 def poisson_min(mean, w):
@@ -209,11 +205,12 @@ def storage_table(result, out, d):
         per_change = (disks[-1] - disk0) / (changed * growth[-1]["changes_per_label"])
         disk = lambda t: disk0 + per_day * t * per_change
     else:
-        # Every epoch stays, changed or not (one per growth reading).
-        if disks[-1]:
-            per_epoch = (disks[-1] - disk0) / (len(growth) - 1)
-        else:
-            per_epoch = IRON_EPOCH_BYTES_PER_LABEL * labels
+        # Every epoch stays, changed or not (one per growth reading): only
+        # the storage run (IRON_STORE_ALL) writes them to the database.
+        if not disks[-1]:
+            print(f"{d}: the run kept no epochs in its database; {d}-storage.dat left as is")
+            return
+        per_epoch = (disks[-1] - disk0) / (len(growth) - 1)
         disk = lambda t: (disk0 + epochs_per_day * t * per_epoch) if t > 0 else None
 
     def mem(t):
@@ -316,7 +313,7 @@ def main():
         tput_table(r, data, d)
         scaleout_table(r, data, d)
         sizes_data(data, d)
-        # IronDict's storage comes from its own run (scaling-runs.sh,
+        # IronDict's storage comes from its own run (medium-run.sh,
         # step 3), if any.
         storage = latest(d, f"storage-{d}-8shard-L{COMPARE_L}-*") or r
         storage_table(storage, data, d)

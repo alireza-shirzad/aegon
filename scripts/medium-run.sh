@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
-# The scaling benchmarks, one system at a time, on one cluster per system
-# (scripts/akd-cluster.sh: up and deploy once, then for each run start, run,
-# watch, collect; down at the end):
+# The medium runs (Section 6.3): one run per system, Aegon, AKD and IronDict,
+# each on its own cluster (scripts/akd-cluster.sh: up and deploy once, then
+# for each part start, run, watch, collect; down at the end). With the large
+# run (scripts/large-run.sh), these give every number in the paper.
+#
+# Each run has these parts:
 #
 #   1. Size: 8 shards at 2^24, 2^25 and 2^26 labels (fill 1,30,60,90%).
 #      Each shard has 4x as many slots as labels (2^21..2^23 labels per
@@ -17,12 +20,24 @@
 #      of its own, so the comparison's IronDict publishes do not write it.
 #      Aegon's and AKD's storage growth come from run 1 at 2^26.
 #
-#   Every run ends with kd_bench's storage-growth phase (--growth-epochs,
+#   Every part ends with kd_bench's storage-growth phase (--growth-epochs,
 #   default 60 epochs of 10,000 key changes) on its last level.
 #
-# Usage: scaling-runs.sh [dict ...]   (default: aegon akd irondict)
-# Env: SIZES="24 25 26"  SCALE_OUT_SHARDS="4 2"  STAMP=<now>  DRY_RUN=1
-#   (DRY_RUN prints the cluster commands instead of running them)
+# Besides latency, throughput, publish, migration, audit, memory and
+# storage, part 1 at 2^26 (2^25 slots per shard) also gives:
+#   - setup: each shard computes its SRS on its first start at that size and
+#     logs the time and key sizes (shard*.log); Aegon's local masking server
+#     starts only after the shard's setup, so the two do not compete; the
+#     fast-forward server logs its own setup (ff.log)
+#   - the audit of one shard's epoch: the client audits all eight shards'
+#     epochs on one thread (audit samples)
+#   - fast-forwarding: fold, compress, proof size, verification
+#
+# Usage: CONFIRM=yes scripts/medium-run.sh [aegon akd irondict]   (default: all three)
+#        DRY_RUN=1 scripts/medium-run.sh   (prints the cluster commands, creates nothing)
+# Env: SIZES="24 25 26"  SCALE_OUT_SHARDS="4 2"  STAMP=<now>
+# Needs 10 n2-standard-16 servers (us-central1) and 5 n2-standard-2 clients
+# (us-east1): about $9 per hour, several hours per system.
 # On any failure: collect what exists, tear down, exit 1.
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
@@ -33,6 +48,10 @@ SCALE_OUT_SHARDS=${SCALE_OUT_SHARDS:-"4 2"}
 DRY_RUN=${DRY_RUN:-}
 export PROJECT=${PROJECT:-$(gcloud config get-value project 2>/dev/null)}
 [[ -n "$PROJECT" || -n "$DRY_RUN" ]] || { echo "set PROJECT (or gcloud config set project ...)" >&2; exit 1; }
+if [[ -z "$DRY_RUN" && "${CONFIRM:-}" != yes ]]; then
+  echo "This creates 15 VMs per system (about \$9/h) and runs for hours. Set CONFIRM=yes to proceed." >&2
+  exit 1
+fi
 export ZONE=${ZONE:-us-central1-a}
 export CLIENT_ZONE=${CLIENT_ZONE:-us-east1-b}
 export N_LOAD=${N_LOAD:-4}

@@ -488,13 +488,20 @@ cmd_start() {
           export AEGON_SRS_CACHE=\$HOME/srs RUST_MIN_STACK=67108864 AEGON_VRF_SEED=$slot_vrf_seed
           pkill -x aegon_masking_s || true
           $([[ "$HISTORY" == mysql ]] && start_mysql_cmd)
-          $(local_masking_cmd)
-          $(start_server_cmd --dict aegon --log-capacity "$SHARD_LOG_CAPACITY" $(kzh_k_arg) --ivc "$(shard_ivc)" --history-changes "$HISTORY_CHANGES" $(history_store_args) --mysql-db aegon --masking-control "0.0.0.0:$CONTROL_PORT" $(masking_servers_arg) --verifier-key-out verifier-key.bin)
-          if [ $MASKING != none ]; then
+          $(start_server_cmd --dict aegon --log-capacity "$SHARD_LOG_CAPACITY" $(kzh_k_arg) --ivc "$(shard_ivc)" --history-changes "$HISTORY_CHANGES" $(history_store_args) --mysql-db aegon --masking-control "0.0.0.0:$CONTROL_PORT" $(masking_servers_arg) --verifier-key-out verifier-key.bin)"
+        # The shard is listening, so its setup (timed in shard.log) is done:
+        # only now start its local masking server, which builds an SRS of
+        # its own and would otherwise compete with the shard's setup for
+        # the machine. The shard attaches it as soon as it answers.
+        if [[ "$MASKING" != none ]]; then
+          remote "$vm" "
+            set -e
+            export AEGON_SRS_CACHE=\$HOME/srs RUST_MIN_STACK=67108864
+            $(local_masking_cmd)
             want=$([[ "$MASKING" == pool ]] && echo "$N_MASKING" || echo 1)
             for _ in \$(seq 1 900); do [ \$(grep -c 'masking server .* attached' shard.log) -ge \$want ] && exit 0; sleep 2; done
-            cat masking.log shard.log 2>/dev/null; exit 1
-          fi"
+            cat masking.log shard.log 2>/dev/null; exit 1"
+        fi
         log "$vm: kd_shard_server (Aegon 2^$SHARD_LOG_CAPACITY, ivc=$(shard_ivc), masking=$MASKING, history=$HISTORY) up"
       else
         remote "$vm" "

@@ -1,17 +1,18 @@
 # scripts/
 
-The paper's benchmarks (see `docs/reproducing-the-paper.md` for what each
-measures and where every number in the paper comes from):
+The paper's four runs (see `docs/reproducing-the-paper.md` for what each
+measures and where every number in the paper comes from); `../reproduce.sh`
+runs everything:
 
 | Script | Runs |
 |---|---|
-| `planetary-run.sh` | Aegon at 2^32 labels on 128 shards with a 17-server masking pool (§6.2) |
-| `scaling-runs.sh` | Aegon, AKD and IronDict on eight shards, 2^24 to 2^26 labels, and on 2 and 4 shards (§6.3) |
-| `local-benchmarks.sh` | setup, fast-forwarding and IronDict's per-epoch storage on one machine |
-| `whatsapp-audit-log.py` | WhatsApp's epoch length and update rate from its public audit log |
+| `large-run.sh` | Aegon large: 2^32 labels on 128 shards with a 17-server masking pool (§6.2) |
+| `medium-run.sh <system>` | Aegon, AKD or IronDict medium: eight shards, 2^24 to 2^26 labels, and 2 and 4 shards (§6.3) |
+| `whatsapp-audit-log.py` | WhatsApp's epoch length and update rate from its public audit log (not a run) |
+| `local-cluster-check.sh` | every phase of the runs on localhost at a tiny size, for all three systems: a functional check, no cloud |
 | `setup-workspace.sh` | clones `../vkd`, `../akd`, `../irondict` at the paper's commits and builds the binaries |
 
-All of them drive the cluster script below or run locally.
+The two run scripts drive the cluster script below.
 
 
 `akd-cluster.sh` runs the sharded key-directory benchmark on GCE:

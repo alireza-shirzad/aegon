@@ -187,6 +187,7 @@ async fn main() -> std::io::Result<()> {
         .unwrap_or_else(|| aegon::optimal_kzh_k(args.log_capacity));
     // The shards' verifier context (same test SRS) and its Nova parameters,
     // built as `kd_bench` builds the verifier's.
+    let t = std::time::Instant::now();
     let ctx = AegonVkd::<aegon::Sha256Hash>::insecure_context(
         args.log_capacity,
         k,
@@ -194,7 +195,15 @@ async fn main() -> std::io::Result<()> {
         aegon::VrfVerifier::insecure_fixed(),
     )
     .expect("Aegon setup");
+    let ctx_s = t.elapsed().as_secs_f64();
+    let t = std::time::Instant::now();
     let ivc = AegonIvc::setup(&ctx).expect("IVC setup");
+    // For paper_numbers.py: what fast-forwarding adds to setup (the Nova
+    // parameters), apart from the dictionary's own SRS and verifier context.
+    eprintln!(
+        "kd_ff_server: setup: verifier context {ctx_s:.1} s, fast-forward (IVC) {:.1} s",
+        t.elapsed().as_secs_f64()
+    );
 
     let coord = loop {
         match RemoteCoordinator::<AegonScheme, EcVrfRouter, MerkleVc>::connect_unverified(
