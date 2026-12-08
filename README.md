@@ -113,6 +113,9 @@ audits and a fast-forward (IVC) proof.
   script.
 - [`docs/development.md`](docs/development.md): building, testing, and known
   test limitations.
+- [`docs/reproducing-the-paper.md`](docs/reproducing-the-paper.md): the
+  scripts that run every benchmark in the paper, and where each of its
+  numbers comes from.
 - [`SECURITY.md`](SECURITY.md): what this software does not protect against.
   Read it before deploying anything.
 

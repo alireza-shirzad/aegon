@@ -1,5 +1,18 @@
 # scripts/
 
+The paper's benchmarks (see `docs/reproducing-the-paper.md` for what each
+measures and where every number in the paper comes from):
+
+| Script | Runs |
+|---|---|
+| `planetary-run.sh` | Aegon at 2^32 labels on 128 shards with a 17-server masking pool (§6.2) |
+| `scaling-runs.sh` | Aegon, AKD and IronDict on eight shards, 2^24 to 2^26 labels, and on 2 and 4 shards (§6.3) |
+| `local-benchmarks.sh` | setup, fast-forwarding and IronDict's per-epoch storage on one machine |
+| `whatsapp-audit-log.py` | WhatsApp's epoch length and update rate from its public audit log |
+
+All of them drive the cluster script below or run locally.
+
+
 `akd-cluster.sh` runs the sharded key-directory benchmark on GCE:
 `kd_shard_server` shards on one VM each, a `kd_coordinator` on its own VM,
 and `kd_bench` as the client on a small VM, for AKD (`DICT=akd`,
@@ -61,8 +74,10 @@ itself.
   audits are compressed IVC proofs.
 - `MASKING=local` (default): each shard VM runs `aegon_masking_server` on
   127.0.0.1:50061 with `MASKING_PRODUCERS` (4) threads, and the shard uses
-  it (`kd_shard_server --masking-servers`). `MASKING=none`: shards build
-  masking packages themselves. More masking servers, local or remote, can
+  it (`kd_shard_server --masking-servers`). `MASKING=pool`: `N_MASKING`
+  (17) dedicated `n2-standard-16` masking VMs, `kd-mask-1..N`, that every
+  shard draws from (each shard attaches all of them before the run starts).
+  `MASKING=none`: shards build masking packages themselves. More masking servers, local or remote, can
   be attached to a running shard with `aegon_masking_ctl`. `kd_bench`
   records, per fill level, how many packages each shard got from masking
   servers and how many it built itself.

@@ -10,6 +10,15 @@
 #      shards, one fill level (30%), throughput-focused (no audit epochs,
 #      history depth 1). The 8-shard point is run 1 at 2^26, 30% fill.
 #      Shard VMs the run does not use are stopped.
+#   3. Storage (IronDict only): 8 shards at 2^26 labels, 90% fill, keeping
+#      every epoch's randomized polynomial in a MySQL on each shard
+#      (IRON_STORE_ALL=true), so the storage-growth phase measures what
+#      IronDict needs to prove history from any epoch (Figure 5(i)). A run
+#      of its own, so the comparison's IronDict publishes do not write it.
+#      Aegon's and AKD's storage growth come from run 1 at 2^26.
+#
+#   Every run ends with kd_bench's storage-growth phase (--growth-epochs,
+#   default 60 epochs of 10,000 key changes) on its last level.
 #
 # Usage: scaling-runs.sh [dict ...]   (default: aegon akd irondict)
 # Env: SIZES="24 25 26"  SCALE_OUT_SHARDS="4 2"  STAMP=<now>  DRY_RUN=1
@@ -85,11 +94,13 @@ one_run() {
 run_system() {
   export DICT=$1
   export N_SHARDS=8
-  # Disk sizes follow the largest shard.
+  # Disk sizes follow the largest shard (IronDict: room for run 3).
   export SHARD_LOG_CAPACITY=25
+  if [[ "$DICT" == irondict ]]; then export SHARD_DISK_GB=500; fi
   log "=== $DICT: up + deploy (8 shards)"
   cluster up || fail "up"
-  cluster deploy || fail "deploy"
+  # IronDict: also installs the MySQL that run 3 keeps its epochs in.
+  IRON_STORE_ALL=$([[ "$DICT" == irondict ]] && echo true || echo false) cluster deploy || fail "deploy"
 
   # 1. Size, 8 shards.
   for L in $SIZES; do
@@ -113,6 +124,17 @@ run_system() {
     one_run --true-log-capacity "$L" --fill-percents 30 --publish-batch-size 131072 --audit-epoch-sizes 0
   done
   unset HISTORY_DEPTHS
+
+  # 3. IronDict's storage, every epoch kept.
+  if [[ "$DICT" == irondict ]]; then
+    # shellcheck disable=SC2046
+    shard_vms start $(seq "$prev" 7) || fail "start shard VMs"
+    export N_SHARDS=8 SHARD_LOG_CAPACITY=25 IRON_STORE_ALL=true
+    export RUN="storage-$DICT-8shard-L26-$STAMP"
+    one_run --true-log-capacity 26 --fill-percents 90 --publish-batch-size 131072 \
+      --audit-epoch-sizes 0 --samples-per-level 10 --audit-samples 10 --throughput-concurrencies 1
+    export IRON_STORE_ALL=false
+  fi
 
   export N_SHARDS=8
   cluster down || fail "down"

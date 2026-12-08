@@ -8,6 +8,9 @@
 //! any it builds masking packages itself.
 
 use std::sync::Arc;
+use std::time::Instant;
+
+use ark_serialize::CanonicalSerialize;
 
 use aegon::vkd::{AegonIvc, AegonVkd};
 use clap::{ArgAction, Parser, ValueEnum};
@@ -139,6 +142,16 @@ async fn attach_when_up(
     }
 }
 
+/// The shard's setup, for `scripts/paper_numbers.py`: wall-clock of
+/// building (or, with `AEGON_SRS_CACHE` holding it, loading) the SRS and
+/// tables, the prover key (uncompressed) and the verifier key (compressed).
+fn log_setup(t: Instant, prover_key_bytes: usize, verifier_key_bytes: usize) {
+    eprintln!(
+        "kd_shard_server: setup {:.1} s, prover key {prover_key_bytes} B, verifier key {verifier_key_bytes} B",
+        t.elapsed().as_secs_f64()
+    );
+}
+
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> std::io::Result<()> {
     // From start-up, so the first memory window covers setup (SRS, tables).
@@ -163,8 +176,14 @@ async fn main() -> std::io::Result<()> {
             sharded_kd::remote::serve(Arc::new(shard), listener, tls).await
         }
         Dict::Irondict => {
+            let t = Instant::now();
             let pp = IronVkd::insecure_params(args.log_capacity, args.zk, args.seed)
                 .expect("IronDict setup");
+            log_setup(
+                t,
+                pp.ck.uncompressed_size(),
+                pp.verifier_key().compressed_size(),
+            );
             if let Some(path) = &args.verifier_key_out {
                 kd_bench::write_verifier_key(path, &pp.verifier_key())
                     .expect("write the verifier key");
@@ -207,10 +226,16 @@ async fn main() -> std::io::Result<()> {
                 aegon::VrfProver::insecure_fixed()
             });
             let vrf_pk = hex::encode(slot_vrf.verifier().public_key_bytes());
+            let t = Instant::now();
             let mut shard: AegonVkd =
                 AegonVkd::insecure_setup(args.log_capacity, k, args.zk, slot_vrf)
                     .expect("Aegon dictionary")
                     .with_history_retention(args.history_changes);
+            log_setup(
+                t,
+                shard.prover_param().uncompressed_size(),
+                shard.public_params().ctx.verifier_param.compressed_size(),
+            );
             let store: Box<dyn aegon::HistoryStore> = match args.history_store {
                 HistoryStoreKind::Rocksdb => Box::new(
                     kd_bench::RocksDbHistoryStore::create(&args.history_path)

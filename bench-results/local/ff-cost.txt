@@ -1,0 +1,8 @@
+2^16 slots, k=5, 12 epochs, 8 concurrent chains
+constraints per step: primary 35074, secondary 10508
+IVC setup + compression keys: 2.0 s
+fold (median of 88): 370 ms
+compress (median of 7): 3505 ms
+proof: 10542 B
+verify, one thread (median of 7): 530 ms
+native audit per epoch (median of 12): 1.29 ms

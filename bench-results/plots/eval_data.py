@@ -14,6 +14,7 @@ rerunning after more runs land fills them in. Standard library only.
 Runs used (the latest stamp of each):
   size-<dict>-8shard-L<L>-*       8 shards, 2^L labels, fills 1,30,60,90%
   scaleout-<dict>-<n>shard-L*-*   n shards, 2^23 labels per shard, 30% fill
+  storage-<dict>-8shard-L26-*     IronDict keeping every epoch (storage only)
 
 The storage figure projects the 2^26 run's storage-growth phase over days
 (storage_table); until a run has one, figures/eval/data/<dict>-storage.dat
@@ -315,7 +316,10 @@ def main():
         tput_table(r, data, d)
         scaleout_table(r, data, d)
         sizes_data(data, d)
-        storage_table(r, data, d)
+        # IronDict's storage comes from its own run (scaling-runs.sh,
+        # step 3), if any.
+        storage = latest(d, f"storage-{d}-8shard-L{COMPARE_L}-*") or r
+        storage_table(storage, data, d)
         print(f"{d}: written")
     sizes_table(args.out)
 

@@ -1964,6 +1964,9 @@ async fn main() {
         );
         let t_pre = Instant::now();
         let mut preload_ms = 0f64;
+        // Every preload publish: registrations from `start` on, the
+        // migration rate (labels/s) as the dictionary is built.
+        let mut preload_batches: Vec<serde_json::Value> = Vec::new();
         let mut rng = StdRng::seed_from_u64(args.prefill_seed + level as u64);
         let mut sampled: Option<Vec<u64>> = None;
         let mut history_ms = 0f64;
@@ -2008,6 +2011,13 @@ async fn main() {
             let t = target.publish(batch).await;
             preload_ms += t.total_ms;
             preload_totals.add(&t);
+            preload_batches.push(json!({
+                "start": current,
+                "labels": n,
+                "ms": t.total_ms,
+                "route_ms": t.route_ms,
+                "max_shard_ms": t.max_shard_ms,
+            }));
             current += n;
             last_batch = n;
             eprintln!(
@@ -2367,6 +2377,7 @@ async fn main() {
             "preload_count": target_count,
             "current_count_after_topup": current,
             "preload_publish_ms_total": preload_ms as u64,
+            "preload_batches": preload_batches,
             "history_updates_publish_ms_total": history_ms as u64,
             "preload_traffic": preload_totals,
             "history_updates_traffic": history_totals,

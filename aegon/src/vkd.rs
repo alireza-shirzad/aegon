@@ -726,6 +726,11 @@ impl FastForwardProver {
         self.0.state.lock().unwrap().queued
     }
 
+    /// The last epoch folded (0 before any).
+    pub fn folded(&self) -> u64 {
+        self.0.state.lock().unwrap().folded_to
+    }
+
     /// The fast-forward proof of `epoch` (queued, and one of the last few
     /// folded), with the time by part: waits for its fold, then compresses
     /// it or returns the cached proof.

@@ -139,7 +139,33 @@ async fn follow(
             }
         }
         let _ = fed.send(g);
+        if g > 0 {
+            tokio::spawn(time_fold(Arc::clone(&provers), g, Instant::now()));
+        }
         g += 1;
+    }
+}
+
+/// Logs how long global epoch `g`, fed at `fed_at`, took to fold on every
+/// shard (for `scripts/paper_numbers.py`): the server's whole per-epoch
+/// fast-forward work, all shards' chains folding at once.
+async fn time_fold(provers: Arc<Provers>, g: u64, fed_at: Instant) {
+    let targets: Vec<u64> = provers.shards.iter().map(|p| p.queued()).collect();
+    loop {
+        if provers
+            .shards
+            .iter()
+            .zip(&targets)
+            .all(|(p, &t)| p.folded() >= t)
+        {
+            eprintln!(
+                "kd_ff_server: global epoch {g} folded on all {} shards in {:.0} ms",
+                provers.shards.len(),
+                fed_at.elapsed().as_secs_f64() * 1e3
+            );
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
