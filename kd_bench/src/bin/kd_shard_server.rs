@@ -71,10 +71,16 @@ struct Args {
     /// IronDict, Aegon: hiding value commitments and openings.
     #[arg(long, default_value_t = true, action = ArgAction::Set)]
     zk: bool,
-    /// IronDict: epochs whose randomized polynomials are kept for
-    /// history proofs.
+    /// IronDict: epochs whose randomized polynomials are kept in memory
+    /// for history proofs.
     #[arg(long, default_value_t = 2)]
     retain: usize,
+    /// IronDict: also write every epoch's randomized polynomial to the
+    /// MySQL database (`--mysql-*`, table `iron_rand`), so history proofs
+    /// can start from any epoch. Off by default, as in the IronDict paper,
+    /// which keeps only the last `--retain`.
+    #[arg(long, default_value_t = false, action = ArgAction::Set)]
+    iron_store_all: bool,
     /// Aegon: value changes kept per label for history proofs.
     /// The benchmark's default is 1 (`kd_bench --history-window`), not the
     /// library's `aegon::vkd::DEFAULT_HISTORY_RETENTION`.
@@ -164,10 +170,27 @@ async fn main() -> std::io::Result<()> {
                     .expect("write the verifier key");
             }
             let shard = IronVkd::new(pp, args.retain).expect("IronDict directory");
+            if !args.iron_store_all {
+                eprintln!(
+                    "kd_shard_server: IronDict 2^{} slots (zk={}, retain={}) listening on {}",
+                    args.log_capacity, args.zk, args.retain, args.listen
+                );
+                return sharded_kd::remote::serve(Arc::new(shard), listener, tls).await;
+            }
+            let store = kd_bench::MySqlSnapshotStore::create(&args.mysql)
+                .expect("IronDict snapshot store (MySQL)");
+            let shard = shard
+                .with_snapshot_store(Arc::new(store))
+                .expect("store the first snapshot");
             eprintln!(
-                "kd_shard_server: IronDict 2^{} slots (zk={}, retain={}) listening on {}",
-                args.log_capacity, args.zk, args.retain, args.listen
+                "kd_shard_server: IronDict 2^{} slots (zk={}, retain={}, every epoch in MySQL `{}`.iron_rand) listening on {}",
+                args.log_capacity, args.zk, args.retain, args.mysql.mysql_db, args.listen
             );
+            // Reports the database's size with the shard's stats.
+            let shard = kd_bench::WithMySqlStats {
+                inner: shard,
+                mysql: args.mysql.clone(),
+            };
             sharded_kd::remote::serve(Arc::new(shard), listener, tls).await
         }
         Dict::Aegon => {

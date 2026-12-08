@@ -297,6 +297,22 @@ struct Args {
     /// a size that would fill the directory past 95% is skipped.
     #[arg(long, value_delimiter = ',', default_value = "10000,100000")]
     audit_epoch_sizes: Vec<u64>,
+    /// Storage growth: at the end of the run, after every other
+    /// measurement of the last level, publish this many epochs that each
+    /// change the value of the same `--growth-labels` existing labels, and
+    /// read every shard's memory and storage after each. Epoch `e` leaves
+    /// each of those labels with `e` changes, so the readings show what a
+    /// key change costs and whether it is ever released: AKD's tree keeps
+    /// every version, Aegon keeps a label's last `--history-changes`
+    /// changes, and IronDict keeps its retained epochs. The default reaches
+    /// past where AKD's storage per label is expected to overtake Aegon's
+    /// with five retained changes (about 45 changes). `0` skips.
+    #[arg(long, default_value_t = 60)]
+    growth_epochs: u32,
+    /// Labels changed in every storage-growth epoch (spread evenly over
+    /// the registered labels).
+    #[arg(long, default_value_t = 10_000)]
+    growth_labels: u64,
     #[arg(long, default_value_t = 10)]
     audit_epoch_samples: usize,
     #[arg(long, value_delimiter = ',', default_value = "1,4,16,64,256,512,1024")]
@@ -401,6 +417,20 @@ async fn masking_state(controls: &[String]) -> serde_json::Value {
         });
     }
     serde_json::Value::Array(out)
+}
+
+/// Median over the shards of a `phase_memory` reading's counter `key`
+/// (0 when no shard reports it).
+fn shard_median(reading: &serde_json::Value, key: &str) -> f64 {
+    let mut v: Vec<f64> = reading["shards"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|s| s[key].as_f64()).collect())
+        .unwrap_or_default();
+    if v.is_empty() {
+        return 0.0;
+    }
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v[v.len() / 2]
 }
 
 fn label_of(idx: u64) -> Vec<u8> {
@@ -2299,6 +2329,40 @@ async fn main() {
         }
         print_memory(&memory);
 
+        // Storage growth, last: changes values only, so it adds no labels,
+        // and nothing is measured after it.
+        let mut storage_growth = Vec::new();
+        let last_level = level + 1 == preload_counts.len();
+        if last_level && args.growth_epochs > 0 && args.growth_labels > 0 && current > 0 {
+            let n = args.growth_labels.min(current);
+            let ids: Vec<u64> = (0..n).map(|i| i * current / n).collect();
+            let reading = |epoch: u32, publish_ms: f64, m: serde_json::Value| {
+                eprintln!(
+                    "  storage growth: {epoch} change(s) on {n} labels: shard median disk {:.2} GB, \
+                     resident {:.2} GB",
+                    shard_median(&m, "mysql_bytes") / 1e9,
+                    shard_median(&m, "rss_kb") / 1e6,
+                );
+                json!({
+                    "changes_per_label": epoch,
+                    "labels_changed": n,
+                    "publish_ms": publish_ms,
+                    "memory": m,
+                })
+            };
+            storage_growth.push(reading(0, 0.0, target.phase_memory(&args.mysql).await));
+            for e in 1..=args.growth_epochs {
+                version += 1;
+                let batch = ids.iter().map(|&i| (label_of(i), value_of(i, version)));
+                let t = target.publish(batch.collect()).await;
+                storage_growth.push(reading(
+                    e,
+                    t.total_ms,
+                    target.phase_memory(&args.mysql).await,
+                ));
+            }
+        }
+
         levels.push(json!({
             "preload_count": target_count,
             "current_count_after_topup": current,
@@ -2331,6 +2395,8 @@ async fn main() {
             "masking": masking,
             // Fixed-size epochs, audited at the end of the level.
             "audit_epochs": audit_epochs,
+            // Key changes on a fixed set of labels, last level only.
+            "storage_growth": storage_growth,
         }));
         // Write after every level so a long run that dies keeps what it has.
         write_output(
@@ -2387,6 +2453,8 @@ fn write_output(
             "samples_per_level": args.samples_per_level,
             "publish_batch_size": args.publish_batch_size,
             "publish_batch_sizes": args.publish_batch_sizes,
+            "growth_epochs": args.growth_epochs,
+            "growth_labels": args.growth_labels,
             "publish_samples_per_batch": args.publish_samples_per_batch,
             "audit_samples": args.audit_samples,
             // Aegon: audit samples check the last epoch from an auditor that

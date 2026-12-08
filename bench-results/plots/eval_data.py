@@ -14,9 +14,14 @@ rerunning after more runs land fills them in. Standard library only.
 Runs used (the latest stamp of each):
   size-<dict>-8shard-L<L>-*       8 shards, 2^L labels, fills 1,30,60,90%
   scaleout-<dict>-<n>shard-L*-*   n shards, 2^23 labels per shard, 30% fill
+
+The storage figure projects the 2^26 run's storage-growth phase over days
+(storage_table); until a run has one, figures/eval/data/<dict>-storage.dat
+hold estimates. For IronDict's storage, run it with IRON_STORE_ALL=true.
 """
 import argparse
 import json
+import math
 import statistics
 from pathlib import Path
 
@@ -137,6 +142,92 @@ def sizes_data(out, d):
     write(out / f"{d}-sizes.dat", ["logn", "lookup", "monitor"], rows)
 
 
+# The storage figure's deployment over time: WhatsApp's key changes
+# (42,000 per minute, as the intro cites) spread over the run's shards, in
+# 30 s epochs, projected over DAYS days.
+CHANGES_PER_MIN = 42_000
+EPOCH_S = 30
+DAYS = [0, 1, 2, 3, 5, 7, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 300, 365]
+# Bytes per label of one epoch's randomized polynomial on disk, measured by
+# kd_bench/examples/iron_retain (8 B slot + 32 B value per occupied slot);
+# used when the IronDict run did not write every epoch (IRON_STORE_ALL).
+IRON_EPOCH_BYTES_PER_LABEL = 40
+
+
+def poisson_min(mean, w):
+    """E[min(N, w)] for N ~ Poisson(mean)."""
+    p, acc, below = math.exp(-mean), 0.0, 0.0
+    for k in range(w):
+        acc += k * p
+        below += p
+        p *= mean / (k + 1)
+    return acc + w * (1 - below)
+
+
+def storage_table(result, out, d):
+    """Memory and storage per shard over days of the deployment, projected
+    from the last level's storage-growth phase (kd_bench): the level's
+    storage, plus what a value change costs (the disk the phase's changes
+    added per changed label), at CHANGES_PER_MIN spread over the shards in
+    EPOCH_S epochs. Aegon keeps a label's last `history_changes` changes,
+    so it adds a change's cost only while a label has fewer (labels change
+    at random: E[min(Poisson, w)]); AKD keeps every change; IronDict, if it
+    writes every epoch's randomized polynomial, adds one per epoch whatever
+    changes. Memory is the phase's resident memory (median shard) after
+    as many changes per label as the day has had.
+
+    Writes nothing for a run without the phase, so the figure keeps its
+    previous data (the estimates committed with the paper) until a run
+    measures it."""
+    lv = next((l for l in reversed(result["levels"]) if l.get("storage_growth")), None)
+    if lv is None:
+        print(f"{d}: no storage-growth readings; {d}-storage.dat left as is")
+        return
+    params = result["params"]
+    n = params["n_shards"]
+    labels = lv["current_count_after_topup"] / n
+    growth = lv["storage_growth"]
+    changed = growth[0]["labels_changed"] / n
+
+    def med(reading, key):
+        v = sorted(s[key] for s in reading["memory"]["shards"] if s.get(key) is not None)
+        return v[len(v) // 2] if v else None
+
+    per_day = CHANGES_PER_MIN * 1440 / n          # changes per shard per day
+    rate = per_day / labels                       # changes per label per day
+    epochs_per_day = 86_400 / EPOCH_S
+    disks = [med(g, "mysql_bytes") for g in growth]
+    disk0 = disks[0] or 0
+    if d == "aegon":
+        # The first change of a label is a retained change.
+        per_change = (disks[1] - disk0) / changed
+        w = params.get("history_changes", 1)
+        disk = lambda t: disk0 + labels * per_change * poisson_min(rate * t, w)
+    elif d == "akd":
+        # Every change stays: the slope over the whole phase.
+        per_change = (disks[-1] - disk0) / (changed * growth[-1]["changes_per_label"])
+        disk = lambda t: disk0 + per_day * t * per_change
+    else:
+        # Every epoch stays, changed or not (one per growth reading).
+        if disks[-1]:
+            per_epoch = (disks[-1] - disk0) / (len(growth) - 1)
+        else:
+            per_epoch = IRON_EPOCH_BYTES_PER_LABEL * labels
+        disk = lambda t: (disk0 + epochs_per_day * t * per_epoch) if t > 0 else None
+
+    def mem(t):
+        c = rate * t
+        g = min(growth, key=lambda g: abs(g["changes_per_label"] - c))
+        rss = med(g, "rss_kb")
+        return rss and rss / 1e6
+
+    rows = []
+    for t in DAYS:
+        b = disk(t)
+        rows.append([t, mem(t), b and b / 1e9])
+    write(out / f"{d}-storage.dat", ["days", "memgb", "diskgb"], rows)
+
+
 def fmt(v, digits=2):
     if v is None:
         return "--"
@@ -224,6 +315,7 @@ def main():
         tput_table(r, data, d)
         scaleout_table(r, data, d)
         sizes_data(data, d)
+        storage_table(r, data, d)
         print(f"{d}: written")
     sizes_table(args.out)
 

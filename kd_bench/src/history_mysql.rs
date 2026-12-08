@@ -238,6 +238,9 @@ mod tests {
             mysql_password: "example".into(),
             mysql_insert_depth: 100,
             reset: false,
+            mysql_pool_max: 100,
+            akd_cache_lifetime_secs: 600,
+            akd_cache_limit_mib: None,
         };
         let s = MySqlHistoryStore::create(&m).unwrap();
         assert_eq!(s.get(b"a").unwrap(), None);

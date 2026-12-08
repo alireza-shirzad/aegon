@@ -62,6 +62,10 @@
 #   MYSQL_BUFFER_POOL=36G (akd) / 4G (aegon)  RUN=run-<timestamp>
 #   IronDict, Aegon: SHARD_LOG_CAPACITY=23 (log2 slots per shard)
 #   IronDict: IRON_SEED=1
+#             IRON_STORE_ALL=false: true also writes every epoch's randomized
+#             polynomial to a MySQL on the shard (kd_shard_server
+#             --iron-store-all), so history can start at any epoch; the
+#             shard disk is then 500 GB and the MySQL pool 4G by default
 #   Aegon: IVC=true (one IVC per shard)  KZH_K=<preset>
 #          FF_SERVER=true: the IVCs (fold every epoch, compress on request)
 #          run on a VM of their own (kd-ff, MACHINE_TYPE, in ZONE) running
@@ -102,6 +106,7 @@ CLIENT_ZONE="${CLIENT_ZONE:-us-east1-b}"
 N_LOAD="${N_LOAD:-4}"
 SHARD_LOG_CAPACITY="${SHARD_LOG_CAPACITY:-23}"
 IRON_SEED="${IRON_SEED:-1}"
+IRON_STORE_ALL="${IRON_STORE_ALL:-false}"
 IVC="${IVC:-true}"
 FF_SERVER="${FF_SERVER:-true}"
 KZH_K="${KZH_K:-}"
@@ -140,13 +145,14 @@ aegon_disk_gb() {
 case "$DICT" in
   akd) SHARD_DISK_GB="${SHARD_DISK_GB:-500}" ;;
   aegon) SHARD_DISK_GB="${SHARD_DISK_GB:-$(aegon_disk_gb)}" ;;
-  *) SHARD_DISK_GB="${SHARD_DISK_GB:-100}" ;;
+  *) if [[ "$IRON_STORE_ALL" == true ]]; then SHARD_DISK_GB="${SHARD_DISK_GB:-500}"
+     else SHARD_DISK_GB="${SHARD_DISK_GB:-100}"; fi ;;
 esac
 COORD_DISK_GB="${COORD_DISK_GB:-50}"
 CLIENT_DISK_GB="${CLIENT_DISK_GB:-20}"
 # AKD's tree lives in MySQL; Aegon's tables live in the shard's own memory
 # and MySQL holds only history records, so it gets a small pool.
-if [[ "$DICT" == aegon ]]; then MYSQL_BUFFER_POOL="${MYSQL_BUFFER_POOL:-4G}"
+if [[ "$DICT" == aegon || "$DICT" == irondict ]]; then MYSQL_BUFFER_POOL="${MYSQL_BUFFER_POOL:-4G}"
 else MYSQL_BUFFER_POOL="${MYSQL_BUFFER_POOL:-36G}"; fi
 IMAGE_FAMILY="ubuntu-2604-lts-amd64"
 RUN="${RUN:-run-$(date +%Y%m%d-%H%M%S)}"
@@ -310,7 +316,7 @@ cmd_deploy() {
       set -e
       vm="$(shard_name "$i")"
       copy_to "$vm" "$bin/kd_shard_server"
-      if [[ "$DICT" == akd || ( "$DICT" == aegon && "$HISTORY" == mysql ) ]]; then
+      if [[ "$DICT" == akd || ( "$DICT" == aegon && "$HISTORY" == mysql ) || ( "$DICT" == irondict && "$IRON_STORE_ALL" == true ) ]]; then
         remote "$vm" "command -v docker >/dev/null || (sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker.io >/dev/null); sudo docker pull -q mysql:8.4 >/dev/null"
       fi
       log "$vm deployed"
@@ -401,8 +407,9 @@ cmd_start() {
           pkill -x kd_shard_server || true
           while pgrep -x kd_shard_server >/dev/null; do sleep 1; done
           sleep 1
-          $(start_server_cmd --dict irondict --log-capacity "$SHARD_LOG_CAPACITY" --seed "$IRON_SEED" --verifier-key-out verifier-key.bin)"
-        log "$vm: kd_shard_server (IronDict 2^$SHARD_LOG_CAPACITY) up"
+          $([[ "$IRON_STORE_ALL" == true ]] && start_mysql_cmd)
+          $(start_server_cmd --dict irondict --log-capacity "$SHARD_LOG_CAPACITY" --seed "$IRON_SEED" --iron-store-all "$IRON_STORE_ALL" --mysql-db irondict --verifier-key-out verifier-key.bin)"
+        log "$vm: kd_shard_server (IronDict 2^$SHARD_LOG_CAPACITY, store-all=$IRON_STORE_ALL) up"
       fi
     ) & pids+=($!)
   done

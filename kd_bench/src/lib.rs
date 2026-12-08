@@ -15,6 +15,7 @@ pub mod load {
     tonic::include_proto!("kd_bench.load");
 }
 pub mod history_rocksdb;
+pub mod iron_snapshots_mysql;
 pub mod mysql;
 pub mod records;
 
@@ -27,6 +28,7 @@ use akd::WhatsAppV1Configuration;
 
 pub use history_mysql::MySqlHistoryStore;
 pub use history_rocksdb::RocksDbHistoryStore;
+pub use iron_snapshots_mysql::MySqlSnapshotStore;
 pub use mysql::AsyncMySqlDatabase;
 
 /// An AKD shard over MySQL with AKD's fixed test VRF key.
