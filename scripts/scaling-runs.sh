@@ -25,13 +25,14 @@
 #   (DRY_RUN prints the cluster commands instead of running them)
 # On any failure: collect what exists, tear down, exit 1.
 set -uo pipefail
-cd ~/aegon || exit 1
+cd "$(dirname "$0")/.." || exit 1
 S=scripts/akd-cluster.sh
 STAMP=${STAMP:-$(date +%Y%m%d-%H%M)}
 SIZES=${SIZES:-"24 25 26"}
 SCALE_OUT_SHARDS=${SCALE_OUT_SHARDS:-"4 2"}
 DRY_RUN=${DRY_RUN:-}
-export PROJECT=${PROJECT:-aegon-507615}
+export PROJECT=${PROJECT:-$(gcloud config get-value project 2>/dev/null)}
+[[ -n "$PROJECT" || -n "$DRY_RUN" ]] || { echo "set PROJECT (or gcloud config set project ...)" >&2; exit 1; }
 export ZONE=${ZONE:-us-central1-a}
 export CLIENT_ZONE=${CLIENT_ZONE:-us-east1-b}
 export N_LOAD=${N_LOAD:-4}

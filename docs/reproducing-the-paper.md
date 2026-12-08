@@ -25,15 +25,36 @@ is missing prints `missing` and what it needs.
 
 ## Prerequisites
 
-- Linux on x86_64, with Rust (the toolchain in `rust-toolchain.toml`),
-  Python 3, and the `vkd`, `akd` and `irondict` repositories checked out
-  next to this one (`cargo build --release -p kd_bench` must succeed).
-- For the cluster runs: `gcloud`, authenticated (`gcloud auth login`), a
-  project you can create instances in (`PROJECT=...`), and N2 vCPU quota:
-  about 2,350 in the servers' region for the planetary run (147 x 16), and
-  about 160 for the eight-shard runs. Clients need 10 more in
-  `CLIENT_ZONE`'s region. See `scripts/README.md` for the cluster script.
-- For `local-benchmarks.sh iron`: Docker.
+**Workspace.** Linux on x86_64 with Rust (`rustup`; the toolchain is pinned
+in `rust-toolchain.toml`), Python 3 and git. This repository builds against
+three others checked out next to it; one script clones them at the commits
+the paper used and builds every binary:
+
+```bash
+git clone https://github.com/alireza-shirzad/aegon.git && cd aegon
+git checkout aegon-standalone
+scripts/setup-workspace.sh      # ../vkd, ../akd, ../irondict, then cargo build
+```
+
+**Single-machine benchmarks.** A 16-vCPU machine with 64 GB of memory (the
+2^25 setups need most of it); Docker for `local-benchmarks.sh iron`.
+
+**Cluster benchmarks.** `gcloud`, logged in (`gcloud auth login`), and a
+Google Cloud project with billing enabled (`PROJECT=...`, or the project
+`gcloud config get-value project` prints). Quota is per project and region,
+and new projects get far less than the planetary run needs, so request it
+first (console: IAM & Admin > Quotas):
+
+| Run | Region | INSTANCES | CPUS and N2_CPUS | SSD_TOTAL_GB |
+|---|---|---|---|---|
+| `planetary-run.sh` | servers (`us-central1`) | 147 | 2,352 | 65,000 |
+| `scaling-runs.sh` | servers (`us-central1`) | 10 | 160 | 4,100 |
+| either | clients (`us-east1`) | 5 | 10 | 100 |
+
+`scripts/akd-cluster.sh up` checks these before creating anything and stops
+if the project is short. Both cluster scripts can be rehearsed without
+creating anything: `DRY_RUN=1 scripts/planetary-run.sh`,
+`DRY_RUN=1 scripts/scaling-runs.sh`.
 
 ## The deployments
 

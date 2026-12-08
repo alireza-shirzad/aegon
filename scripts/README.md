@@ -9,6 +9,7 @@ measures and where every number in the paper comes from):
 | `scaling-runs.sh` | Aegon, AKD and IronDict on eight shards, 2^24 to 2^26 labels, and on 2 and 4 shards (§6.3) |
 | `local-benchmarks.sh` | setup, fast-forwarding and IronDict's per-epoch storage on one machine |
 | `whatsapp-audit-log.py` | WhatsApp's epoch length and update rate from its public audit log |
+| `setup-workspace.sh` | clones `../vkd`, `../akd`, `../irondict` at the paper's commits and builds the binaries |
 
 All of them drive the cluster script below or run locally.
 
@@ -23,7 +24,9 @@ command and environment list.
 ## Prerequisites
 
 - `gcloud` installed and authenticated (`gcloud auth login`), and a project
-  you can create instances in (`PROJECT=...`).
+  you can create instances in (`PROJECT=...`, default: gcloud's configured
+  project), with enough quota: `up` checks it first and creates nothing if
+  it is short.
 - The repository builds locally (`cargo build --release -p kd_bench`), with
   the `vkd`, `akd` and `irondict` repositories checked out next to it. The
   VMs are x86_64 Ubuntu, and the binaries are built on the local machine, so

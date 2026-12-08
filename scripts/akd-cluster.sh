@@ -52,7 +52,7 @@
 # no internet access).
 #
 # Environment (defaults):
-#   PROJECT=aegon-507615  ZONE=us-central1-a  N_SHARDS=8  DICT=akd
+#   PROJECT=<gcloud config get-value project>  ZONE=us-central1-a  N_SHARDS=8  DICT=akd
 #   MACHINE_TYPE=n2-standard-16  SHARD_DISK_GB=500 (akd) / 100 (irondict) /
 #     Aegon: by HISTORY, see aegon_disk_gb (mysql: 500 up to 2^25 slots, as AKD;
 #     rocksdb: 250 up to 2^23, 400 at 2^24, 750 at 2^25)
@@ -99,7 +99,7 @@
 
 set -euo pipefail
 
-PROJECT="${PROJECT:-aegon-507615}"
+PROJECT="${PROJECT:-$(gcloud config get-value project 2>/dev/null)}"
 ZONE="${ZONE:-us-central1-a}"
 REGION="${ZONE%-*}"
 N_SHARDS="${N_SHARDS:-8}"
@@ -244,6 +244,7 @@ local_masking_cmd() {
             $(kzh_k_arg) --insecure-test-srs --producers $MASKING_PRODUCERS > masking.log 2>&1 < /dev/null &"
 }
 
+[[ -n "$PROJECT" ]] || die "set PROJECT (or gcloud config set project ...)"
 [[ $((N_SHARDS & (N_SHARDS - 1))) -eq 0 && $N_SHARDS -gt 0 ]] || die "N_SHARDS must be a power of two"
 [[ "$DICT" == akd || "$DICT" == irondict || "$DICT" == aegon ]] || die "DICT must be akd, irondict or aegon"
 [[ "$N_LOAD" =~ ^[0-9]+$ ]] || die "N_LOAD must be a number"
@@ -269,7 +270,43 @@ create_vm() {
     --boot-disk-size="${disk}GB" --boot-disk-type=pd-ssd >/dev/null
 }
 
+# vCPUs of a machine type such as n2-standard-16.
+vcpus() { echo "${1##*-}"; }
+
+# Fails, before anything is created, if a region's quota cannot hold the
+# VMs `up` would create there: $1 region, $2 instances, $3 vCPUs, $4 GB of
+# pd-ssd. Quota is per project and region; raise it in the console
+# (IAM & Admin > Quotas: CPUS, N2_CPUS, INSTANCES, SSD_TOTAL_GB).
+check_quota() {
+  local region=$1 inst=$2 cpus=$3 ssd=$4 bad=0 metric need limit usage
+  while IFS=, read -r metric limit usage; do
+    case "$metric" in
+      INSTANCES) need=$inst ;; CPUS|N2_CPUS) need=$cpus ;; SSD_TOTAL_GB) need=$ssd ;; *) continue ;;
+    esac
+    if (( ${limit%.*} - ${usage%.*} < need )); then
+      echo "quota: $region $metric needs $need, has ${limit%.*} - ${usage%.*} in use" >&2; bad=1
+    fi
+  done < <(gc compute regions describe "$region" --flatten=quotas \
+             --format="csv[no-heading](quotas.metric,quotas.limit,quotas.usage)")
+  return $bad
+}
+
 cmd_up() {
+  local servers=$((N_SHARDS + 1 + $(ff_names | wc -l) + $(mask_names | wc -l))) clients=$((1 + N_LOAD))
+  local server_ssd=$((N_SHARDS * SHARD_DISK_GB + (servers - N_SHARDS) * COORD_DISK_GB))
+  local client_cpus=$(( $(vcpus "$CLIENT_MACHINE_TYPE") + N_LOAD * $(vcpus "$LOAD_MACHINE_TYPE") ))
+  local server_cpus=$((servers * $(vcpus "$MACHINE_TYPE"))) ok=0
+  # Only for a fresh cluster: VMs that already exist count as usage.
+  if [[ -z "$(leftover_vms)" ]]; then
+    if [[ "${CLIENT_ZONE%-*}" == "$REGION" ]]; then
+      check_quota "$REGION" $((servers + clients)) $((server_cpus + client_cpus)) \
+        $((server_ssd + clients * CLIENT_DISK_GB)) || ok=1
+    else
+      check_quota "$REGION" "$servers" "$server_cpus" "$server_ssd" || ok=1
+      check_quota "${CLIENT_ZONE%-*}" "$clients" "$client_cpus" $((clients * CLIENT_DISK_GB)) || ok=1
+    fi
+    [[ $ok -eq 0 ]] || die "not enough quota in project $PROJECT (see above); nothing created"
+  fi
   gc compute networks describe "$NETWORK" >/dev/null 2>&1 || {
     log "creating VPC $NETWORK"; gc compute networks create "$NETWORK" --subnet-mode=auto >/dev/null; }
   gc compute routers describe "$ROUTER" --region="$REGION" >/dev/null 2>&1 || {
