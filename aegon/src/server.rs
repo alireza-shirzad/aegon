@@ -1031,8 +1031,7 @@ where
         // values until phase 2's pre-update opening pass captures any
         // openings against them, then phase 2 mutates them in place too.
         // This eliminates the 4 × (poly + state + commitment) clones the
-        // previous version paid per publish, which at log_capacity = 27
-        // dominated RSS (~10 GB peak per call).
+        // previous version paid per publish, which dominated RSS.
 
         // Apply writes AND build delta polys in one pass. The deltas
         // are sparse polynomials with support exactly equal to the

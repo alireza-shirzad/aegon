@@ -34,8 +34,8 @@ bench-results/srs/
 aegon/*.json
 aegon_crypto/*.json
 
-# Logs from crashed/killed cluster runs. The JSON result files in
-# bench-results/ are the actual data and stay tracked; these are multi-MB
+# Logs from crashed/killed cluster runs (results are not tracked; see the
+# end of this file): these are multi-MB
 # console dumps from runs that did not finish, and they embed the operator's
 # home directory paths.
 bench-results/*.log.v*-killed
@@ -51,3 +51,10 @@ bench-results/run-*.out
 * 2.*
 bench-results/local-check/
 bench-results/figures/
+
+# Run results are the reviewer's to produce, never committed: only the
+# scripts that read them are tracked.
+/bench-results/*
+!/bench-results/plots/
+/bench-results/plots/*
+!/bench-results/plots/*.py

@@ -177,7 +177,7 @@ def large():
         secs = [x[0] for x in v]
         return (f"median {med(secs) / 60:.1f} min, max {max(secs) / 60:.1f} min over {len(secs)} shards; "
                 f"prover key {max(x[1] for x in v) / 1e9:.1f} GB, verifier key {max(x[2] for x in v) / 1e6:.2f} MB")
-    show("Setup (3.3 min median, 3.6 max; 9.8 GB; 1.2 MB)", setup)
+    show("Setup", setup)
 
     def publish():
         r = run(); out = []
@@ -189,13 +189,13 @@ def large():
         return (f"{ms / 1e3:.1f} s at {out[0][0]}% ({65536 / ms * 1e3:,.0f} updates/s), "
                 f"spread {max(t) / min(t) - 1:.0%} over {len(t)} occupancies; slowest shard "
                 f"{shard / 1e3:.2f} s, rest {(ms - shard) / 1e3:.1f} s = {(ms - shard) / 65536 * 1e3:.0f} us/update")
-    show("Publish 65,536 updates (3.9 s; 16,800/s; <=10%; 0.5 s + 3.4 s)", publish)
+    show("Publish 65,536 updates", publish)
 
     def migration():
         b = level(run(), run()["params"]["fill_percents"][0])["preload_batches"][0]
         rate = b["labels"] / b["ms"] * 1e3
         return f"{rate:,.0f} labels/s over {b['labels']:,} labels; all 2^32 at this rate: {2**32 / rate / 3600:.0f} h"
-    show("Migration (18k labels/s over 2^20; 66 h)", migration)
+    show("Migration", migration)
 
     def table(fill):
         def f():
@@ -222,7 +222,7 @@ def large():
     def tput():
         r = run()
         return ", ".join(f"{fill}%: {peak_qps(level(r, fill)['concurrency_sweep']):,.0f}" for fill in r["params"]["fill_percents"])
-    show("Contact lookups/s with the masking pool (2,200)", tput)
+    show("Contact lookups/s with the masking pool", tput)
 
     def fold():
         f = latest_dir(sub, pat) / "ff.log"
@@ -230,7 +230,7 @@ def large():
         if not ms:
             raise Missing("no fold lines in ff.log")
         return f"median {med(ms) / 1e3:.1f} s per epoch over {len(ms)} epochs"
-    show("Fast-forward server, every shard's fold per epoch (5 s)", fold)
+    show("Fast-forward server, every shard's fold per epoch", fold)
 
 
 # --- Aegon, AKD and IronDict medium: 6.3 Comparison on eight shards ---------
@@ -251,7 +251,7 @@ def medium():
         return (f"Aegon {sa:.0f} s, IronDict {si:.0f} s ({si / sa:.1f}x; medians over {len(a)} and {len(i)} shards); "
                 f"fast-forward setup {ivc}; prover key Aegon {max(x[1] for x in a) / 1e9:.1f} GB / IronDict "
                 f"{max(x[1] for x in i) / 1e9:.1f} GB, verifier key {max(x[2] for x in a) / 1e6:.1f} / {max(x[2] for x in i) / 1e6:.1f} MB")
-    show("Setup at 2^25 slots per shard (2.5x faster, +1.7 s, 2.3 GB, 1.2 MB)", setup)
+    show("Setup at 2^25 slots per shard", setup)
 
     def sizes_publish():
         out = []
@@ -268,7 +268,7 @@ def medium():
         a, i = level(ra, 90), level(ri, 90)
         big = [publish_ms(i, b, ri)[0] / publish_ms(a, b, ra)[0] for b in (100000, 131072)]
         return f"100k at 2^24/25/26: {v[0]:.1f}x/{v[1]:.1f}x/{v[2]:.1f}x; 2^26 at 100k/131k: {big[0]:.1f}x/{big[1]:.1f}x"
-    show("IronDict / Aegon publish (3-7x)", iron_ratio)
+    show("IronDict / Aegon publish", iron_ratio)
 
     def akd_ratio():
         a1, k1 = level(size_run("aegon", L), 1), level(size_run("akd", L), 1)
@@ -276,7 +276,7 @@ def medium():
         big = lambda a, k: publish_ms(k, 100000)[0] / publish_ms(a, 100000)[0]
         small = med([publish_ms(k9, b)[0] / publish_ms(a9, b)[0] for b in (2, 4, 8, 16, 32, 64)])
         return f"100k at 1%: {big(a1, k1):.1f}x, at 90%: {big(a9, k9):.1f}x; small batches at 90%: {small:.1f}x"
-    show("AKD / Aegon publish (matches at 1%, 1.7x at 90%, 2.5x small)", akd_ratio)
+    show("AKD / Aegon publish", akd_ratio)
 
     def growth():
         out = []
@@ -286,12 +286,12 @@ def medium():
         i = level(size_run("irondict", L), 90)
         out.append(f"IronDict 2 vs 100k updates {publish_ms(i, 2)[0] / 1e3:.1f} vs {publish_ms(i, 100000)[0] / 1e3:.1f} s")
         return "; ".join(out)
-    show("Publish growth 2^24->2^26 (Aegon +16%, IronDict 2.6x)", growth)
+    show("Publish growth 2^24->2^26", growth)
 
     def migration():
         r = {d: preload_rate(size_run(d, L)) for d in DICTS}
         return f"Aegon {r['aegon']:,.0f}/s, AKD {r['akd']:,.0f}/s ({r['aegon'] / r['akd']:.1f}x), IronDict {r['irondict']:,.0f}/s ({r['aegon'] / r['irondict']:.1f}x)"
-    show("Migration rate (1.4x AKD, 4.7x IronDict)", migration)
+    show("Migration rate", migration)
 
     def key_change():
         out = []
@@ -299,7 +299,7 @@ def medium():
             r = size_run(d, L)
             out.append(f"{NAMES[d]} {key_change_epoch_ms(r, level(r, 90)):.0f} ms")
         return "; ".join(out)
-    show("Epoch of 100 key changes at 90% (70 ms, 111 ms, 1.8 s)", key_change)
+    show("Epoch of 100 key changes at 90%", key_change)
 
     def lookup():
         out = []
@@ -356,21 +356,21 @@ def medium():
                 kb = med([x["audit_proof_bytes"] for x in b["samples"]]) / med([x["audit_proof_bytes"] for x in a["samples"]])
                 out.append(f"2^{l} {NAMES[d]} {t:,.0f}x time {kb:,.0f}x bytes")
         return "; ".join(out)
-    show("Audit ratios (IronDict 9-11x/25-27x; AKD 340-1,100x/25k-69k x)", audit_ratios)
+    show("Audit ratios", audit_ratios)
 
     def memory():
         rss = {d: med(mem_shards(level(size_run(d, L), 90), "rss_kb")) / 1e6 for d in DICTS}
         peak = max(mem_shards(level(size_run("irondict", L), 90), "peak_rss_kb")) / 1e6
         return (f"Aegon {rss['aegon']:.1f} GB, AKD {rss['akd'] / rss['aegon']:.1f}x, "
                 f"IronDict {rss['irondict'] / rss['aegon']:.1f}x (peak {peak:.0f} GB)")
-    show("Shard memory at 90% (10.6 GB, 1.8x, 1.6x, 26 GB)", memory)
+    show("Shard memory at 90%", memory)
 
     def storage():
         r = size_run("aegon", L); lv = level(r, 90)
         db = med(mem_shards(lv, "mysql_bytes"))
         per = lv["current_count_after_topup"] / r["params"]["n_shards"]
         return f"{db / 1e9:.0f} GB per shard, {db / per / 1e3:.1f} KB per registered label"
-    show("Aegon database at 90% of 2^26 (126 GB, 17 KB/label)", storage)
+    show("Aegon database at 90% of 2^26", storage)
 
     def storage_growth():
         out = []
@@ -397,7 +397,7 @@ def medium():
         fold = med([x["fold_median_ns"] for x in ff["samples"]]) / 1e9
         return (f"fold {fold:.2f} s, compress {ff['compress']['median_ms'] / 1e3:.1f} s, "
                 f"proof {med([x['proof_bytes'] for x in ff['samples']]) / 1e3:.1f} KB, verify {ff['verify_ms']['p50'] / 1e3:.2f} s")
-    show("Fast-forward on eight shards (0.32 s, 2.4 s, 10.8 KB, 0.37 s)", ff8)
+    show("Fast-forward on eight shards", ff8)
 
     def native_audit():
         # The client audits every shard's epoch on one thread; one shard's
@@ -408,7 +408,7 @@ def medium():
         month = 30 * 86_400 / 30          # 30 s epochs
         return (f"{per:.2f} ms per shard per epoch; fast-forward verification = {verify / per:,.0f} epochs; "
                 f"a month of epochs {month * per / 6e4:.1f} min ({month * per / verify:,.0f}x the fast-forward)")
-    show("Audit of one shard's epoch (1.0 ms; 370 epochs; 1.5 min, 240x)", native_audit)
+    show("Audit of one shard's epoch", native_audit)
 
     def iron_epoch():
         # IronDict keeping every epoch (the storage run): what one more
@@ -422,7 +422,7 @@ def medium():
         per_epoch = (disk[-1] - disk[0]) / (len(g) - 1)
         b = per_epoch / (lv["current_count_after_topup"] / r["params"]["n_shards"])
         return f"{b:.0f} B per label per epoch; at 2^32 labels {b * 2**32 / 1e9:.0f} GB per epoch"
-    show("IronDict's kept epoch (40 B per label; 170 GB at 2^32)", iron_epoch)
+    show("IronDict's kept epoch", iron_epoch)
 
 
 # --- WhatsApp's public audit log ---------------------------------------------
@@ -436,8 +436,8 @@ def whatsapp():
             raise Missing("no bench-results/whatsapp/audit-log.json")
         return json.loads(f.read_text())
 
-    show("Epoch interval (30 s)", lambda: f"median {load()['epoch_interval_s']['median']:.0f} s over {load()['epoch_interval_s']['n']} epochs")
-    show("Updates/s (700 average, under 1,000 at the busiest hour)",
+    show("Epoch interval", lambda: f"median {load()['epoch_interval_s']['median']:.0f} s over {load()['epoch_interval_s']['n']} epochs")
+    show("Updates/s",
          lambda: f"mean {load()['updates_per_s']['mean']:.0f}, busiest hour {load()['updates_per_s']['max']:.0f}")
 
 

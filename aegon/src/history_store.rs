@@ -7,7 +7,7 @@
 //! openings computed when the label registered and when its value changed.
 //! A record is opaque bytes here; [`crate::Aegon`] encodes it.
 //!
-//! Records are about 10–21 KB per label, so a large dictionary keeps them
+//! Records are kilobytes per label, so a large dictionary keeps them
 //! out of memory: in a database (the benchmark's shards use MySQL, see
 //! `kd_bench::MySqlHistoryStore`) or a file ([`FileHistoryStore`]).
 //! [`MemoryHistoryStore`] is the library's default.

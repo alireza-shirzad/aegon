@@ -388,9 +388,9 @@ impl<E: Pairing> AuxRow<E> {
         let is_one = scalar.is_one();
 
         // Step 1 (parallel, dominant cost): for each non-zero cell of
-        // `other`, compute `scalar · other[i]` in projective form. Each
-        // Bn254 G1 scalar mul is ~110 µs; with N cores rayon gives
-        // ~N× speedup. This phase carries ~90 % of the function's cost.
+        // `other`, compute `scalar · other[i]` in projective form. Scalar
+        // multiplications dominate the function's cost and parallelize
+        // across cores.
         let deltas: Vec<(usize, E::G1)> = match other {
             AuxRow::Dense(other_vec) => cfg_iter!(other_vec)
                 .enumerate()
@@ -432,9 +432,8 @@ impl<E: Pairing> AuxRow<E> {
             }
         };
 
-        // Step 2 (sequential, cheap): add `self[i]` into each delta. Each
-        // mixed add is ~5 µs; for ~10k cells this is well under the
-        // step-1 wall time even single-threaded.
+        // Step 2 (sequential, cheap): add `self[i]` into each delta. Mixed
+        // additions cost far less than step 1's scalar multiplications.
         let projs: Vec<(usize, E::G1)> = match self {
             AuxRow::Dense(v) => deltas.into_iter().map(|(i, d)| (i, v[i] + d)).collect(),
             AuxRow::Sparse { entries, .. } => deltas
@@ -448,8 +447,8 @@ impl<E: Pairing> AuxRow<E> {
 
         // Step 3: batched affine normalization. One field inversion +
         // 3M mults via Montgomery's trick instead of M inversions —
-        // each inversion is ~10× a mult, so for M ≈ 10k this collapses
-        // ~100 ms of per-cell `into_affine` into a few ms.
+        // an inversion costs many multiplications, so this is far cheaper
+        // than per-cell `into_affine`.
         let projs_only: Vec<E::G1> = projs.iter().map(|(_, p)| *p).collect();
         let affines = E::G1::normalize_batch(&projs_only);
 
@@ -594,8 +593,7 @@ impl<E: Pairing> KZHKState<E> {
         // d_bool: combine each level's AuxRow with the sparse-walk FMA.
         // Levels are sequential here because the inner `AuxRow::iadd_scaled`
         // already saturates rayon's worker pool with its per-cell par_iter
-        // — adding outer parallelism over the k-1 levels measured as a
-        // no-op (985ms vs 990ms at log_cap=22, k=7, batch=16384).
+        // — adding outer parallelism over the k-1 levels gains nothing.
         match (self.d_bool.as_mut(), other.d_bool.as_ref()) {
             (Some(self_rows), Some(other_rows)) => {
                 assert_eq!(

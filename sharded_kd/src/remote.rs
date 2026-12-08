@@ -13,10 +13,9 @@
 //!   plaintext shard suits a private network or a service mesh that
 //!   terminates TLS itself.
 //! * HTTP/2 flow-control windows are 64 MiB per connection and 16 MiB per
-//!   stream. With tonic's 64 KB defaults a connection holds only a dozen
-//!   ~5 KB lookup replies in flight, which capped the old Aegon cluster at
-//!   ~960 lookups/s per connection at GCP round-trip times; across data
-//!   centers (longer round trips) the cap would be lower still.
+//!   stream. With tonic's 64 KB defaults a connection holds only a few
+//!   lookup replies in flight, which caps a connection's lookups/s at
+//!   the round-trip time, lower still across data centers.
 //! * Clients send HTTP/2 keepalives, so idle connections survive NATs and
 //!   load balancers.
 //!

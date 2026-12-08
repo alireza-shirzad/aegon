@@ -128,12 +128,9 @@ case "$DICT" in
   *) default_depths=$(seq -s, 1 10) ;;
 esac
 HISTORY_DEPTHS="${HISTORY_DEPTHS:-$default_depths}"
-# Aegon keeps every label's history record on the shard's disk: measured
-# 82 GiB per shard in RocksDB at 90% of 2^25 slots (about 11.4 KiB per label,
-# 2026-12-05). On disk a record takes about 1.0x its size in a file,
-# 1.15-1.3x in RocksDB (blob files, plus write-ahead log and replaced records
-# awaiting garbage collection) and 1.65-1.9x in MySQL (a record spans 16 KB
-# pages), so about 160 GB in MySQL at 2^25. MySQL gets AKD's 500 GB: pd-ssd
+# Aegon keeps every label's history record on the shard's disk. MySQL
+# takes more room per record than a file or RocksDB (a record spans 16 KB
+# pages). MySQL gets AKD's 500 GB: pd-ssd
 # IOPS grow with size, so both databases get the same disk. Sizes in GB up
 # to 2^23 / at 2^24 / at 2^25, doubling per bit beyond.
 aegon_disk_gb() {

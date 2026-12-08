@@ -46,7 +46,7 @@ implementation (see `NOTICE`).
 - **Audit.** Per epoch: two group equations on the published commitments
   (plus a Schnorr proof in private mode).
 - **Fast-forward.** One Nova proof that folds every transition from
-  genesis, about 10 KB compressed: a client checks it instead of auditing
+  genesis, compressed: a client checks it instead of auditing
   every epoch it missed.
 - **Masking servers on demand.** Private-mode openings each need a masking
   package. Masking servers pre-build them; they attach to and detach from

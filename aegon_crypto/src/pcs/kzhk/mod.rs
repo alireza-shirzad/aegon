@@ -1327,9 +1327,8 @@ impl<E: Pairing, T: FsTranscript<E::ScalarField>> KZHK<E, T> {
     /// Why this beats nested parallelism: with k=20 we have ~`(k-1)·c`
     /// independent MSMs (mostly size-1 at sparse levels). Nested rayon
     /// (par over levels × par over cells) creates hundreds of small
-    /// tasks competing for the global pool; profiling showed per-level
-    /// wall time was ~10 ms even when actual work was µs because the
-    /// scheduler was overwhelmed. One flat par_iter with N tasks of
+    /// tasks competing for the global pool, and the scheduler, not the
+    /// work, dominates. One flat par_iter with N tasks of
     /// uniform shape gives rayon a clean work-stealing problem.
     #[tracing::instrument(level = "debug", skip_all, name = "KZH::CompAux_Sparse")]
     fn update_state_sparse(

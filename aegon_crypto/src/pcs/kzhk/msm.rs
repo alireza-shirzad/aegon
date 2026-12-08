@@ -19,10 +19,6 @@ use ark_ec::scalar_mul::variable_base::VariableBaseMSM;
 
 /// Input size strictly below this threshold runs through `naive_msm`.
 /// Override by running [`calibrate::calibrate`] and replacing this constant.
-///
-/// Calibrated on bn254 G1, n2-standard-4 (4 vCPUs): at n=2 naive (234 µs)
-/// still beats Pippenger@1t (338 µs); at n=4 Pippenger@1t (407 µs)
-/// overtakes naive (466 µs).
 pub const NAIVE_THRESHOLD: usize = 4;
 
 /// Size-range → rayon thread-count table used when `bases.len() >= NAIVE_THRESHOLD`.
