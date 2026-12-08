@@ -103,6 +103,10 @@ harness = false
 name = "dictionary"
 required-features = ["ivc_audit"]
 
+[[example]]
+name = "ff_cost"
+required-features = ["ivc_audit"]
+
 [[test]]
 name = "ivc_dictionary"
 required-features = ["ivc_audit"]

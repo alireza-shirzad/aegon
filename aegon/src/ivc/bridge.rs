@@ -145,13 +145,22 @@ pub fn ark_fr_to_circuit(x: ArkFr) -> CircuitField {
 /// Partial inverse of [`ark_fr_to_circuit`].
 ///
 /// Only a right inverse: `Fq` is the larger field, so an arbitrary
-/// `Fq` element need not be in the image. Callers must know the value
-/// is a genuine `Fr` representative — which holds for anything that
-/// came out of [`ark_fr_to_circuit`] or out of a truncated Poseidon
-/// squeeze (at most 250 bits, hence far below `r`).
+/// `Fq` element need not be in the image, and one outside it is reduced
+/// mod `r`. Callers must know the value is a genuine `Fr` representative
+/// (anything that came out of [`ark_fr_to_circuit`]); use
+/// [`circuit_to_ark_fr_canonical`] when it might not be.
 pub fn circuit_to_ark_fr(x: CircuitField) -> ArkFr {
     let repr = x.to_repr();
     ArkFr::from_le_bytes_mod_order(repr.as_ref())
+}
+
+/// The `Fr` element with the same canonical integer as `x`, or `None`
+/// when that integer is at least `r` (no reduction).
+pub fn circuit_to_ark_fr_canonical(x: CircuitField) -> Option<ArkFr> {
+    let repr = x.to_repr();
+    let y = ArkFr::from_le_bytes_mod_order(repr.as_ref());
+    // `y` round-trips to the same bytes exactly when no reduction happened.
+    (y.into_bigint().to_bytes_le().as_slice() == repr.as_ref()).then_some(y)
 }
 
 /// A BN254 G1 point in the shape Nova's ECC gadget consumes:
@@ -322,5 +331,29 @@ mod tests {
             assert_eq!(lhs, rhs, "bridged point is off the halo2curves curve");
             let _ = CircuitField::ONE;
         }
+    }
+
+    /// `circuit_to_ark_fr_canonical` accepts exactly the integers below
+    /// `r`: `r - 1` maps to `-1`, while `r` and `q - 1` (both valid `Fq`
+    /// elements) are rejected rather than reduced.
+    #[test]
+    fn canonical_conversion_rejects_at_and_above_r() {
+        use ark_ff::{BigInteger, PrimeField};
+        let fq = |bytes: Vec<u8>| -> CircuitField {
+            from_le_bytes::<CircuitField>(&bytes).expect("below q")
+        };
+        let r = ArkFr::MODULUS;
+        let mut r_minus_1 = r;
+        r_minus_1.sub_with_borrow(&ark_ff::BigInt::from(1u64));
+        assert_eq!(
+            circuit_to_ark_fr_canonical(fq(r_minus_1.to_bytes_le())),
+            Some(-ArkFr::from(1u64))
+        );
+        assert_eq!(circuit_to_ark_fr_canonical(fq(r.to_bytes_le())), None);
+        assert_eq!(circuit_to_ark_fr_canonical(-CircuitField::from(1u64)), None);
+        assert_eq!(
+            circuit_to_ark_fr_canonical(CircuitField::from(5u64)),
+            Some(ArkFr::from(5u64))
+        );
     }
 }

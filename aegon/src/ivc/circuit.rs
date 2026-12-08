@@ -35,10 +35,11 @@
 //!
 //! ## Cost
 //!
-//! Per tuple: three 128-bit variable-base scalar multiplications
-//! (`r_index'·Δ`, `r_value'·Δ`, `e·D`) and one full-width one
-//! (`s·h`), plus a handful of complete additions and one Poseidon
-//! permutation for `e`. Everything is native field arithmetic — see
+//! Per tuple: four full-width variable-base scalar multiplications
+//! (`r_index'·Δ`, `r_value'·Δ`, `e·D`, `s·h`), plus a handful of
+//! complete additions and the Poseidon permutations for `e`. Every
+//! Fiat–Shamir challenge is uniform in `Fr` (two Poseidon candidates and
+//! a comparison with `r`, see `squeeze_challenge`). Everything is native field arithmetic — see
 //! [`super::bridge`] for why the circuit field is BN254's base field.
 //!
 //! ## Edge cases that are *not* edge cases here
@@ -62,7 +63,9 @@
 use ark_bn254::{Fr as ArkFr, G1Affine as ArkG1Affine};
 use ark_ff::{BigInteger, PrimeField};
 use nova_snark::{
-    frontend::{num::AllocatedNum, AllocatedBit, Assignment, ConstraintSystem, SynthesisError},
+    frontend::{
+        num::AllocatedNum, AllocatedBit, Assignment, Boolean, ConstraintSystem, SynthesisError,
+    },
     gadgets::{
         ecc::AllocatedPoint,
         utils::{alloc_constant, alloc_zero, le_bits_to_num},
@@ -246,6 +249,88 @@ fn absorb_point(ro: &mut PoseidonROCircuit<CircuitField>, p: &AllocatedPoint<Poi
     ro.absorb(&p.is_infinity);
 }
 
+/// Whether a canonical little-endian bit string is below BN254's scalar
+/// modulus `r`, as a boolean.
+///
+/// Scans from the most significant bit, tracking whether the prefix so
+/// far equals `r`'s (`eq`) and whether it is already smaller (`lt`). The
+/// two are never both set, so updating `lt` by XOR is an OR. Costs one
+/// to three constraints per bit.
+fn less_than_fr_modulus<CS: ConstraintSystem<CircuitField>>(
+    mut cs: CS,
+    bits: &[AllocatedBit],
+) -> Result<Boolean, SynthesisError> {
+    let r_bits = ArkFr::MODULUS.to_bits_le();
+    debug_assert!(r_bits[bits.len()..].iter().all(|b| !b));
+    let mut eq = Boolean::constant(true);
+    let mut lt = Boolean::constant(false);
+    for i in (0..bits.len()).rev() {
+        let b = Boolean::from(bits[i].clone());
+        if r_bits[i] {
+            let below_here = Boolean::and(cs.namespace(|| format!("below at {i}")), &eq, &b.not())?;
+            lt = Boolean::xor(cs.namespace(|| format!("lt at {i}")), &lt, &below_here)?;
+            eq = Boolean::and(cs.namespace(|| format!("eq at {i}")), &eq, &b)?;
+        } else {
+            eq = Boolean::and(cs.namespace(|| format!("eq at {i}")), &eq, &b.not())?;
+        }
+    }
+    Ok(lt)
+}
+
+/// `if c { a } else { b }`, bit by bit.
+fn select_bits<CS: ConstraintSystem<CircuitField>>(
+    mut cs: CS,
+    c: &Boolean,
+    a: &[AllocatedBit],
+    b: &[AllocatedBit],
+) -> Result<Vec<AllocatedBit>, SynthesisError> {
+    a.iter()
+        .zip(b)
+        .enumerate()
+        .map(|(i, (a, b))| {
+            let value = c
+                .get_value()
+                .and_then(|c| if c { a.get_value() } else { b.get_value() });
+            let out = AllocatedBit::alloc(cs.namespace(|| format!("bit {i}")), value)?;
+            // c·(a − b) = out − b
+            cs.enforce(
+                || format!("select {i}"),
+                |lc| lc + a.get_variable() - b.get_variable(),
+                |_| c.lc(CS::one(), CircuitField::from(1u64)),
+                |lc| lc + out.get_variable() - b.get_variable(),
+            );
+            Ok(out)
+        })
+        .collect()
+}
+
+/// Squeeze a challenge uniform in `Fr`, mirroring the native
+/// `fs_poseidon::squeeze_challenge`: the whole Poseidon output if it is
+/// below `r`, else the output of `(first, CHALLENGE_RETRY)`, which must
+/// then be below `r`. Both candidates are always computed, since the
+/// circuit's shape cannot depend on the witness. The squeeze decomposes
+/// each output canonically (below `q`), so a prover cannot pick a second
+/// bit string for the same output to steer the choice.
+fn squeeze_challenge<CS: ConstraintSystem<CircuitField>>(
+    mut cs: CS,
+    ro: &mut PoseidonROCircuit<CircuitField>,
+    retry: &AllocatedNum<CircuitField>,
+) -> Result<Vec<AllocatedBit>, SynthesisError> {
+    let first = ro.squeeze(cs.namespace(|| "candidate 0"), CHALLENGE_BITS, false)?;
+    ro.absorb(retry);
+    let second = ro.squeeze(cs.namespace(|| "candidate 1"), CHALLENGE_BITS, false)?;
+    let ok0 = less_than_fr_modulus(cs.namespace(|| "candidate 0 < r"), &first)?;
+    let ok1 = less_than_fr_modulus(cs.namespace(|| "candidate 1 < r"), &second)?;
+    // At least one candidate is in Fr: (1 − ok0)·(1 − ok1) = 0.
+    cs.enforce(
+        || "a candidate is in Fr",
+        |_| ok0.not().lc(CS::one(), CircuitField::from(1u64)),
+        |_| ok1.not().lc(CS::one(), CircuitField::from(1u64)),
+        |lc| lc,
+    );
+    select_bits(cs.namespace(|| "challenge"), &ok0, &first, &second)
+}
+
 impl StepCircuit<CircuitField> for AuditStepCircuit {
     fn arity(&self) -> usize {
         ARITY
@@ -335,6 +420,10 @@ impl StepCircuit<CircuitField> for AuditStepCircuit {
         );
 
         // ---- (2) re-derive the chain scalars -----------------------
+        let retry = alloc_constant(
+            cs.namespace(|| "const challenge retry"),
+            &CircuitField::from(domain::CHALLENGE_RETRY),
+        )?;
         // Absorbs every tuple's NEW data commitment, in tuple-id
         // order, chained from the previous epoch's scalar. This is
         // what pins `r` to the commitments instead of letting the
@@ -360,11 +449,8 @@ impl StepCircuit<CircuitField> for AuditStepCircuit {
             for tuple in &next {
                 absorb_point(&mut ro, &tuple[slot]);
             }
-            let bits = ro.squeeze(
-                cs.namespace(|| format!("squeeze {tag}")),
-                CHALLENGE_BITS,
-                false,
-            )?;
+            let bits =
+                squeeze_challenge(cs.namespace(|| format!("squeeze {tag}")), &mut ro, &retry)?;
             let num = le_bits_to_num(cs.namespace(|| format!("{tag} num")), &bits)?;
             Ok((bits, num))
         };
@@ -455,11 +541,7 @@ impl StepCircuit<CircuitField> for AuditStepCircuit {
                 }
                 ro.absorb(&r_value_num);
                 absorb_point(&mut ro, &r_commit);
-                ro.squeeze(
-                    cs.namespace(|| format!("s{j} squeeze e")),
-                    CHALLENGE_BITS,
-                    false,
-                )?
+                squeeze_challenge(cs.namespace(|| format!("s{j} squeeze e")), &mut ro, &retry)?
             };
 
             // s·h == R + e·D
@@ -754,5 +836,71 @@ mod tests {
             "per-tuple cost {per_tuple} outside the expected native-arithmetic range; \
              a non-native fallback may have crept in"
         );
+    }
+
+    /// Bits of a canonical `Fq` integer given as little-endian bytes.
+    fn bits_of(cs: &mut TestCS, tag: &str, bytes: &[u8]) -> Vec<AllocatedBit> {
+        let mut bits: Vec<bool> = bytes
+            .iter()
+            .flat_map(|b| (0..8).map(move |i| (b >> i) & 1 == 1))
+            .collect();
+        bits.resize(CHALLENGE_BITS, false);
+        bits.iter()
+            .enumerate()
+            .map(|(i, b)| {
+                AllocatedBit::alloc(cs.namespace(|| format!("{tag} bit {i}")), Some(*b)).unwrap()
+            })
+            .collect()
+    }
+
+    /// The in-circuit comparison with `r` at the boundaries: `0` and
+    /// `r - 1` are below it; `r`, `r + 1` and `q - 1` are not.
+    #[test]
+    fn less_than_fr_modulus_at_the_boundaries() {
+        use ark_ff::BigInteger;
+        use ff::PrimeField as _;
+        let r = ArkFr::MODULUS;
+        let shift = |d: i64| {
+            let mut x = r;
+            if d < 0 {
+                x.sub_with_borrow(&ark_ff::BigInt::from((-d) as u64));
+            } else {
+                x.add_with_carry(&ark_ff::BigInt::from(d as u64));
+            }
+            x.to_bytes_le()
+        };
+        let q_minus_1 = (-CircuitField::from(1u64)).to_repr().as_ref().to_vec();
+        let cases: [(&str, Vec<u8>, bool); 5] = [
+            ("zero", vec![0u8; 32], true),
+            ("r-1", shift(-1), true),
+            ("r", shift(0), false),
+            ("r+1", shift(1), false),
+            ("q-1", q_minus_1, false),
+        ];
+        for (tag, bytes, below) in cases {
+            let mut cs = TestCS::new();
+            let bits = bits_of(&mut cs, tag, &bytes);
+            let lt = less_than_fr_modulus(cs.namespace(|| "lt"), &bits).unwrap();
+            assert!(cs.is_satisfied(), "{tag}");
+            assert_eq!(lt.get_value(), Some(below), "{tag}");
+        }
+    }
+
+    /// The select takes the first candidate when it is in `Fr` and the
+    /// second otherwise, and a prover cannot assign the other one.
+    #[test]
+    fn select_bits_follows_the_condition() {
+        for c in [false, true] {
+            let mut cs = TestCS::new();
+            let a = bits_of(&mut cs, "a", &[0b1010]);
+            let b = bits_of(&mut cs, "b", &[0b0110]);
+            let cond = Boolean::from(AllocatedBit::alloc(cs.namespace(|| "c"), Some(c)).unwrap());
+            let out = select_bits(cs.namespace(|| "sel"), &cond, &a, &b).unwrap();
+            assert!(cs.is_satisfied());
+            let want = if c { &a } else { &b };
+            for (o, w) in out.iter().zip(want) {
+                assert_eq!(o.get_value(), w.get_value());
+            }
+        }
     }
 }

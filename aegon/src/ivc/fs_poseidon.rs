@@ -52,13 +52,13 @@ use std::sync::OnceLock;
 
 use ark_bn254::{Fr as ArkFr, G1Affine as ArkG1Affine};
 use nova_snark::{
-    constants::{NUM_CHALLENGE_BITS, NUM_HASH_BITS},
+    constants::NUM_HASH_BITS,
     provider::poseidon::{PoseidonConstantsCircuit, PoseidonRO},
     traits::ROTrait,
 };
 
 use super::bridge::{
-    ark_fr_to_circuit, ark_g1_to_coords, circuit_to_ark_fr, CircuitField, PointCoords,
+    ark_fr_to_circuit, ark_g1_to_coords, circuit_to_ark_fr_canonical, CircuitField, PointCoords,
 };
 
 /// One tuple's Schnorr blinding-equality proof, as consumed by the
@@ -86,25 +86,42 @@ impl Default for SigmaWitness {
 /// free. They mirror the byte tags the SHA256 path uses:
 /// `aegon.fs.r_index`, `aegon.fs.r_value`,
 /// `aegon.audit.blinding_eq.v1`.
+///
+/// The high byte is the transcript version ([`TRANSCRIPT_VERSION`]), so
+/// transcripts of different versions never share a challenge. Version 1
+/// truncated challenges to 128 bits; version 2 samples them uniformly
+/// from `Fr` ([`CHALLENGE_BITS`]).
 pub mod domain {
+    use super::TRANSCRIPT_VERSION;
+    const V: u64 = TRANSCRIPT_VERSION << 8;
     /// `aegon.fs.r_index`
-    pub const CHAIN_INDEX: u64 = 1;
+    pub const CHAIN_INDEX: u64 = V | 1;
     /// `aegon.fs.r_value`
-    pub const CHAIN_VALUE: u64 = 2;
+    pub const CHAIN_VALUE: u64 = V | 2;
     /// `aegon.audit.blinding_eq.v1`
-    pub const SIGMA_CHALLENGE: u64 = 3;
+    pub const SIGMA_CHALLENGE: u64 = V | 3;
     /// Running digest of an epoch's per-tuple commitment tuple.
     /// Has no SHA256 counterpart — it exists only to let the IVC
     /// state commit to the epoch it is describing.
-    pub const STATE_DIGEST: u64 = 4;
+    pub const STATE_DIGEST: u64 = V | 4;
+    /// Absorbed after a challenge's first candidate to derive its second
+    /// (see [`super::squeeze_challenge`]).
+    pub const CHALLENGE_RETRY: u64 = V | 5;
 }
 
-/// Bit width of a Fiat–Shamir challenge. Matches Nova's own
-/// `NUM_CHALLENGE_BITS`; 128 bits gives 128-bit soundness for the
-/// Schwartz–Zippel and Schnorr arguments while halving the cost of
-/// every in-circuit scalar multiplication relative to a full-width
-/// scalar.
-pub const CHALLENGE_BITS: usize = NUM_CHALLENGE_BITS;
+/// Version of the Poseidon audit transcript, bound into every domain tag.
+pub const TRANSCRIPT_VERSION: u64 = 2;
+
+/// Bit width of a Fiat–Shamir challenge candidate: the full width of the
+/// circuit field `Fq`, so a candidate is a whole Poseidon output.
+///
+/// The protocol's challenges (`r_index`, `r_value`, and the Schnorr `e`)
+/// must be uniform in BN254's scalar field `Fr`: the consistency-soundness
+/// lemma needs `8 n^2 Q^3 <= |Fr|` (about `2^248` for a century of 30 s
+/// epochs and `2^64` queries), which a 128-bit challenge space cannot
+/// meet. They are therefore set independently of Nova's internal
+/// `NUM_CHALLENGE_BITS`, which only governs Nova's own folding.
+pub const CHALLENGE_BITS: usize = 254;
 
 /// Bit width of the IVC state digest. Matches Nova's `NUM_HASH_BITS`
 /// (the same width Nova uses for its own folded state hashes), for
@@ -174,13 +191,36 @@ fn absorb_point(ro: &mut PoseidonRO<CircuitField>, p: &PointCoords) {
     ro.absorb(p.infinity_field());
 }
 
+/// Squeeze a challenge uniform in `Fr` from a transcript.
+///
+/// `Fq`'s modulus `q` is slightly larger than `Fr`'s modulus `r`, so a
+/// whole Poseidon output (the first candidate) is accepted when its
+/// canonical integer is below `r`. Otherwise the second candidate is the
+/// Poseidon output of `(first, CHALLENGE_RETRY)`, accepted on the same
+/// condition. In the random-oracle model the accepted value is uniform
+/// in `Fr`. Both candidates fail with probability about
+/// `((q - r) / q)^2 ~ 2^-253.6`, in which case the transition is
+/// rejected: this panics rather than return a challenge outside that
+/// distribution. The circuit (`super::circuit`) makes the same choice and
+/// is unsatisfiable in that case.
+fn squeeze_challenge(ro: &mut PoseidonRO<CircuitField>) -> ArkFr {
+    if let Some(c) = circuit_to_ark_fr_canonical(ro.squeeze(CHALLENGE_BITS, false)) {
+        return c;
+    }
+    ro.absorb(CircuitField::from(domain::CHALLENGE_RETRY));
+    circuit_to_ark_fr_canonical(ro.squeeze(CHALLENGE_BITS, false)).expect(
+        "both Fiat-Shamir challenge candidates fall outside Fr (probability ~2^-253.6); \
+         the transition is rejected",
+    )
+}
+
 /// Derive a chain scalar `r' = Poseidon(domain, shape, prev_r, commits…)`.
 ///
 /// `commits` is every tuple's new data commitment, in tuple order, so
 /// the challenge binds the whole epoch (for one dictionary, its single
 /// new commitment).
 ///
-/// Returns a 128-bit value, which embeds into `Fr` without reduction.
+/// Returns a value uniform in `Fr` (see [`squeeze_challenge`]).
 pub fn poseidon_chain_scalar(
     constants: &PoseidonConstantsCircuit<CircuitField>,
     domain: u64,
@@ -194,7 +234,7 @@ pub fn poseidon_chain_scalar(
     for c in commits {
         absorb_point(&mut ro, &ark_g1_to_coords(c));
     }
-    circuit_to_ark_fr(ro.squeeze(CHALLENGE_BITS, false))
+    squeeze_challenge(&mut ro)
 }
 
 /// Derive the Schnorr challenge `e` for one tuple's value-chain
@@ -227,7 +267,7 @@ pub fn poseidon_sigma_challenge(
     }
     ro.absorb(ark_fr_to_circuit(r_chain));
     absorb_point(&mut ro, &ark_g1_to_coords(r_commit));
-    circuit_to_ark_fr(ro.squeeze(CHALLENGE_BITS, false))
+    squeeze_challenge(&mut ro)
 }
 
 /// One tuple's four published commitments, in the canonical order
@@ -397,14 +437,15 @@ mod tests {
         );
     }
 
-    /// Challenges are truncated to `CHALLENGE_BITS`, so they must
-    /// survive the `Fr` embedding with room to spare. If this ever
-    /// failed, `circuit_to_ark_fr` would silently reduce.
+    /// Challenges use the whole field, not a truncated prefix: over
+    /// 64 samples, some must have a bit set above position 128 (each
+    /// does with probability about 1 - 2^-125).
     #[test]
-    fn chain_scalar_fits_in_challenge_width() {
+    fn chain_scalar_uses_full_width() {
         use ark_ff::{BigInteger, PrimeField};
         let c = ro_constants();
         let mut rng = ChaCha20Rng::seed_from_u64(9);
+        let mut wide = 0;
         for _ in 0..64 {
             let commits: Vec<ArkG1Affine> = (0..3)
                 .map(|_| (ark_bn254::G1Projective::generator() * ArkFr::rand(&mut rng)).into())
@@ -417,11 +458,9 @@ mod tests {
                 &commits,
             );
             let bits = r.into_bigint().to_bits_le();
-            assert!(
-                bits.iter().skip(CHALLENGE_BITS).all(|b| !b),
-                "challenge exceeded {CHALLENGE_BITS} bits"
-            );
+            wide += bits.iter().skip(128).any(|b| *b) as usize;
         }
+        assert_eq!(wide, 64);
     }
 
     #[test]
