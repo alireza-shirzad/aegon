@@ -30,12 +30,14 @@ scripts/akd-cluster.sh down      # deletes every kd-* VM, firewall rule, NAT, ro
 ```
 
 Shards and the coordinator are `n2-standard-16`s (`MACHINE_TYPE`). The
-client is an `n2-highmem-2` (`CLIENT_MACHINE_TYPE`): a small machine with
+client is an `n2-standard-2` (`CLIENT_MACHINE_TYPE`): a small machine with
 2 dedicated cores (not shared-core) of the same CPU family, so the
 verification times it records are stable and representative of a modest
-client. It has 16 GB because the benchmark derives Aegon's and IronDict's
-verifier keys from a test SRS it generates itself (7.5 GB peak at 2^25
-slots; a real client would download the key). With 8 shards and 4 load clients that is 8 x 16 + 16 = 144 N2 vCPUs in
+client. For Aegon and IronDict, shard 0 writes the verifier key at startup
+(`kd_shard_server --verifier-key-out`) and `run` copies it to the client
+(`kd_bench --verifier-key`), as a real client would download it; without
+the flag, `kd_bench` derives the key from a test SRS it generates itself
+(7.5 GB peak at 2^25 slots). With 8 shards and 4 load clients that is 8 x 16 + 16 = 144 N2 vCPUs in
 us-central1 and 2 + 4 x 2 = 10 in us-east1.
 
 The clients run in another region: `CLIENT_ZONE` (default `us-east1-b`,

@@ -265,3 +265,27 @@ impl<D: vkd::FastForwardServer> vkd::FastForwardServer for WithMySqlStats<D> {
         self.inner.fast_forward_prove(epoch).await
     }
 }
+
+/// Writes `key` (a verifier key) to `path`, compressed, through a temporary
+/// file so a reader never sees a partial key.
+pub fn write_verifier_key<T: ark_serialize::CanonicalSerialize>(
+    path: &std::path::Path,
+    key: &T,
+) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    let mut bytes = Vec::new();
+    key.serialize_compressed(&mut bytes)
+        .map_err(|e| std::io::Error::other(format!("serialize verifier key: {e}")))?;
+    std::fs::write(&tmp, &bytes)?;
+    std::fs::rename(&tmp, path)
+}
+
+/// Reads a verifier key written by [`write_verifier_key`], checking that
+/// every point is valid.
+pub fn read_verifier_key<T: ark_serialize::CanonicalDeserialize>(
+    path: &std::path::Path,
+) -> std::io::Result<T> {
+    let bytes = std::fs::read(path)?;
+    T::deserialize_compressed(&bytes[..])
+        .map_err(|e| std::io::Error::other(format!("verifier key {}: {e}", path.display())))
+}

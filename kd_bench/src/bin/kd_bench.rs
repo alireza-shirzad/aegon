@@ -238,7 +238,14 @@ struct Args {
     /// The directory the shards run (sharded mode).
     #[arg(long, value_enum, default_value = "akd")]
     dict: Dict,
-    /// IronDict: the shards' SRS seed (the client derives the same SRS).
+    /// IronDict and Aegon: load the shards' verifier key from this file
+    /// (`kd_shard_server --verifier-key-out`), as a real client would
+    /// download it. Without it the client derives the key from the test
+    /// SRS itself, which needs several GB of memory at 2^25 slots.
+    #[arg(long)]
+    verifier_key: Option<std::path::PathBuf>,
+    /// IronDict: the shards' SRS seed (the client derives the same SRS
+    /// unless `--verifier-key` is given).
     #[arg(long, default_value_t = 1)]
     iron_seed: u64,
     /// IronDict and Aegon: log2 of each shard's slots. Default: the true
@@ -1821,11 +1828,17 @@ async fn main() {
         (Mode::Sharded, Dict::Irondict) => {
             // The verifier key of the shards' SRS (same seed, same SRS).
             let log_shard = shard_log_capacity(&args);
-            let pp = IronVkd::insecure_params(log_shard, args.zk, args.iron_seed)
-                .expect("IronDict setup");
-            let vk = pp.verifier_key();
+            let vk: iron_key::params::IronVerifierKey<ark_bn254::Bn254> = match &args.verifier_key {
+                Some(path) => kd_bench::read_verifier_key(path).expect("load the verifier key"),
+                None => IronVkd::insecure_params(log_shard, args.zk, args.iron_seed)
+                    .expect("IronDict setup")
+                    .verifier_key(),
+            };
+            assert_eq!(
+                vk.log_capacity, log_shard,
+                "verifier key is for another shard size"
+            );
             kzh_k = vk.vk.get_dimensions().len();
-            drop(pp);
             Target::ShardedIron(Box::new(
                 ShardedTarget::connect(coordinator(), args.n_shards, vk, args.max_conns, tls).await,
             ))
@@ -1842,10 +1855,18 @@ async fn main() {
                 .expect("--slot-vrf-pk is an Ed25519 public key"),
                 None => aegon::VrfVerifier::insecure_fixed(),
             };
-            let ctx = AegonVkd::<aegon::Sha256Hash>::insecure_context(
-                log_shard, kzh_k, args.zk, slot_vrf,
-            )
-            .expect("Aegon setup");
+            let ctx = match &args.verifier_key {
+                Some(path) => aegon::vkd::context(
+                    log_shard,
+                    kd_bench::read_verifier_key::<aegon::vkd::VerifierKey>(path)
+                        .expect("load the verifier key"),
+                    slot_vrf,
+                ),
+                None => AegonVkd::<aegon::Sha256Hash>::insecure_context(
+                    log_shard, kzh_k, args.zk, slot_vrf,
+                )
+                .expect("Aegon setup"),
+            };
             let ivc = args.ivc.then(|| AegonIvc::setup(&ctx).expect("IVC setup"));
             Target::ShardedAegon(Box::new(
                 ShardedTarget::connect(

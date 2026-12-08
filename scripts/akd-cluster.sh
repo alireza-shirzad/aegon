@@ -32,12 +32,12 @@
 # runs: one VM per shard (AKD with MySQL on the same machine, IronDict or
 # Aegon in memory) and one for the coordinator. The client, which drives the
 # workload and verifies every proof as clients and auditors would, runs on
-# a small n2-highmem-2 (CLIENT_MACHINE_TYPE): 2 vCPUs of the same CPU
+# a small n2-standard-2 (CLIENT_MACHINE_TYPE): 2 vCPUs of the same CPU
 # family, dedicated cores (not shared-core), so its verification times are
-# stable and representative of a modest client machine. Highmem (16 GB)
-# because the benchmark derives Aegon's and IronDict's verifier keys from a
-# test SRS it generates itself, which peaks at 7.5 GB at 2^25 slots (a real
-# client would download the key). It decodes and verifies on one thread
+# stable and representative of a modest client machine. For Aegon and
+# IronDict it loads the verifier key that shard 0 writes at startup
+# (kd_shard_server --verifier-key-out), as a real client would download it,
+# rather than generating the SRS itself. It decodes and verifies on one thread
 # (kd_bench --client-threads 1). The clients run in another region
 # (CLIENT_ZONE, default us-east1-b, about 1,000 km from us-central1), so
 # client latency includes a realistic wide-area round trip.
@@ -56,7 +56,7 @@
 #   MACHINE_TYPE=n2-standard-16  SHARD_DISK_GB=500 (akd) / 100 (irondict) /
 #     Aegon: by HISTORY, see aegon_disk_gb (mysql: 500 up to 2^25 slots, as AKD;
 #     rocksdb: 250 up to 2^23, 400 at 2^24, 750 at 2^25)
-#   CLIENT_ZONE=us-east1-b  CLIENT_MACHINE_TYPE=n2-highmem-2  N_LOAD=4
+#   CLIENT_ZONE=us-east1-b  CLIENT_MACHINE_TYPE=n2-standard-2  N_LOAD=4
 #   LOAD_MACHINE_TYPE=n2-standard-2  COORD_DISK_GB=50
 #   CLIENT_DISK_GB=20
 #   MYSQL_BUFFER_POOL=36G (akd) / 4G (aegon)  RUN=run-<timestamp>
@@ -96,7 +96,7 @@ REGION="${ZONE%-*}"
 N_SHARDS="${N_SHARDS:-8}"
 DICT="${DICT:-akd}"
 MACHINE_TYPE="${MACHINE_TYPE:-n2-standard-16}"
-CLIENT_MACHINE_TYPE="${CLIENT_MACHINE_TYPE:-n2-highmem-2}"
+CLIENT_MACHINE_TYPE="${CLIENT_MACHINE_TYPE:-n2-standard-2}"
 LOAD_MACHINE_TYPE="${LOAD_MACHINE_TYPE:-n2-standard-2}"
 CLIENT_ZONE="${CLIENT_ZONE:-us-east1-b}"
 N_LOAD="${N_LOAD:-4}"
@@ -389,7 +389,7 @@ cmd_start() {
           pkill -x aegon_masking_s || true
           $([[ "$HISTORY" == mysql ]] && start_mysql_cmd)
           $(local_masking_cmd)
-          $(start_server_cmd --dict aegon --log-capacity "$SHARD_LOG_CAPACITY" $(kzh_k_arg) --ivc "$(shard_ivc)" --history-changes "$HISTORY_CHANGES" $(history_store_args) --mysql-db aegon --masking-control "0.0.0.0:$CONTROL_PORT" $(masking_servers_arg))
+          $(start_server_cmd --dict aegon --log-capacity "$SHARD_LOG_CAPACITY" $(kzh_k_arg) --ivc "$(shard_ivc)" --history-changes "$HISTORY_CHANGES" $(history_store_args) --mysql-db aegon --masking-control "0.0.0.0:$CONTROL_PORT" $(masking_servers_arg) --verifier-key-out verifier-key.bin)
           if [ $MASKING = local ]; then
             for _ in \$(seq 1 900); do grep -q 'masking server .* attached' shard.log && exit 0; sleep 2; done
             cat masking.log shard.log; exit 1
@@ -401,7 +401,7 @@ cmd_start() {
           pkill -x kd_shard_server || true
           while pgrep -x kd_shard_server >/dev/null; do sleep 1; done
           sleep 1
-          $(start_server_cmd --dict irondict --log-capacity "$SHARD_LOG_CAPACITY" --seed "$IRON_SEED")"
+          $(start_server_cmd --dict irondict --log-capacity "$SHARD_LOG_CAPACITY" --seed "$IRON_SEED" --verifier-key-out verifier-key.bin)"
         log "$vm: kd_shard_server (IronDict 2^$SHARD_LOG_CAPACITY) up"
       fi
     ) & pids+=($!)
@@ -459,6 +459,17 @@ cmd_run() {
     pk="$(remote "$(shard_name 0)" "grep -o 'slot VRF key [0-9a-f]*' shard.log" | awk '{print $4}')"
     [[ -n "$pk" ]] || { echo "no slot VRF key in shard 0's log; run start first" >&2; exit 1; }
     extra="--ivc $IVC --slot-vrf-pk $pk --masking-controls $(control_addrs) $(kzh_k_arg)"
+  fi
+  if [[ "$DICT" == aegon || "$DICT" == irondict ]]; then
+    # The verifier key, as a client would download it: written by shard 0
+    # at startup (every shard has the same), relayed to the client.
+    local key
+    key="$(mktemp -d)/verifier-key.bin"
+    copy_from "$(shard_name 0)" verifier-key.bin "$key"
+    copy_to "$(client_name)" "$key"
+    log "verifier key ($(stat -c%s "$key") B) copied to the client"
+    rm -rf "$(dirname "$key")"
+    extra="$extra --verifier-key verifier-key.bin"
   fi
   local loads=() pids=() vm
   for vm in $(load_names); do

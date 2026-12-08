@@ -60,6 +60,11 @@ struct Args {
     /// IronDict, Aegon: log2 of this shard's slots.
     #[arg(long, default_value_t = 23)]
     log_capacity: usize,
+    /// IronDict, Aegon: before serving, write the verifier key clients need
+    /// (compressed) to this file, so they can load it instead of deriving
+    /// it from the SRS.
+    #[arg(long)]
+    verifier_key_out: Option<std::path::PathBuf>,
     /// IronDict: SRS seed. Every shard and the client must use the same one.
     #[arg(long, default_value_t = 1)]
     seed: u64,
@@ -154,6 +159,10 @@ async fn main() -> std::io::Result<()> {
         Dict::Irondict => {
             let pp = IronVkd::insecure_params(args.log_capacity, args.zk, args.seed)
                 .expect("IronDict setup");
+            if let Some(path) = &args.verifier_key_out {
+                kd_bench::write_verifier_key(path, &pp.verifier_key())
+                    .expect("write the verifier key");
+            }
             let shard = IronVkd::new(pp, args.retain).expect("IronDict directory");
             eprintln!(
                 "kd_shard_server: IronDict 2^{} slots (zk={}, retain={}) listening on {}",
@@ -194,6 +203,10 @@ async fn main() -> std::io::Result<()> {
                 HistoryStoreKind::Memory => Box::new(aegon::MemoryHistoryStore::default()),
             };
             shard = shard.with_history_store(store);
+            if let Some(path) = &args.verifier_key_out {
+                kd_bench::write_verifier_key(path, &shard.public_params().ctx.verifier_param)
+                    .expect("write the verifier key");
+            }
             if args.ivc {
                 let ivc = AegonIvc::setup(&shard.public_params().ctx).expect("IVC setup");
                 shard = shard.with_ivc(ivc).expect("IVC");

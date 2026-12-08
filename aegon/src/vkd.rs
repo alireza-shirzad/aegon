@@ -62,6 +62,10 @@ use vkd::{
 
 /// The polynomial commitment scheme (KZH-k over BN254).
 pub type Pcs = KZHK<Bn254>;
+/// The PCS verifier key: what a client needs besides the slot-VRF key to
+/// build its [`context`]. Small, and serializable, so clients can load it
+/// from a file instead of deriving it from the SRS.
+pub type VerifierKey = <Pcs as PolynomialCommitmentScheme<Bn254>>::VerifierParam;
 /// Aegon's per-epoch commitment.
 pub type AegonCommitment = EpochCommitment<Bn254, Pcs>;
 
@@ -752,7 +756,7 @@ pub struct AegonVkd<H: HashSuite<Fr> = Sha256Hash> {
 /// [`AegonVkd`] uses.
 pub fn context(
     log_capacity: usize,
-    vk: <Pcs as PolynomialCommitmentScheme<Bn254>>::VerifierParam,
+    vk: VerifierKey,
     slot_vrf: VrfVerifier,
 ) -> VerifierContext<Bn254, Pcs> {
     VerifierContext::new(log_capacity, vk, slot_vrf).with_audit_fs(poseidon_audit_fs())

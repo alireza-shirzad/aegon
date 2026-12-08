@@ -2171,6 +2171,7 @@ dependencies = [
  "aegon",
  "akd",
  "ark-bn254",
+ "ark-serialize",
  "async-trait",
  "bincode 1.3.3",
  "clap 4.5.60",
